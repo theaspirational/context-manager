@@ -13,9 +13,10 @@ import type { StrategyContext, SummaryEntry } from '../src/types/index.js';
 // (an HTTP 200 body or a stream error frame) `unknown`, and the companion
 // change an in-band one `safety`, each non-retryable and keeping the code in
 // providerErrorCode) is recorded as a refusal with the category `cyber`,
-// and is terminal for the model that returned it: no further request goes
-// to that model; the fallback model, when one is configured, gets one
-// request, and otherwise the work is quarantined (R1-1, below). The scripted
+// and is terminal for the chunk or merge: no further request of it goes
+// to any model; the fallback model, when one is configured, may get one
+// request, only where every guard holds (R1-1 to R11, below), and otherwise
+// the work is quarantined. The scripted
 // membrane below answers by the model a request names.
 
 const BASE = './test-provider-policy-refusal';
@@ -605,8 +606,9 @@ describe('refusal category in the durable quarantine records', () => {
 // R1-1: a provider policy block is terminal for the model that returned it.
 // The provider counts each flagged request toward revoking access (OpenAI:
 // org-wide when requests carry no per-user safety_identifier, and
-// compression requests carry none), so after a block exactly one request has
-// gone to the blocked model, at most one more goes to compressionFallbackModel
+// compression requests carry none), so after a block nothing more goes to
+// the blocked model (which may have had earlier sends of the job before the
+// block, such as a 503 and CM's resend), at most one more goes to compressionFallbackModel
 // (configuring it is the operator's permission for that one send; only when
 // the names differ), a failure of that one is not retried, and otherwise the work is quarantined. Sends are
 // counted at the transport boundary (the scripted membrane's complete and
@@ -918,8 +920,9 @@ describe('provider policy block is terminal for the model that returned it (R1-1
         const mock = wire({ [OWN]: answers, [OTHER]: [ok('must not be asked')] });
         const fx = await buildLadder(mock.membrane, fallbackModel ? { fallbackModel } : {});
         await fx.strategy.run(fx.target, managerContext(fx.manager));
-        assert.deepEqual(mock.models(), [OWN, OWN], `${label}: the canonical, the blocked request, nothing more (before, with a fallback: then F, sent the canonical)`);
+        assert.ok(mock.calls.length >= 2, `${label}: premise: a second request went out`);
         assert.notDeepEqual(withoutModelOf(mock.calls[1]!), withoutModelOf(mock.calls[0]!), `${label}: premise: the blocked request was not the canonical`);
+        assert.deepEqual(mock.models(), [OWN, OWN], `${label}: the canonical, the blocked request, nothing more (before, with a fallback: then F, sent the canonical)`);
         assert.equal(fx.strategy.getCompressionQuarantineStatus().count, 1, `${label}: quarantined`);
         assert.equal(fx.strategy.entries().some((e) => e.provenance?.model === OTHER), false, `${label}: no memory by the fallback`);
         for (let i = 0; i < 2; i++) await fx.strategy.run(fx.target, managerContext(fx.manager));
@@ -1046,11 +1049,9 @@ describe('provider policy block is terminal for the model that returned it (R1-1
     await configured.manager.close();
   });
 
-  // R4 (blocker 3): after a block of a split piece, the fallback model gets
-  // that piece's request alone, its model changed, never the whole chunk.
-  // Only when the piece is the last range to settle can its answer complete
-  // the stitch; a block before that quarantines the chunk with no fallback
-  // send, since the ranges after it could go to no model.
+  // A block of a split piece is not of the canonical input: no fallback
+  // send follows it, whichever piece it was, and the chunk is quarantined
+  // (the whole chunk, or any piece of it, goes to no model again).
   it('L1, a block of a split piece that isn\'t the last range: no fallback send (the whole chunk is never sent), quarantine', async () => {
     // The left piece (raw-10, raw-11) omits raw-13; it is blocked. The
     // whole-chunk rungs end in max_tokens, so no refusal-gated fallback runs
@@ -1158,7 +1159,7 @@ describe('provider policy block is terminal for the model that returned it (R1-1
     await fx.manager.close();
   });
 
-  it('the request body is not logged, and the block keeps no copy of the failed request', async () => {
+  it('the request body is not logged (with no fallback configured, nothing keeps a copy of it either)', async () => {
     const CANARY = 'CANARY-REQUEST-BODY-7f3a';
     const error = policyBlock({ type: 'invalid_request' });
     Object.assign(error, { rawRequest: { input: [{ role: 'user', content: CANARY }] } });
@@ -1342,40 +1343,33 @@ describe('provider policy block is terminal for the model that returned it (R1-1
 describe('provider policy block: blocked models are remembered, and the fallback send is single-shot (R4)', () => {
   // Blocker 1: a reopen that swaps the two models must not send the blocked
   // one again as the fallback (before: L1 P,F,P; merge P,P).
-  it('L1: after a block, a reopen with the models swapped never sends the blocked model again, as fallback or as compression model', async () => {
-    for (const otherAnswer of [BLOCKED, REFUSAL] as Answer[]) {
-      await withCompressionLog(async (events) => {
-        const mock = wire({ [OWN]: [BLOCKED, ok('must not be asked')], [OTHER]: [otherAnswer] });
-        const fx = await buildLadder(mock.membrane);
-        await fx.strategy.run(fx.target, managerContext(fx.manager));
-        assert.deepEqual(mock.models(), [OWN], 'premise: blocked, no fallback configured');
-        await fx.manager.close();
+  // The block is terminal for the chunk (review round 11, finding 1): the
+  // swapped config sends the new primary nothing either (before: P, then the
+  // canonical to the new primary).
+  it('L1: after a block, a reopen with the models swapped sends nothing more, to the blocked model or to the new primary', async () => {
+    const mock = wire({ [OWN]: [BLOCKED, ok('must not be asked')], [OTHER]: [ok('must not be asked')] });
+    const fx = await buildLadder(mock.membrane);
+    await fx.strategy.run(fx.target, managerContext(fx.manager));
+    assert.deepEqual(mock.models(), [OWN], 'premise: blocked, no fallback configured');
+    await fx.manager.close();
 
-        // The fallback model is now the primary, and the blocked one the fallback.
-        const swapped = await reopenLadder(mock.membrane, fx.path, fx.ids, { fallbackModel: OWN, extra: { compressionModel: OTHER } });
-        await swapped.strategy.run(swapped.target, managerContext(swapped.manager));
-        for (let i = 0; i < 3; i++) await swapped.strategy.tick(managerContext(swapped.manager));
-        const label = 'throw' in otherAnswer ? 'the new primary blocks' : 'the new primary refuses';
-        assert.deepEqual(mock.models().filter((m) => m === OWN), [OWN], `${label}: the blocked model once in all (before: P, F, P)`);
-        assert.ok(mock.models().slice(1).length >= 1 && mock.models().slice(1).every((m) => m === OTHER), `${label}: only the new primary is sent`);
-        assert.equal(swapped.strategy.getCompressionQuarantineStatus().count >= 1, true, `${label}: quarantined`);
-        await swapped.manager.close();
-
-        if ('throw' in otherAnswer) {
-          // Both have blocked it: back to the first config, nothing is sent.
-          const sent = mock.calls.length;
-          const back = await reopenLadder(mock.membrane, fx.path, fx.ids, { fallbackModel: OTHER });
-          await back.strategy.run(back.target, managerContext(back.manager));
-          for (let i = 0; i < 3; i++) await back.strategy.tick(managerContext(back.manager));
-          assert.equal(mock.calls.length, sent, 'no model that blocked it is sent it, under any config');
-          await back.manager.close();
-          // The records name each model that blocked it.
-          const named = events().filter((e) => e.event === 'compression:quarantine-alert')
-            .flatMap((e) => ((e as { outcomes?: Array<{ blockedModel?: string }> }).outcomes ?? []).map((o) => o.blockedModel))
-            .filter((name): name is string => typeof name === 'string');
-          assert.ok(named.includes(OWN) && named.includes(OTHER), `the durable records name both blocked models (${named.join(', ')})`);
-        }
-      });
+    for (const opts of [
+      { fallbackModel: OWN, extra: { compressionModel: OTHER } },
+      { extra: { compressionModel: OTHER } },
+    ] as LadderOpts[]) {
+      const swapped = await reopenLadder(mock.membrane, fx.path, fx.ids, opts);
+      await swapped.strategy.run(swapped.target, managerContext(swapped.manager));
+      for (let i = 0; i < 3; i++) await swapped.strategy.tick(managerContext(swapped.manager));
+      assert.deepEqual(mock.models(), [OWN], `${JSON.stringify(opts)}: nothing more is sent, to any model`);
+      assert.equal(swapped.strategy.entries().some((e) => e.content === 'must not be asked'), false, 'no memory written');
+      // The new family's record shows the earlier block, by the model that returned it.
+      const records = (swapped.strategy.inspectCompressionRefusalQuarantine() as {
+        records: Array<{ recordedModel: string | null; outcomes: Array<{ policyBlock?: boolean; blockedModel?: string | null }> }>;
+      }).records;
+      const newFamily = records.find((record) => record.recordedModel === OTHER);
+      assert.ok(newFamily, 'the new family is quarantined');
+      assert.deepEqual(newFamily.outcomes.map((o) => [o.policyBlock, o.blockedModel]), [[true, OWN]], 'its canonical is noted as the block by the blocked model');
+      await swapped.manager.close();
     }
   });
 
@@ -1957,11 +1951,15 @@ describe('provider policy block: one send on the wire, the request as sent, and 
     assert.equal(fx.strategy.getCompressionQuarantineStatus().count, 1, 'quarantined');
     await fx.manager.close();
 
-    // The control: with no fallback model configured, membrane retries the first send as before.
+    // The control: with no fallback model configured, membrane resends no
+    // L1 request either (R13); CM's own resend, after the pause, answers.
     const plain = wire({ [OWN]: [{ throw: transientError() }, ok('memory by the compression model')] });
     const p = await buildLadder(plain.membrane);
+    await assert.rejects(p.strategy.run(p.target, managerContext(p.manager)));
+    assert.deepEqual(plain.models(), [OWN], 'membrane did not resend the 503');
+    p.strategy.expirePause();
     await p.strategy.run(p.target, managerContext(p.manager));
-    assert.deepEqual(plain.models(), [OWN, OWN], 'membrane resent the 503 itself');
+    assert.deepEqual(plain.models(), [OWN, OWN], 'CM\'s own resend');
     assert.ok(p.strategy.entries().some((e) => e.content === 'memory by the compression model'));
     await p.manager.close();
   });
@@ -2001,9 +1999,9 @@ describe('provider policy block: one send on the wire, the request as sent, and 
     const fx = await buildLadder(mock.membrane, { fallbackModel: OTHER });
     fx.manager.setToolDefinitions([tool]);
     await fx.strategy.run(fx.target, managerContext(fx.manager)).catch(() => {});
-    assert.deepEqual(mock.models(), [OWN, OTHER]);
     assert.ok(toolsOf(mock.calls[0]!).includes('"start"'), 'premise: P carried "start"');
     assert.equal(tool.description, 'changed', 'premise: the host changed it in place while P was out');
+    assert.deepEqual(mock.models(), [OWN, OTHER]);
     assert.equal(toolsOf(mock.calls[1]!), toolsOf(mock.calls[0]!), 'F carries P\'s tools as P sent them (before: "changed")');
     assert.deepEqual(mock.calls[1]!.messages, mock.calls[0]!.messages, 'and P\'s messages');
     assert.ok(fx.strategy.entries().some((e) => e.content === 'memory by the other model'));
@@ -2101,5 +2099,295 @@ describe('provider policy block: one send on the wire, the request as sent, and 
     assert.equal(strategy.getMergeQuarantineStatus().count, 1, 'quarantined');
     assert.equal(strategy.entries().some((e) => e.level === 2 && e.content === 'must not be asked'), false, 'nothing merged');
     await manager.close();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Review round 11: a provider policy block is terminal for the chunk or
+// merge, under any model and config. Once it is blocked and no eligible
+// fallback remains (spent, ineligible or failed), nothing more of it is sent
+// to any model: a new compressionModel or a new request family opens no
+// send, and neither does a family resumed with an answer it already had.
+// ---------------------------------------------------------------------------
+describe('provider policy block: terminal for the chunk under any model and config (R11)', () => {
+  const THIRD = 'third-model';
+  const TOOL_USE = { content: [{ type: 'tool_use', id: 'tool-1', name: 'lookup', input: {} }], stopReason: 'tool_use', usage: { inputTokens: 100, outputTokens: 5 } } as unknown as Answer;
+
+  it('L1: a block of a later rung, then a new compression model: nothing is sent to it', async () => {
+    // The canonical is refused, the first recall variant is blocked.
+    const mock = transport({ [OWN]: [REFUSAL, BLOCKED, ok('must not be asked')], [OTHER]: [ok('must not be asked')] });
+    const fx = await buildLadder(mock.membrane);
+    await fx.strategy.run(fx.target, managerContext(fx.manager));
+    assert.deepEqual(mock.models(), [OWN, OWN], 'premise: the canonical refused, the variant blocked, nothing after');
+    assert.equal(fx.strategy.getCompressionQuarantineStatus().count, 1, 'premise: quarantined');
+    await fx.manager.close();
+
+    const changed = await reopenLadder(mock.membrane, fx.path, fx.ids, { extra: { compressionModel: OTHER } });
+    await changed.strategy.run(changed.target, managerContext(changed.manager));
+    for (let i = 0; i < 3; i++) await changed.strategy.tick(managerContext(changed.manager));
+    assert.deepEqual(mock.models(), [OWN, OWN], 'nothing is sent to the new compression model (before: the canonical, and its ladder)');
+    assert.ok(changed.strategy.getCompressionQuarantineStatus().count >= 1, 'quarantined');
+    await changed.manager.close();
+  });
+
+  it('L1: a block of the canonical, its fallback spent, then a new compression model: nothing is sent to it', async () => {
+    const mock = wire({ [OWN]: [WIRE_BLOCKED], [THIRD]: [REFUSAL], [OTHER]: [ok('must not be asked')] });
+    const fx = await buildLadder(mock.membrane, { fallbackModel: THIRD });
+    await fx.strategy.run(fx.target, managerContext(fx.manager));
+    assert.deepEqual(mock.models(), [OWN, THIRD], 'premise: the block, then the fallback\'s one send, refused');
+    await fx.manager.close();
+
+    const changed = await reopenLadder(mock.membrane, fx.path, fx.ids, { fallbackModel: THIRD, extra: { compressionModel: OTHER } });
+    await changed.strategy.run(changed.target, managerContext(changed.manager));
+    for (let i = 0; i < 3; i++) await changed.strategy.tick(managerContext(changed.manager));
+    assert.deepEqual(mock.models(), [OWN, THIRD], 'nothing is sent to the new compression model, nor the fallback again');
+    assert.equal(changed.strategy.entries().some((e) => e.content === 'must not be asked'), false);
+    await changed.manager.close();
+  });
+
+  it('L1: a family resumed with its canonical\'s tool_use answer, after another family\'s block, sends no tool_use retry', async () => {
+    // Family A: the canonical answers tool_use; its no-tools retry fails
+    // with a 503, so A is interrupted with its canonical's answer kept.
+    // Family B (another curve cap): its canonical is blocked. A resumes.
+    const mock = transport({
+      [OWN]: (_request, n) => (n === 1 ? TOOL_USE : n === 2 ? { throw: transientError() } : n === 3 ? BLOCKED : ok('must not be asked')),
+    });
+    const fx = await buildLadder(mock.membrane);
+    await assert.rejects(fx.strategy.run(fx.target, managerContext(fx.manager)));
+    assert.equal(mock.calls.length, 2, 'premise: A sent its canonical and its no-tools retry, which failed');
+    await fx.manager.close();
+
+    const other = await reopenLadder(mock.membrane, fx.path, fx.ids, { extra: { compressionRefusalCurveFallbacks: 1 } });
+    await other.strategy.run(other.target, managerContext(other.manager));
+    assert.equal(mock.calls.length, 3, 'premise: B\'s canonical was sent, and blocked');
+    assert.equal(other.strategy.getCompressionQuarantineStatus().count, 1, 'premise: B is quarantined');
+    await other.manager.close();
+
+    const resumed = await reopenLadder(mock.membrane, fx.path, fx.ids);
+    await resumed.strategy.run(resumed.target, managerContext(resumed.manager));
+    for (let i = 0; i < 3; i++) await resumed.strategy.tick(managerContext(resumed.manager));
+    assert.equal(mock.calls.length, 3, 'A sends nothing more (before: its no-tools retry, to the blocked model)');
+    assert.equal(resumed.strategy.entries().some((e) => e.content === 'must not be asked'), false);
+    await resumed.manager.close();
+  });
+
+  it('L1: split-stitch keeps the refusal category its pieces agreed on, so the record\'s category is kept', async () => {
+    const refused = transport({ [OWN]: [REFUSAL] });
+    const fx = await buildLadder(refused.membrane);
+    await fx.strategy.run(fx.target, managerContext(fx.manager));
+    assert.ok(refused.calls.some((request) => !texts(request).some((t) => t.startsWith('raw-13 '))), 'premise: split pieces were sent');
+    const record = (fx.strategy.inspectCompressionRefusalQuarantine() as {
+      records: Array<{ recordedCategory: string | null; outcomes: Array<{ outcome: string; refusalCategory?: string | null; policyBlock?: boolean }> }>;
+    }).records[0]!;
+    assert.ok(record.outcomes.length >= 3 && record.outcomes.every((o) => o.outcome === 'refusal'), 'premise: every outcome a refusal');
+    assert.deepEqual(record.outcomes.map((o) => o.refusalCategory), record.outcomes.map(() => 'cyber'), 'every outcome, split-stitch\'s included, keeps cyber');
+    assert.equal(record.recordedCategory, 'cyber', 'recordedCategory (before: null, split-stitch\'s outcome had none)');
+    assert.ok(record.outcomes.every((o) => o.policyBlock === false), 'a model refusal, not a provider block');
+    await fx.manager.close();
+  });
+
+  it('merges: a block ineligible for the fallback says why it was not asked; the quarantine names the block and warns that clearing re-sends', async () => {
+    await withCompressionLog(async (events) => {
+      // A max_tokens answer first: the block is of a later attempt.
+      const mock = wire({ [OWN]: [MAX_TOKENS, WIRE_BLOCKED], [OTHER]: [ok('must not be asked')] });
+      const fx = await buildMerge(mock.membrane, { mergeAttemptLimit: undefined, compressionFallbackModel: OTHER });
+      const errors: string[] = [];
+      const error = console.error;
+      console.error = (...args: unknown[]) => { errors.push(args.map(String).join(' ')); };
+      let warned: string[];
+      try {
+        warned = await warnings(() => fx.tick(4));
+      } finally {
+        console.error = error;
+      }
+      assert.deepEqual(mock.models(), [OWN, OWN], 'premise: max_tokens, then the block; no fallback send');
+      assert.ok(warned.some((line) => line.includes('is not asked (the block was not of the first send')), 'the log says why the fallback was withheld');
+      const quarantined = fx.strategy.getMergeQuarantineStatus().records[0] as unknown as { policyBlocked?: boolean; blockedModels?: string[] };
+      assert.equal(quarantined.policyBlocked, true, 'the record says it was a provider block');
+      assert.deepEqual(quarantined.blockedModels, [OWN], 'and names the blocking model');
+      assert.ok(errors.some((line) => line.includes(`a provider policy block by ${OWN}, not a model refusal`) && line.includes('sends the sources again')),
+        'the quarantine warning names the block and says clearing re-sends');
+      const rejected = events().filter((e) => e.event === 'merge:disposition-rejected').map((e) => e.metadata!);
+      assert.deepEqual(rejected.map((m) => [m.policy_block, m.blocked_model]), [[false, null], [true, OWN]], 'the rejection events tell a block from other rejections');
+      await fx.manager.close();
+    });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Review round 12: the other families' blocks are read again before every
+// send, not only when the ladder begins, and the progress sweep never drops
+// a block or the fallback's spent mark for its age.
+// ---------------------------------------------------------------------------
+describe('provider policy block: read before every send, and kept by the sweep (R12)', () => {
+  async function until(ready: () => boolean): Promise<void> {
+    for (let i = 0; i < 500 && !ready(); i++) await new Promise((resolve) => setTimeout(resolve, 2));
+    assert.ok(ready(), 'premise: the awaited state was reached');
+  }
+
+  it('L1: another family blocks the chunk while this family\'s canonical is out: this family sends nothing more', async () => {
+    let release!: (answer: Answer) => void;
+    const held = new Promise<Answer>((resolve) => { release = resolve; });
+    const mock = wire({ [OWN]: (_request, n) => (n === 1 ? { wait: held } : n === 2 ? WIRE_BLOCKED : ok('must not be asked')) });
+    const fx = await buildLadder(mock.membrane);
+    const familyA = fx.strategy.run(fx.target, managerContext(fx.manager));
+    await until(() => mock.calls.length === 1);
+    // Another curve cap: another request family of the same chunk (family B).
+    const config = (fx.strategy as unknown as { config: Record<string, unknown> }).config;
+    config.compressionRefusalCurveFallbacks = 1;
+    await fx.strategy.run(fx.target, managerContext(fx.manager));
+    delete config.compressionRefusalCurveFallbacks;
+    assert.equal(mock.calls.length, 2, 'premise: B\'s canonical was sent and blocked');
+    assert.equal(fx.strategy.getCompressionQuarantineStatus().count, 1, 'premise: B is quarantined');
+
+    release(REFUSAL);
+    await familyA;
+    assert.equal(mock.calls.length, 2, 'A, refused, sends nothing more (before: its recall variants, source-only-final and split pieces)');
+    assert.equal(fx.strategy.entries().some((e) => e.content === 'must not be asked'), false);
+    assert.equal(fx.strategy.getCompressionQuarantineStatus().count, 2, 'A is quarantined too');
+    await fx.manager.close();
+  });
+
+  it('L1: a store copied while F is out, reopened 31 days later: the sweep keeps the block and the spent mark, and nothing is sent', async () => {
+    let release!: (answer: Answer) => void;
+    const held = new Promise<Answer>((resolve) => { release = resolve; });
+    const mock = wire({ [OWN]: [WIRE_BLOCKED], [OTHER]: (_request, n) => (n === 1 ? { wait: held } : ok('must not be asked')) });
+    const fx = await buildLadder(mock.membrane, { fallbackModel: OTHER });
+    const running = fx.strategy.run(fx.target, managerContext(fx.manager)).catch(() => {});
+    await until(() => mock.calls.length === 2);
+    const crashed = `${fx.path}-crashed`;
+    paths.push(crashed);
+    cpSync(fx.path, crashed, { recursive: true });
+    release(ok('an answer the ended process never recorded'));
+    await running;
+    await fx.manager.close();
+
+    const realNow = Date.now;
+    Date.now = () => realNow() + 31 * 24 * 60 * 60_000;
+    try {
+      const reopened = await reopenLadder(mock.membrane, crashed, fx.ids, { fallbackModel: OTHER });
+      for (let i = 0; i < 2; i++) await reopened.strategy.tick(managerContext(reopened.manager)).catch(() => {});
+      for (let i = 0; i < 2; i++) await reopened.strategy.run(reopened.target, managerContext(reopened.manager)).catch(() => {});
+      assert.deepEqual(mock.models(), [OWN, OTHER], 'P, F once; nothing after the reopen (before: the sweep dropped both, and P, F went out again)');
+      assert.equal(reopened.strategy.entries().some((e) => e.content === 'must not be asked'), false);
+      assert.equal(reopened.strategy.getCompressionQuarantineStatus().count, 1, 'quarantined');
+      await reopened.manager.close();
+    } finally {
+      Date.now = realNow;
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Review round 13: the send count outlives the sweep, membrane resends no L1
+// request, a chunk's compression keeps its blocks, and a ladder never runs
+// on under another family's key.
+// ---------------------------------------------------------------------------
+describe('provider policy block: send counts, resends, installs and rekeys (R13)', () => {
+  async function until(ready: () => boolean): Promise<void> {
+    for (let i = 0; i < 500 && !ready(); i++) await new Promise((resolve) => setTimeout(resolve, 2));
+    assert.ok(ready(), 'premise: the awaited state was reached');
+  }
+  const configOf = (strategy: unknown) => (strategy as { config: Record<string, unknown> }).config;
+
+  it('L1: P 503, a reopen and a tick 32 days later, then P blocked: the sweep keeps the send count; no fallback send', async () => {
+    const mock = wire({ [OWN]: [{ throw: transientError() }, WIRE_BLOCKED], [OTHER]: [ok('must not be asked')] }, { maxRetries: 0 });
+    const fx = await buildLadder(mock.membrane, { fallbackModel: OTHER });
+    await assert.rejects(fx.strategy.run(fx.target, managerContext(fx.manager)));
+    assert.deepEqual(mock.models(), [OWN], 'premise: one send, the 503');
+    await fx.manager.close();
+
+    const realNow = Date.now;
+    Date.now = () => realNow() + 32 * 24 * 60 * 60_000;
+    try {
+      const reopened = await reopenLadder(mock.membrane, fx.path, fx.ids, { fallbackModel: OTHER });
+      for (let i = 0; i < 2; i++) await reopened.strategy.tick(managerContext(reopened.manager)).catch(() => {});
+      for (let i = 0; i < 3; i++) await reopened.strategy.run(reopened.target, managerContext(reopened.manager)).catch(() => {});
+      assert.deepEqual(mock.models(), [OWN, OWN], 'the 503, the blocked send, nothing more (before: the sweep forgot the 503, and F was sent)');
+      assert.equal(reopened.strategy.entries().some((e) => e.content === 'must not be asked'), false);
+      assert.equal(reopened.strategy.getCompressionQuarantineStatus().count, 1, 'quarantined');
+      await reopened.manager.close();
+    } finally {
+      Date.now = realNow;
+    }
+  });
+
+  it('L1: B blocks the chunk while A\'s canonical is out, then A gets a 503: membrane sends A nothing again', async () => {
+    let release!: (answer: Answer) => void;
+    const held = new Promise<Answer>((resolve) => { release = resolve; });
+    const mock = wire({ [OWN]: (_request, n) => (n === 1 ? { wait: held } : n === 2 ? WIRE_BLOCKED : ok('must not be asked')) });
+    const fx = await buildLadder(mock.membrane);
+    const familyA = fx.strategy.run(fx.target, managerContext(fx.manager)).catch(() => {});
+    await until(() => mock.calls.length === 1);
+    const config = configOf(fx.strategy);
+    config.compressionRefusalCurveFallbacks = 1;
+    await fx.strategy.run(fx.target, managerContext(fx.manager));
+    delete config.compressionRefusalCurveFallbacks;
+    assert.equal(mock.calls.length, 2, 'premise: B\'s canonical was sent and blocked');
+    assert.equal(fx.strategy.getCompressionQuarantineStatus().count, 1, 'premise: B is quarantined');
+
+    release({ throw: transientError() });
+    await familyA;
+    fx.strategy.expirePause();
+    for (let i = 0; i < 2; i++) await fx.strategy.run(fx.target, managerContext(fx.manager)).catch(() => {});
+    assert.equal(mock.calls.length, 2, 'A\'s 503 is not sent again (before: membrane resent A\'s canonical after B\'s block)');
+    assert.equal(fx.strategy.entries().some((e) => e.content === 'must not be asked'), false);
+    await fx.manager.close();
+  });
+
+  it('L1: B\'s fallback installs a memory while A\'s canonical is out: A, refused, sends nothing more', async () => {
+    let releaseB!: (answer: Answer | { wire: () => Response }) => void;
+    let releaseA!: (answer: Answer) => void;
+    const heldB = new Promise<Answer | { wire: () => Response }>((resolve) => { releaseB = resolve; });
+    const heldA = new Promise<Answer>((resolve) => { releaseA = resolve; });
+    const mock = wire({
+      [OWN]: (_request, n) => (n === 1 ? { wait: heldB } : n === 2 ? { wait: heldA } : ok('must not be asked')),
+      [OTHER]: [ok('written by the fallback')],
+    });
+    const fx = await buildLadder(mock.membrane, { fallbackModel: OTHER });
+    const config = configOf(fx.strategy);
+    // Family B (another curve cap) sends first, then family A.
+    config.compressionRefusalCurveFallbacks = 1;
+    const familyB = fx.strategy.run(fx.target, managerContext(fx.manager)).catch(() => {});
+    await until(() => mock.calls.length === 1);
+    delete config.compressionRefusalCurveFallbacks;
+    const familyA = fx.strategy.run(fx.target, managerContext(fx.manager)).catch(() => {});
+    await until(() => mock.calls.length === 2);
+
+    config.compressionRefusalCurveFallbacks = 1;
+    releaseB(WIRE_BLOCKED);
+    await familyB;
+    delete config.compressionRefusalCurveFallbacks;
+    assert.deepEqual(mock.models(), [OWN, OWN, OTHER], 'premise: B blocked on the chunk\'s first send, and F was sent');
+    assert.ok(fx.strategy.entries().some((e) => e.content === 'written by the fallback'), 'premise: F\'s memory is installed');
+
+    releaseA(REFUSAL);
+    await familyA;
+    assert.deepEqual(mock.models(), [OWN, OWN, OTHER], 'A sends nothing more (before: P, P, F, then A\'s recall variant)');
+    assert.equal(fx.strategy.entries().some((e) => e.content === 'must not be asked'), false);
+    await fx.manager.close();
+  });
+
+  it('L1: the config changes to B\'s while A\'s canonical is out: A doesn\'t take B\'s key, and sends nothing more', async () => {
+    let release!: (answer: Answer) => void;
+    const held = new Promise<Answer>((resolve) => { release = resolve; });
+    const mock = wire({ [OWN]: (_request, n) => (n === 1 ? { wait: held } : n === 2 ? WIRE_BLOCKED : ok('must not be asked')) });
+    const fx = await buildLadder(mock.membrane);
+    const familyA = fx.strategy.run(fx.target, managerContext(fx.manager)).catch(() => {});
+    await until(() => mock.calls.length === 1);
+    // B's curve cap, left in place.
+    configOf(fx.strategy).compressionRefusalCurveFallbacks = 1;
+    await fx.strategy.run(fx.target, managerContext(fx.manager));
+    assert.equal(mock.calls.length, 2, 'premise: B\'s canonical was sent and blocked');
+    assert.equal(fx.strategy.getCompressionQuarantineStatus().count, 1, 'premise: B is quarantined');
+
+    release(REFUSAL);
+    await familyA;
+    for (let i = 0; i < 2; i++) await fx.strategy.run(fx.target, managerContext(fx.manager)).catch(() => {});
+    delete configOf(fx.strategy).compressionRefusalCurveFallbacks;
+    for (let i = 0; i < 2; i++) await fx.strategy.run(fx.target, managerContext(fx.manager)).catch(() => {});
+    assert.equal(mock.calls.length, 2, 'A sends nothing more (before: A rebuilt its key as B\'s, missed B\'s block and sent a recall variant)');
+    assert.equal(fx.strategy.entries().some((e) => e.content === 'must not be asked'), false);
+    await fx.manager.close();
   });
 });

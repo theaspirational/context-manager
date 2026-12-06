@@ -2434,11 +2434,14 @@ describe('a strategy let go of ends the provider calls its work has out (#241)',
   });
 
   it("close() during a call's wait before membrane retries it ends the call there", async () => {
-    // A real membrane over an adapter that fails retryably, so membrane
-    // waits a minute before its retry.
+    // A real membrane over an adapter that fails a merge's call retryably,
+    // so membrane waits a minute before its retry. (An L1 call goes with
+    // membrane's retries off, so the merge's is the one membrane retries.)
     let attempts = 0;
+    let work: { merges: number } = { merges: 0 };
     class FailingAdapter extends MockAdapter {
-      override async complete(): Promise<never> {
+      override async complete(...args: Parameters<MockAdapter['complete']>): ReturnType<MockAdapter['complete']> {
+        if (work.merges === 0) return super.complete(...args);
         attempts++;
         throw new MembraneError({ type: 'server', message: 'zz server error', retryable: true, httpStatus: 500, rawError: undefined });
       }
@@ -2453,12 +2456,22 @@ describe('a strategy let go of ends the provider calls its work has out (#241)',
       return realSetTimeout(fn, ms, ...args);
     }) as typeof setTimeout;
     const store = JsStore.openOrCreate({ path: TEST_STORE_PATH });
-    const manager = await ContextManager.open({ store, strategy: newStrategy(), membrane });
+    const strategy = newStrategy(false, { mergeThreshold: 2, maxSpeculativeL1s: 1 });
+    work = watchWork(strategy);
+    const manager = await ContextManager.open({ store, strategy, membrane });
     try {
-      seed(manager);
+      seed(manager, 24);
       await manager.compile();
-      const ticking = manager.tick();
-      const ended = outcomeOf(ticking);
+      // Tick until a tick's merge call is in membrane's wait.
+      let ticking = manager.tick();
+      let ended = outcomeOf(ticking);
+      for (let i = 0; i < 10 && waits === 0; i++) {
+        await waitFor(() => waits === 1 || ended.outcome !== 'pending');
+        if (waits === 0) {
+          ticking = manager.tick();
+          ended = outcomeOf(ticking);
+        }
+      }
       await waitFor(() => waits === 1);
       assert.strictEqual(attempts, 1, 'membrane waits after the first attempt');
       manager.close();

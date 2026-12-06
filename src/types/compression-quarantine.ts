@@ -44,8 +44,16 @@ export interface CompressionQuarantineRecordView {
    * `refusalCategory`: a refusal outcome's recorded category, or null (none
    * recorded, or not a refusal). Optional, so a producer written before it was
    * added still satisfies this type; absent reads as null.
+   * `policyBlock`: the refusal was a provider's policy block, not the model's
+   * own refusal; `blockedModel` names the model it blocked, or null (not a
+   * block, or a block recorded without the name). Clearing a record with a
+   * block sends the chunk again, to the compression model configured then.
+   * Optional, as `refusalCategory` is.
    */
-  outcomes: { outcome: string; stopReason: string | null; refusalCategory?: string | null; requestHash: string | null }[];
+  outcomes: {
+    outcome: string; stopReason: string | null; refusalCategory?: string | null;
+    policyBlock?: boolean; blockedModel?: string | null; requestHash: string | null;
+  }[];
   outcomesComplete: boolean;
   sameSourceRecords: number;
   /** Current accounting/fallback config matches this recorded request regime, NOT necessarily today’s prepared request hash or cap; not eligibility. */

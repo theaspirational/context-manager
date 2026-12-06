@@ -2,12 +2,15 @@
   compression request (OpenAI Responses' `cyber_policy` error code, typed
   by membrane as a `safety`, `invalid_request` or `unknown` error carrying
   that exact code) is now recorded as a refusal with the category `cyber`,
-  and it is terminal for the model that returned it: nothing more is sent
-  to the blocked model after the block. (The block can follow earlier sends
-  of the same job to that model, such as a 503 and CM's own resend; those
-  are not limited by this change.) No hoist, recall variant, source-only-final,
-  split-stitch piece, plain-prose retry or further merge attempt follows
-  it. The name of every model that has blocked the chunk or merge is kept
+  and it is terminal for the chunk or merge: after the block nothing more
+  of it is sent to any model, under any config, except the one guarded
+  fallback send below. (The block can follow earlier sends of the same job
+  to that model, such as a 503 and CM's own resend; those are not limited
+  by this change.) No hoist, recall variant, source-only-final,
+  split-stitch piece, tool_use or plain-prose retry or further merge
+  attempt follows it, and a change of `compressionModel` or a new L1
+  request family of the chunk sends nothing: its canonical is noted as the
+  earlier block (`prior-policy-block`, naming the model that blocked it). The name of every model that has blocked the chunk or merge is kept
   (`blockedModel` on the L1 quarantine and progress outcomes,
   `blockedModels` on the merge queue entry), and no model so named is sent
   it again, as compression model or as fallback model: not on a later run,
@@ -19,14 +22,26 @@
   each send durably before it goes out (`sentRequests` on the L1 family
   progress and quarantine record, and on the merge queue entry), so a send
   that failed for any reason, such as a 503 with membrane retries off, a
-  timeout or a crash while it was out, counts like an answered one.
+  timeout or a crash while it was out, counts like an answered one. The
+  count is written, synced, before every L1 and merge send, with or
+  without a fallback configured: a send whose count can't be written isn't
+  made.
   `blockedAttempt` is the number of the job's sends before the blocked
   one: for L1, the chunk's, under any config; for a merge, the group's.
   For L1 the blocked send must also be a canonical request as planned.
-  When a fallback model is configured, the job's first send goes out with
-  membrane's own retries off (`retry: false`), so one `complete` is one
-  request on the wire; a 503 then reaches CM, whose own resend is counted
-  as a later send. That first send is also made from a deep copy of the
+  Every L1 send, and a merge's first send when a fallback model is
+  configured, goes out with membrane's own retries off (`retry: false`), so
+  one `complete` is one request on the wire (except membrane's
+  credential-refresh resend after an HTTP 401, below, which CM can't turn
+  off and counts as the same send); a 503 or 429 then reaches CM, which
+  pauses the compression lane, counts it toward the failure streak
+  (`COMPRESSION_PERSISTENT_FAILURES`) and counts its own resend as a later
+  send, where membrane would have retried it unseen before. An L1 ladder
+  reads the chunk's blocks again just before each of its sends, so a
+  request family still running when another family's block is recorded
+  sends nothing more, and membrane resends none of its requests after it.
+  When a fallback model is configured, the job's first send is also made
+  from a deep copy of the
   request (its tools, system prompt, messages and config), which nothing
   outside CM holds. On a block CM keeps that copy in memory, and the
   fallback model is sent that copy with only its model changed in CM's
@@ -43,8 +58,8 @@
   anything differs, such as
   tools set with `setToolDefinitions` since the block, the system prompt
   or the recalled memories, or CM holds no copy (none could be taken, the
-  block was of a send made with membrane's retries on because no fallback
-  model was configured then, or the process has restarted since), the
+  block was of a send made with no copy because no fallback model was
+  configured then, or the process has restarted since), the
   chunk or merge is quarantined and the fallback model is sent nothing.
   The fallback's one send is marked spent durably, in the same synced
   write that counts it, before it goes out (`fallbackSentHash` on the L1
@@ -52,7 +67,15 @@
   merge that finds the mark with no answer recorded (the process exited,
   crashed or was detached while the send was out) quarantines the chunk or
   merge and never sends it again; when the mark can't be written, the send
-  isn't made. It is sent the request when
+  isn't made. The L1 progress sweep doesn't drop progress that holds a
+  send count, a block or a spent mark because of its age: only once the
+  chunk's span is covered or gone, and progress holding a block or spent
+  mark only once it is also 30 days old. When the chunk compresses (by the
+  fallback's memory too), the blocks and spent marks of its families stay
+  until the sweep drops them, so a ladder of another family of the chunk
+  still running sends nothing more. A ladder whose compression config
+  changes while its canonical is out sends nothing more, and the chunk is
+  taken again under the config then. The fallback model is sent the request when
   `compressionFallbackModel` is
   configured, its name names none of the blocked models (ignoring case and
   a route prefix such as `openrouter/`), and membrane will send it exactly
@@ -77,7 +100,9 @@
   own adapter classes, holds no credential resolver, and has no cache
   keepalive on the `complete` lane; otherwise it is sent nothing and the
   chunk or merge is quarantined. A block recorded without the name of the
-  model that returned it (written before the names were kept), or without
+  model that returned it (written before the names were kept, or noted
+  by a later request family of a chunk already sealed this way or by a
+  split piece's block), or without
   which attempt it blocked, quarantines the chunk or merge with no fallback send,
   and an unnamed one with no send to any model. After a block of a
   split-stitch piece the chunk is sent to no model again, under any
@@ -85,8 +110,18 @@
   included, sends nothing and is quarantined. Otherwise, or when the
   fallback model blocks too, the chunk or merge is quarantined.
   So from a block on, at most one more request is sent: the fallback
-  model's. An operator's clear of the
-  chunk's or merge's quarantine records lifts this. The provider
+  model's. A valid memory from it is accepted, and the work is not
+  quarantined. An operator's clear of the chunk's or merge's quarantine
+  records lifts this, and sends the work again to the compression model
+  configured then. Export, dry-run and applied import
+  (`exportMemoryRequest`, `importExternalMemory`) read no block and write
+  no progress: they reach the request a block would have stopped. The L1
+  quarantine inspection reports each outcome's `policyBlock` and
+  `blockedModel`; a merge quarantine record keeps `policyBlocked` and
+  `blockedModels`, its warning names the block and says that clearing
+  re-sends, and `merge:disposition-rejected` carries `policy_block` and
+  `blocked_model`. When a merge block is quarantined with a fallback model
+  configured but not asked, a warning says why. The provider
   counts each flagged request toward revoking access. A model's
   own refusal, Anthropic's `cyber` refusal included, still takes the full
   ladder. The block was a provider error (HTTP 400) or a transient failure
@@ -119,7 +154,10 @@
   fallback send answered by an HTTP 401 that the patched method resends).
   Sends counted before this version are not known: a merge queue entry or
   L1 progress written by an earlier version counts only the attempts and
-  answers it recorded. CM sees model names only, and membrane
+  answers it recorded. CM compares against the membrane classes it
+  resolves itself: a host that builds its `Membrane` and adapter from
+  another installed copy of membrane (a nested copy for another version
+  range) gets no fallback send. CM sees model names only, and membrane
   resolves no alias before it sends, so a `compressionFallbackModel` name
   that aliases to the compression model (a proxy, a router, a
   provider-side alias) gets that one send; avoiding such a configuration is
@@ -138,4 +176,7 @@
   between attempts, so a later rejection of another kind (such as
   `max_tokens`) doesn't drop it; its `merge:quarantined` log event and
   warning carry it. This applies to model refusals generally, not only to
-  policy blocks. Records written before keep no category.
+  policy blocks: split-stitch's outcome keeps the category every refusing
+  piece agreed on. A category that isn't a short label (up to 64 letters,
+  digits, `_`, `.` or `-`, starting with a letter or digit) is not kept. Records written before
+  keep no category.

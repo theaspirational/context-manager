@@ -181,7 +181,7 @@ describe('metadata-only keyed L1 quarantine capability', () => {
     assert.equal(record.loadedChunkMatch, false);
     assert.equal(record.outcomes.length, 32);
     assert.equal(record.outcomesComplete, false);
-    assert.deepEqual(record.outcomes[0], { outcome: 'unknown', stopReason: null, refusalCategory: null, requestHash: null });
+    assert.deepEqual(record.outcomes[0], { outcome: 'unknown', stopReason: null, refusalCategory: null, policyBlock: false, blockedModel: null, requestHash: null });
     event.record.sourceIds = Array.from({ length: 101 }, (_, i) => `synthetic-id-${i}`);
     event.record.chunkSourceHash = hash(event.record.sourceIds);
     fx.store.setStateJson(fx.strategy.ledgerId, [event]);

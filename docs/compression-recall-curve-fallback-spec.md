@@ -134,7 +134,11 @@ skipped without preventing a later eligible variant.
 Stop at the first non-refusal response containing persistable nonempty memory
 text. A refused, empty, or deterministically rejected variant (a provider error
 attributable to the request: `context_length`, `invalid_request`, `safety`,
-`unsupported`) is recorded and the bounded curve continues. A transient provider
+`unsupported`) is recorded and the bounded curve continues, except a provider
+policy block (`cyber_policy`, recorded as a refusal): it is terminal for the
+chunk, so no later variant, source-only-final or split-stitch piece is sent to
+any model, and the chunk is quarantined (see `compressionFallbackModel` for the
+one guarded send that can follow a block of the canonical). A transient provider
 failure (capacity, transport, credentials, or anything unclassified) is not by
 itself evidence about the variant: the curve stops there, keeps the family's
 durable progress, pauses the compression lane, and a later tick resumes at that

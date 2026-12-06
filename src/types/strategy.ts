@@ -2727,11 +2727,15 @@ export interface AutobiographicalConfig {
    * `clearMergeQuarantine`. Unset by default: the memories are then written
    * by the compression model alone.
    *
-   * After a provider policy block (a `cyber_policy` error), the chunk or
-   * merge is quarantined, and this model is sent the blocked request once
-   * (with only its model changed in CM's request, and membrane's
-   * `retry: false`) only when all of these hold; in every other case it is
-   * sent nothing:
+   * A provider policy block (a `cyber_policy` error) is terminal for the
+   * chunk or merge: from then on nothing of it is sent to any model, under
+   * any config (a changed `compressionModel` or a new L1 request family
+   * included), except this model's one guarded send. This model is sent the
+   * blocked request once (with only its model changed in CM's request, and
+   * membrane's `retry: false`) only when all of these hold. A valid memory
+   * it returns is accepted, as the fallback-model rung's is, and the work
+   * is not quarantined; if it refuses, blocks or fails, or in every other
+   * case (it is then sent nothing), the chunk or merge is quarantined:
    * - the block was of the first send of the L1 or merge job, as recorded
    *   at the block: no request of the chunk (under any config) or of the
    *   merge group had been put to a model before it. CM counts each send,

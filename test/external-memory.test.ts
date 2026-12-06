@@ -16,6 +16,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { format } from 'node:util';
 import { JsStore } from '@animalabs/chronicle';
+import { MembraneError } from '@animalabs/membrane';
 
 import { ContextManager, AutobiographicalStrategy } from '../src/index.js';
 import type { MemoryWorkItem, SummaryEntry } from '../src/types/index.js';
@@ -423,3 +424,120 @@ describe('external-memory', () => {
     assert.equal(existsSync(nowhere), false);
   });
 });
+
+// A provider policy block stops the strategy's own sends, not an operator's
+// work: export, dry-run and applied import read no block and write nothing
+// before the text is installed (review round 11, findings 7, 8 and 35).
+describe('external-memory after a provider policy block', () => {
+  const blocks: Answer = () => {
+    throw new MembraneError({ type: 'safety' as never, message: 'flagged', retryable: false, providerErrorCode: 'cyber_policy', rawError: {} } as never);
+  };
+  const notAsked: Answer = () => { throw new Error('no model is asked during an operator\'s work'); };
+  async function opened<T>(path: string, config: Record<string, unknown>, body: (manager: ContextManager) => Promise<T>): Promise<T> {
+    const strategy = new AutobiographicalStrategy(config as never);
+    const manager = await ContextManager.open({ path, namespace: NS, strategy, membrane: membraneOf(notAsked) });
+    try {
+      return await body(manager);
+    } finally {
+      manager.close();
+    }
+  }
+
+  it('L1: a block under another request config neither stops the export nor is written by it; the import installs the text', async () => {
+    const path = await residentStore((request) => (said(request).includes('POISON') ? blocks(request) : answers(request)));
+    const record = read(path, (store) => store.getStateJson(`${NS}/autobio:chunks`) as Array<{ id: string; sourceIds: string[]; compressed: boolean }>)
+      .find((r) => !r.compressed)!;
+    assert.ok(record, 'setup: the blocked chunk is uncompressed');
+    // Another curve cap: another request family of the chunk, on the same model, which finds the block in the first.
+    const other = { ...RESIDENT, mergeThreshold: 99, compressionRefusalCurveFallbacks: 1 };
+
+    const before = memory(path);
+    const exportedNow = await opened(path, other, (manager) => manager.exportMemoryRequest({ chunkRecordId: record.id })).catch((error: unknown) => error);
+    assert.equal(memory(path), before, 'the export writes nothing (before: the earlier block noted in the new family\'s progress)');
+    assert.ok(!(exportedNow instanceof Error), `the export gives a request (before: ${exportedNow instanceof Error ? exportedNow.message : ''})`);
+    const { item, request } = exportedNow as Awaited<ReturnType<ContextManager['exportMemoryRequest']>>;
+    assert.match(said(request as never), /POISON/, 'the request is the chunk\'s');
+    const dry = await opened(path, other, (manager) => manager.importExternalMemory(item, BODY, { by: 'operator' }));
+    assert.equal(dry.applied, false);
+    assert.equal(memory(path), before, 'the dry run writes nothing');
+
+    const applied = await opened(path, other, (manager) => manager.importExternalMemory(item, BODY, { by: 'operator' }, { apply: true }));
+    assert.equal(applied.applied, true);
+    const l1 = summariesOf(path).find((s) => s.content === BODY)!;
+    assert.deepEqual(l1.sourceIds, record.sourceIds);
+  });
+
+  it('L1: a family whose progress holds a canonical tool_use and a blocked no-tools retry: the export is its canonical, and the import installs the text', async () => {
+    // The process ends after the block's progress is written, before the
+    // quarantine is: the family's progress keeps the canonical's tool_use
+    // answer and the retry's block.
+    const path = join(dir, `store-${stores++}`);
+    const config = { ...RESIDENT, mergeThreshold: 99 };
+    const strategy = new AutobiographicalStrategy(config as never);
+    (strategy as unknown as { exhaustCompressionRequestFamily: () => Promise<never> }).exhaustCompressionRequestFamily = async () => {
+      throw new Error('the process ended before the quarantine was written');
+    };
+    const sent: unknown[] = [];
+    const toolUse = { stopReason: 'tool_use', content: [{ type: 'tool_use', id: 'tool-1', name: 'lookup', input: {} }], usage: { inputTokens: 100, outputTokens: 5 } };
+    const manager = await ContextManager.open({
+      path, namespace: NS, strategy,
+      membrane: membraneOf((request) => {
+        if (!said(request).includes('POISON')) return answers(request);
+        sent.push(structuredClone(request));
+        return sent.length === 1 ? toolUse : blocks(request);
+      }),
+    });
+    for (let i = 0; i < 40; i++) {
+      manager.addMessage(i % 2 ? 'Ada' : 'User', [{ type: 'text', text: `raw-${i} ${i === 0 ? 'POISON ' : ''}${'substantive '.repeat(12)}` }]);
+    }
+    await manager.compile();
+    for (let i = 0; i < 4; i++) await manager.tick().catch(() => {});
+    manager.close();
+    assert.equal(sent.length, 2, 'premise: the canonical answered tool_use, and the no-tools retry was blocked');
+    const progress = read(path, (store) => store.getStateJson(`${NS}/autobio:compression-family-progress`)) as Array<{ outcomes: Array<{ policyBlock?: boolean }> }> | null;
+    assert.ok(progress?.some((entry) => entry.outcomes.some((o) => o.policyBlock === true)), 'premise: the block is in the family\'s progress');
+    const record = read(path, (store) => store.getStateJson(`${NS}/autobio:chunks`) as Array<{ id: string; sourceIds: string[]; compressed: boolean }>)[0]!;
+    assert.equal(record.compressed, false, 'premise: the blocked chunk is uncompressed');
+
+    const before = memory(path);
+    const { item, request } = await opened(path, config, (m) => m.exportMemoryRequest({ chunkRecordId: record.id }));
+    assert.deepEqual(request, sent[0], 'the export is the canonical (before: the no-tools retry, after the tool_use answer was reused)');
+    const dry = await opened(path, config, (m) => m.importExternalMemory(item, BODY, { by: 'operator' }));
+    assert.equal(dry.applied, false);
+    assert.equal(memory(path), before, 'the export and the dry run write nothing');
+    const applied = await opened(path, config, (m) => m.importExternalMemory(item, BODY, { by: 'operator' }, { apply: true }));
+    assert.equal(applied.applied, true, 'the text is installed (before: the canonical descriptor was refused)');
+    assert.deepEqual(summariesOf(path).find((s) => s.content === BODY)!.sourceIds, record.sourceIds);
+  });
+
+  it('merges: a group queued for the fallback after a block is exported and dry-run imported, writing nothing', async () => {
+    const path = await residentStore();
+    const config = { ...RESIDENT, compressionFallbackModel: 'other-model' };
+    await asResidentWith(path, config, blocks, async (manager) => { await manager.tick(); });
+    const queued = read(path, (store) => store.getStateJson(`${NS}/autobio:mergeQueue`) as Array<{ level: number; sourceIds: string[]; policyBlocked?: boolean; fallbackModel?: boolean }>)[0];
+    assert.ok(queued?.policyBlocked === true && queued.fallbackModel === true, 'setup: the blocked group waits for the fallback');
+
+    // Opening under this config queues the next group on load; the blocked one stays at the head.
+    const held = (): string => read(path, (store) => JSON.stringify([
+      (store.getStateJson(`${NS}/autobio:mergeQueue`) as unknown[])[0],
+      store.getStateJson(`${NS}/autobio:merge-quarantine`),
+      store.getStateJson(`${NS}/autobio:summaries`),
+    ]));
+    const before = held();
+    const { item } = await opened(path, config, (manager) => manager.exportMemoryRequest({ level: queued.level }));
+    assert.deepEqual(item.sourceIds, queued.sourceIds, 'the request is the blocked group\'s (before: rejected as after a block)');
+    const dry = await opened(path, config, (manager) => manager.importExternalMemory(item, BODY, { by: 'operator' }));
+    assert.equal(dry.applied, false);
+    assert.equal(held(), before, 'the blocked entry, the quarantine and the summaries are as they were');
+  });
+});
+
+async function asResidentWith(path: string, config: Record<string, unknown>, answer: Answer, body: (manager: ContextManager) => Promise<void>): Promise<void> {
+  const strategy = new AutobiographicalStrategy(config as never);
+  const manager = await ContextManager.open({ path, namespace: NS, strategy, membrane: membraneOf(answer) });
+  try {
+    await body(manager);
+  } finally {
+    manager.close();
+  }
+}
