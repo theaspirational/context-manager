@@ -18,6 +18,16 @@
     `[earlier messages were left out]` marker. Each compaction is recorded
     with the step that produced it (`method`) in the strategy's Chronicle
     slot (`${namespace}/compaction:state`), so a reopen and a branch keep it.
+  - The summary built without a model follows Hermes's static fallback: the
+    tail of the previous summary, user requests, the agent's own replies,
+    tool errors (an `isError` result or error words), tools and files touched,
+    and the last 8 turns before the cut, newest kept first in each section,
+    with keys, tokens and passwords redacted (`redactSecrets`, exported). Its
+    cap defaults to the size of a model summary (`summaryMaxTokens` x 4
+    characters), at most 10% of the budget and at least 2000 characters, so
+    it always fits beside the kept tail; `deterministicSummaryMaxChars` sets
+    it explicitly. `deterministicSummary` and `deterministicSummaryCap` are
+    protected, so a subclass can build its own.
   - While a compaction runs, `checkReadiness()` reports not ready for at most
     `readinessTimeoutMs`; a compile that would not fit meanwhile is refused
     with `OverBudgetError` (`clearedBy: ['compression']`), and after that

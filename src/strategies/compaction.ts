@@ -66,6 +66,10 @@ export interface CompactionOptions extends WindowedPassthroughOptions {
   summaryMaxTokens?: number;
   toolResultClipChars?: number;
   perMessageClipChars?: number;
+  /**
+   * Character cap of a summary built without a model. Default: the size of a
+   * model summary (summaryMaxTokens x 4), at most 10% of the budget, at least 2000.
+   */
   deterministicSummaryMaxChars?: number;
   /** Consecutive compactions that leave the window above the threshold before compaction pauses until a new message arrives (default 2). */
   maxIneffectiveCompactions?: number;
@@ -137,6 +141,11 @@ const DEFAULT_UPDATE_PROMPT = [
 const REQUEST_SLACK_TOKENS = 16;
 /** Shrink targets after a context-length rejection, as fractions of the rejected request. */
 const SHRINK_STEPS = [0.85, 0.7, 0.5, 0.35];
+/** Rough characters per token for the default cap of a summary built without a model. */
+const CHARS_PER_TOKEN = 4;
+/** The default cap of a summary built without a model is at most this share of the budget. */
+const DETERMINISTIC_BUDGET_FRACTION = 0.1;
+const DETERMINISTIC_MIN_CHARS = 2000;
 /** Most summary calls one chunked compaction makes; older exchanges beyond them are omitted with a marker. */
 const MAX_CHUNKS = 16;
 /** Records kept in the slot (the current summary's record is always kept). */
@@ -152,7 +161,7 @@ interface Resolved {
   summaryMaxTokens: number;
   toolResultClipChars: number;
   perMessageClipChars: number;
-  deterministicSummaryMaxChars: number;
+  deterministicSummaryMaxChars: number | undefined;
   maxIneffectiveCompactions: number;
   readinessTimeoutMs: number;
   deterministicFallback: boolean;
@@ -279,7 +288,7 @@ export class CompactionStrategy extends WindowedPassthroughStrategy {
       summaryMaxTokens: num('summaryMaxTokens', 4000),
       toolResultClipChars: num('toolResultClipChars', 2000),
       perMessageClipChars: num('perMessageClipChars', 6000),
-      deterministicSummaryMaxChars: num('deterministicSummaryMaxChars', 8000, 200),
+      deterministicSummaryMaxChars: options.deterministicSummaryMaxChars === undefined ? undefined : num('deterministicSummaryMaxChars', 8000, 200),
       maxIneffectiveCompactions: num('maxIneffectiveCompactions', 2),
       readinessTimeoutMs: num('readinessTimeoutMs', 120_000, 0),
       deterministicFallback: options.deterministicFallback !== false,
@@ -991,39 +1000,82 @@ export class CompactionStrategy extends WindowedPassthroughStrategy {
   // Step 6: a summary without a model
   // --------------------------------------------------------------------------
 
-  /** User requests, tools and files touched, and the tail of the previous summary, capped at deterministicSummaryMaxChars. */
+  /**
+   * The character cap of a summary built without a model. Set by
+   * `deterministicSummaryMaxChars` when given; otherwise the size of a model
+   * summary (`summaryMaxTokens`, about 4 characters a token), at most 10% of
+   * the budget, so the summary plus the kept tail (at most half the trigger
+   * level) stays well under the threshold. Never under 2000.
+   */
+  protected deterministicSummaryCap(): number {
+    if (this.opts.deterministicSummaryMaxChars !== undefined) return this.opts.deterministicSummaryMaxChars;
+    const modelSized = this.opts.summaryMaxTokens * CHARS_PER_TOKEN;
+    const budget = this.budgetTokens ?? this.lastBudget;
+    const budgetCap = budget ? Math.floor(budget * DETERMINISTIC_BUDGET_FRACTION) * CHARS_PER_TOKEN : Number.POSITIVE_INFINITY;
+    return Math.max(DETERMINISTIC_MIN_CHARS, Math.min(modelSized, budgetCap));
+  }
+
+  /**
+   * A summary assembled without a model from the span it replaces, after
+   * Hermes's static fallback: the tail of the previous summary, user
+   * requests, the agent's own replies, tool errors, tools and files touched,
+   * and the last turns of the span. Secrets are redacted. Each section has a
+   * share of the cap and keeps its newest items; the whole is capped too.
+   */
   protected deterministicSummary(span: readonly StoredMessage[], previous: string | undefined): string {
-    const max = this.opts.deterministicSummaryMaxChars;
+    const max = this.deterministicSummaryCap();
     const requests: string[] = [];
+    const replies: string[] = [];
+    const errors: string[] = [];
+    const lastTurns: string[] = [];
     const tools = new Map<string, number>();
     const files = new Set<string>();
     for (const m of span) {
+      const calls: string[] = [];
       for (const b of m.content) {
         if (b.type !== 'tool_use') continue;
         tools.set(b.name, (tools.get(b.name) ?? 0) + 1);
         collectPaths(b.input, files);
+        calls.push(b.name);
       }
-      if (this.isAgent(m) || m.content.some((b) => b.type === 'tool_result')) continue;
-      const text = m.content.filter((b) => b.type === 'text').map((b) => (b as { text: string }).text).join(' ').replace(/\s+/g, ' ').trim();
-      if (text) requests.push(clipMiddle(text, 400));
+      const text = redactSecrets(flat(m.content.filter((b) => b.type === 'text').map((b) => (b as { text: string }).text).join(' ')));
+      const results = m.content.filter((b): b is Extract<ContentBlock, { type: 'tool_result' }> => b.type === 'tool_result');
+      for (const r of results) {
+        const body = redactSecrets(flat(toolResultText(r.content)));
+        if (r.isError || ERROR_WORDS.test(body)) errors.push(`${r.toolName ? `${r.toolName}: ` : ''}${clipMiddle(body, 500)}`);
+      }
+      let role: string;
+      if (this.isAgent(m)) {
+        role = 'AGENT';
+        if (text) replies.push(clipMiddle(text, 600));
+      } else if (results.length > 0) {
+        role = 'TOOL';
+      } else {
+        role = 'USER';
+        if (text) requests.push(clipMiddle(text, 400));
+      }
+      const turnText = role === 'TOOL'
+        ? results.map((r) => `${r.toolName ?? 'result'}: ${redactSecrets(flat(toolResultText(r.content)))}`).join(' | ')
+        : text;
+      const line = [calls.length > 0 ? `tool calls: ${calls.slice(0, 6).join(', ')}` : '', turnText].filter(Boolean).join('; ');
+      if (line) lastTurns.push(`${role}: ${clipMiddle(line, 700)}`);
     }
+    const share = (fraction: number) => Math.floor(max * fraction);
     const parts = [DETERMINISTIC_NOTE];
-    if (previous?.trim()) parts.push(`Earlier summary (its most recent part):\n${clipHead(previous.trim(), Math.floor(max / 3))}`);
-    if (tools.size > 0) parts.push(`Tools used: ${[...tools].map(([name, count]) => `${name} x${count}`).join(', ')}`);
-    if (files.size > 0) parts.push(`Files touched: ${clipMiddle([...files].join(', '), Math.floor(max / 6))}`);
-    let room = max - parts.join('\n\n').length - 64;
-    const kept: string[] = [];
-    for (let i = requests.length - 1; i >= 0; i--) {
-      const line = `- ${requests[i]}`;
-      if (line.length + 1 > room) break;
-      kept.unshift(line);
-      room -= line.length + 1;
-    }
-    if (kept.length > 0) {
-      const which = kept.length < requests.length ? `the latest ${kept.length} of ${requests.length}` : 'oldest first';
-      parts.push(`User requests (${which}):\n${kept.join('\n')}`);
-    }
-    return clipMiddle(parts.join('\n\n'), max);
+    if (previous?.trim()) parts.push(`Earlier summary (its most recent part):\n${clipHead(redactSecrets(previous.trim()), share(0.25))}`);
+    const pushList = (title: string, items: string[], room: number, limit: number) => {
+      const section = newestWithin(items.slice(-limit), room);
+      if (section.length === 0) return;
+      const which = section.length < items.length ? `the latest ${section.length} of ${items.length}` : 'oldest first';
+      parts.push(`${title} (${which}):\n${section.join('\n')}`);
+    };
+    pushList('User requests', requests, share(0.15), Number.MAX_SAFE_INTEGER);
+    pushList('Agent replies', replies, share(0.2), 12);
+    pushList('Errors', errors, share(0.1), 5);
+    if (tools.size > 0) parts.push(`Tools used: ${clipMiddle([...tools].map(([name, count]) => `${name} x${count}`).join(', '), share(0.03))}`);
+    if (files.size > 0) parts.push(`Files touched: ${clipMiddle([...files].join(', '), share(0.05))}`);
+    pushList('Last turns before the cut', lastTurns, share(0.2), 8);
+    return clipMiddle(redactSecrets(parts.join('\n\n')), max);
   }
 }
 
@@ -1040,6 +1092,46 @@ function droppedSummary(previous: string | undefined): string {
   const prev = previous?.trim();
   if (!prev) return COMPACTION_DROPPED_MARKER;
   return prev.endsWith(COMPACTION_DROPPED_MARKER) ? prev : `${prev}\n\n${COMPACTION_DROPPED_MARKER}`;
+}
+
+/** Newest items first into `room` characters, returned oldest first as "- " lines. */
+function newestWithin(items: readonly string[], room: number): string[] {
+  const kept: string[] = [];
+  for (let i = items.length - 1; i >= 0; i--) {
+    const line = `- ${items[i]}`;
+    if (line.length + 1 > room) break;
+    kept.unshift(line);
+    room -= line.length + 1;
+  }
+  return kept;
+}
+
+function flat(text: string): string {
+  return text.replace(/\s+/g, ' ').trim();
+}
+
+/** Words that mark a tool result as an error worth keeping (as Hermes's fallback does). */
+const ERROR_WORDS = /\b(error|errors|failed|failure|exception|traceback|timeout|timed out|fatal|denied)\b/i;
+
+const SECRET_PATTERNS: Array<[RegExp, string]> = [
+  [/-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)/g, '[REDACTED PRIVATE KEY]'],
+  [/\b(?:sk|pk|rk)-[A-Za-z0-9_-]{16,}/g, '[REDACTED]'],
+  [/\bgithub_pat_[A-Za-z0-9_]{20,}/g, '[REDACTED]'],
+  [/\bgh[pousr]_[A-Za-z0-9]{20,}/g, '[REDACTED]'],
+  [/\bxox[abprs]-[A-Za-z0-9-]{10,}/g, '[REDACTED]'],
+  [/\bAKIA[0-9A-Z]{16}\b/g, '[REDACTED]'],
+  [/\bAIza[0-9A-Za-z_-]{30,}/g, '[REDACTED]'],
+  [/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/g, '[REDACTED]'],
+  [/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{12,}/gi, '$1 [REDACTED]'],
+  [/(\b[a-z][a-z0-9+.-]*:\/\/)[^\s/:@]+:[^\s/@]+@/gi, '$1[REDACTED]@'],
+  [/\b([A-Za-z0-9_.-]*(?:password|passwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key)[A-Za-z0-9_.-]*)(\s*["']?\s*[:=]\s*["']?)([^\s"',;}]{6,})/gi, '$1$2[REDACTED]'],
+];
+
+/** Credentials, keys and tokens in `text` replaced by [REDACTED]. Best effort, for summaries built without a model. */
+export function redactSecrets(text: string): string {
+  let out = text;
+  for (const [pattern, replacement] of SECRET_PATTERNS) out = out.replace(pattern, replacement);
+  return out;
 }
 
 /** Tool results longer than this are worth a stub. */

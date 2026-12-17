@@ -32,7 +32,7 @@ export type { Diagnostics } from './diagnostics.js';
 export { PassthroughStrategy } from './strategies/passthrough.js';
 export { WindowedPassthroughStrategy } from './strategies/windowed-passthrough.js';
 export type { WindowedPassthroughOptions } from './strategies/windowed-passthrough.js';
-export { CompactionStrategy, COMPACTION_DROPPED_MARKER } from './strategies/compaction.js';
+export { CompactionStrategy, COMPACTION_DROPPED_MARKER, redactSecrets } from './strategies/compaction.js';
 export type { CompactionOptions, CompactionRecord, CompactionMethod } from './strategies/compaction.js';
 export { filterMessageStoreView, mergeMessageStoreViews } from './message-view.js';
 export { AutobiographicalStrategy, type AutobiographicalProgressSnapshot, type Chunk } from './strategies/autobiographical.js';

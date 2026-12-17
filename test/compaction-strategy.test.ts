@@ -206,8 +206,11 @@ describe('CompactionStrategy: the fallback chain', () => {
     assert.match(summary, /^\[Automatic partial summary/);
     assert.match(summary, /read_file x\d+/);
     assert.match(summary, /\/src\/file0\.ts/);
-    assert.match(summary, /request 0:/);
-    assert.ok(summary.length <= 8000);
+    assert.match(summary, /request 14:/, 'the newest request is kept first');
+    assert.match(summary, /Agent replies/);
+    assert.match(summary, /Last turns before the cut/);
+    // Default cap: a model summary's size (300 x 4), at most 10% of the budget, at least 2000.
+    assert.ok(summary.length <= 2000, `summary of ${summary.length} chars is over the default cap`);
     await manager.close();
   });
 
@@ -355,5 +358,47 @@ describe('CompactionStrategy: persistence', () => {
     assert.equal(textOf(onBranch.messages[1]!.content), 'DURABLE SUMMARY');
     assert.equal(reopened.calls.length, 0);
     await reopened.manager.close();
+  });
+});
+
+describe('CompactionStrategy: the summary without a model', () => {
+  type Det = { deterministicSummary: (span: unknown[], previous?: string) => string; deterministicSummaryCap: () => number; lastBudget?: number };
+  const msg = (participant: string, content: ContentBlock[]) => ({ id: Math.random().toString(36), sequence: 0, participant, content, timestamp: new Date() });
+
+  it('keeps agent replies, tool errors, the last turns, and redacts secrets', () => {
+    const strategy = new CompactionStrategy({ ...BASE, deterministicSummaryMaxChars: 20_000 }) as unknown as Det;
+    const span = [
+      msg('User', [{ type: 'text', text: 'deploy it, the key is sk-ant-api03-abcdefghijklmnopqrstuvwx and password=hunter22secret' }]),
+      msg('Claude', [{ type: 'text', text: 'I decided to deploy to staging first.' }, { type: 'tool_use', id: 't1', name: 'bash', input: { path: '/srv/app.ts' } }]),
+      msg('User', [{ type: 'tool_result', toolUseId: 't1', toolName: 'bash', content: 'Error: connection refused, token ghp_abcdefghijklmnopqrstuvwxyz0123456789' }]),
+      msg('Claude', [{ type: 'text', text: 'Staging is down, I will retry after the restart.' }]),
+      msg('User', [{ type: 'tool_result', toolUseId: 't2', toolName: 'read_file', content: 'plain content', isError: true }]),
+    ];
+    const summary = strategy.deterministicSummary(span, 'Earlier: Bearer abcdefghijklmnopqrstuvwxyz used');
+    assert.match(summary, /Agent replies \(oldest first\):\n- I decided to deploy to staging first\./);
+    assert.match(summary, /Errors \(oldest first\):\n- bash: Error: connection refused/);
+    assert.match(summary, /- read_file: plain content/, 'an isError result counts as an error');
+    assert.match(summary, /Last turns before the cut/);
+    assert.match(summary, /AGENT: tool calls: bash; I decided/);
+    assert.match(summary, /TOOL: bash: Error/);
+    assert.match(summary, /Files touched: \/srv\/app\.ts/);
+    for (const secret of ['sk-ant-api03-abcdefghijklmnopqrstuvwx', 'hunter22secret', 'ghp_abcdefghijklmnopqrstuvwxyz0123456789', 'Bearer abcdefghijklmnopqrstuvwxyz']) {
+      assert.ok(!summary.includes(secret), `${secret} leaked`);
+    }
+    assert.match(summary, /\[REDACTED\]/);
+  });
+
+  it('sizes the default cap from summaryMaxTokens and the budget, and honours an explicit cap', () => {
+    const big = new CompactionStrategy({ ...BASE, summaryMaxTokens: 4000 }) as unknown as Det;
+    assert.equal(big.deterministicSummaryCap(), 16_000, 'no budget known: the size of a model summary');
+    big.lastBudget = 200_000;
+    assert.equal(big.deterministicSummaryCap(), 16_000, '10% of a 200k budget is more than a model summary');
+    big.lastBudget = 30_000;
+    assert.equal(big.deterministicSummaryCap(), 12_000, '10% of a 30k budget');
+    big.lastBudget = 1_000;
+    assert.equal(big.deterministicSummaryCap(), 2000, 'never under 2000');
+    const explicit = new CompactionStrategy({ ...BASE, deterministicSummaryMaxChars: 5000 }) as unknown as Det;
+    explicit.lastBudget = 200_000;
+    assert.equal(explicit.deterministicSummaryCap(), 5000);
   });
 });
