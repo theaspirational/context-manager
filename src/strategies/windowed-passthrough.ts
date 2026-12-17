@@ -228,10 +228,10 @@ const DEFAULT_MAX_LIVE_IMAGE_BYTES = 0;
  * the oversized window instead.
  */
 export class WindowedPassthroughStrategy implements ContextStrategy {
-  readonly name = 'windowed-passthrough';
+  readonly name: string = 'windowed-passthrough';
   readonly maxMessageTokens?: number;
   /** Renders the window raw; history before the anchor is not rendered, but for its system changes. */
-  readonly renderedForms = ['raw', 'omitted'] as const;
+  readonly renderedForms: ReadonlyArray<'raw' | 'summary' | 'omitted'> = ['raw', 'omitted'];
 
   private readonly reAnchorFraction: number;
   private readonly anchorStateIdOverride?: string;
@@ -278,7 +278,7 @@ export class WindowedPassthroughStrategy implements ContextStrategy {
   private stateId: string | null = null;
   /** Its namespace, set in initialize(), which its stderr lines name (#239). */
   private ns = '';
-  private readonly diag: Diagnostics = namespaceDiagnostics(() => this.ns);
+  protected readonly diag: Diagnostics = namespaceDiagnostics(() => this.ns);
   /** The branch (name + generation) the in-memory state was loaded from. */
   private loadedBranch: StoreBranchGeneration | null = null;
   /** Content identity of the previous committed compile's entries. */
@@ -582,7 +582,7 @@ export class WindowedPassthroughStrategy implements ContextStrategy {
    * naming another `v` is another version's and loads as no anchor (see
    * the class doc).
    */
-  private loadBranchState(): void {
+  protected loadBranchState(): void {
     this.anchor = 0;
     this.anchorOrdinal = null;
     this.anchorMoved = false;
@@ -657,7 +657,7 @@ export class WindowedPassthroughStrategy implements ContextStrategy {
    * manager (undo/redo do). Detect that via the store's branch generation
    * and reload, so the window is always the current branch's.
    */
-  private syncToBranch(): void {
+  protected syncToBranch(): void {
     if (!this.store) return;
     const current = observeStoreBranch(this.store);
     if (
@@ -842,8 +842,11 @@ export class WindowedPassthroughStrategy implements ContextStrategy {
   }
 
   /** A stored message's content as select sends it under the per-message
-   *  cap: the content itself when no cap is set or nothing needs cutting. */
-  private cappedContent(msg: StoredMessage): ContentBlock[] {
+   *  cap: the content itself when no cap is set or nothing needs cutting.
+   *  select prices and sends what this returns, and renderAsNewest renders
+   *  it, so a subclass that reshapes a message here (CompactionStrategy's
+   *  pruned tool results) is priced as it is sent. */
+  protected cappedContent(msg: StoredMessage): ContentBlock[] {
     const cap = this.maxMessageTokens ?? 0;
     return cap <= 0 ? msg.content : truncateContent(msg.content, cap);
   }
@@ -898,6 +901,20 @@ export class WindowedPassthroughStrategy implements ContextStrategy {
       if (i !== undefined && !shown(i) && holdsSystemChange(messages[i]!.content)) return this.cappedContent(messages[i]!);
       return rendered.get(id) ?? null;
     });
+  }
+
+  /**
+   * The position in `messages` (the view, as select reads it) of the first
+   * message at or after the anchor: where select's window starts before any
+   * re-anchor. Read as a preview, so a sequence anchor not yet converted to
+   * an ordinal is converted for this read alone (see presentedAnchor).
+   */
+  protected windowStart(messages: readonly StoredMessage[]): number {
+    this.syncToBranch();
+    const shown = this.atOrAfterAnchor(this.presentedAnchor(true));
+    let start = 0;
+    while (start < messages.length && !shown(messages[start]!)) start++;
+    return start;
   }
 
   /** 'window' when the last committed select moved the window's start. */
