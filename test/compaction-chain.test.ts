@@ -92,6 +92,67 @@ describe('compactTranscript', () => {
     assert.ok(warnings.some((w) => /shrinking/.test(w)));
   });
 
+  it('summarizes in one call with largeWindowModel when the span fits only its window, with no chunks', async () => {
+    const fake = fakeMembrane((req) => `from ${req.config.model}`);
+    const result = await compactTranscript(transcript(20, 1500), undefined, {
+      membrane: fake.membrane, model: 'small', largeWindowModel: 'big', summaryMaxTokens: 200,
+      summarizerContextTokens: (m) => (m === 'big' ? 200_000 : 3000),
+    });
+    assert.deepStrictEqual(
+      { summary: result.summary, method: result.method, model: result.model, chunks: result.chunks, level: result.level },
+      { summary: 'from big', method: 'summarized', model: 'big', chunks: 1, level: 0 },
+    );
+    assert.deepStrictEqual(fake.calls.map((c) => c.config.model), ['big']);
+  });
+
+  it('goes to largeWindowModel first when it needs less reduction than model', async () => {
+    const fake = fakeMembrane((req) => `from ${req.config.model}`);
+    // Fits 'small' only with the tool results clipped or left out; fits 'big' whole.
+    const result = await compactTranscript(transcript(4, 4000), undefined, {
+      membrane: fake.membrane, model: 'small', largeWindowModel: 'big', summaryMaxTokens: 200, toolResultClipChars: 200,
+      summarizerContextTokens: (m) => (m === 'big' ? 200_000 : 6000),
+    });
+    assert.deepStrictEqual([result.model, result.level, fake.calls.length], ['big', 0, 1]);
+  });
+
+  it('keeps model when both fit the span whole', async () => {
+    const fake = fakeMembrane((req) => `from ${req.config.model}`);
+    const result = await compactTranscript(transcript(2), undefined, {
+      membrane: fake.membrane, model: 'small', largeWindowModel: 'big',
+      summarizerContextTokens: (m) => (m === 'big' ? 200_000 : 50_000),
+    });
+    assert.deepStrictEqual([result.model, fake.calls.length], ['small', 1]);
+  });
+
+  it('tries largeWindowModel after model rejects every shrunken request', async () => {
+    const fake = fakeMembrane((req) => (req.config.model === 'small' ? contextLengthError('too long') : 'from big'));
+    const result = await compactTranscript(transcript(4), undefined, {
+      membrane: fake.membrane, model: 'small', largeWindowModel: 'big',
+      summarizerContextTokens: (m) => (m === 'big' ? 200_000 : 50_000),
+    });
+    assert.deepStrictEqual([result.summary, result.model, result.method], ['from big', 'big', 'summarized']);
+    assert.ok(fake.calls.filter((c) => c.config.model === 'small').length >= 2, 'small was asked again smaller first');
+  });
+
+  it('chunks with the larger window only when neither fits, each chunk folded into the summary of the ones before', async () => {
+    const fake = fakeMembrane((req, n) => `summary ${n} by ${req.config.model}`);
+    const result = await compactTranscript(transcript(20, 1500), undefined, {
+      membrane: fake.membrane, model: 'small', largeWindowModel: 'big', summaryMaxTokens: 200,
+      summarizerContextTokens: (m) => (m === 'big' ? 6000 : 3000),
+    });
+    assert.strictEqual(result.method, 'chunked');
+    assert.strictEqual(result.model, 'big');
+    assert.ok(fake.calls.every((c) => c.config.model === 'big'));
+    assert.ok(fake.calls.length > 1);
+    for (let k = 1; k < fake.calls.length; k++) {
+      const prompt = (fake.calls[k]!.messages[0]!.content[0] as { text: string }).text;
+      assert.ok(prompt.includes(`<previous-summary>\nsummary ${k} by big\n</previous-summary>`), `chunk ${k + 1} carries the summary so far`);
+      // Each chunk starts at a user request: no cut inside an exchange.
+      assert.match(prompt, /<transcript>\n(\[\d+ older exchanges omitted\]\n\n)?\[User\]: request \d+/);
+    }
+    assert.strictEqual(result.summary, `summary ${fake.calls.length} by big`);
+  });
+
   it('tries the fallback model once after another failure', async () => {
     const fake = fakeMembrane((req) => (req.config.model === 'primary' ? serverError('down') : 'from fallback'));
     const result = await compactTranscript(transcript(2), undefined, {
