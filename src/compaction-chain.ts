@@ -17,14 +17,12 @@ import { describeThrown } from './describe-thrown.js';
  *
  * The steps, each run only when the one before did not succeed (the result's
  * `method` names the one that did):
- *  1. summarize the whole span in one call ('summarized'), with `model` or
- *     `largeWindowModel`, whichever fits it with the least reduction (levels
- *     0-3; `model` on a tie), then the other one; a larger window comes before
- *     any cutting;
- *  2. only when neither fits the span in one call: summarize it in chunks of
- *     whole exchanges, oldest first, each call folding the next chunk into the
- *     running summary of the chunks before it ('chunked'), with the model of
- *     the two that has the larger window;
+ *  1. summarize the whole span with `model` in one call, the input reduced up
+ *     front, level by level, to fit the summarizer's window ('summarized');
+ *  2. only when it does not fit in one call: summarize it in chunks of whole
+ *     exchanges, oldest first, each call folding the next chunk into the
+ *     running summary of the chunks before it ('chunked'), starting below any
+ *     size the model already rejected as too long;
  *  3. after a context-length rejection, rebuild at 85/70/50/35% of the
  *     rejected size;
  *  4. after any other failure, try `fallbackModel` once;
@@ -67,14 +65,7 @@ export interface CompactionChainOptions {
   membrane?: Pick<Membrane, 'complete'>;
   /** Model that writes the summary. Unset: no model call is made. */
   model?: string;
-  /**
-   * A summarizer with a larger window than `model`, tried for the whole span in
-   * one call before the span is cut into chunks: when it fits the span with
-   * less reduction than `model` it goes first, and when it alone fits it is
-   * the one used. Chunks, when they are still needed, go to it too.
-   */
-  largeWindowModel?: string;
-  /** Tried once when the summarizers above fail for a reason other than the request not fitting a window. */
+  /** Tried once when `model` fails for a reason other than the request not fitting its window. */
   fallbackModel?: string;
   /**
    * The summarizer's context window, as a number or per model. Default:
@@ -278,43 +269,31 @@ class Chain {
   }
 
   /**
-   * The one-call summary with `model` and `largeWindowModel` (least reduction
-   * first), then the chunked one with the larger window of the two, each with
-   * its shrink ladder, then `fallbackModel` once after a failure that was not
+   * The one-call summary with `model`, then the chunked one, each with its
+   * shrink ladder, then `fallbackModel` once after a failure that was not
    * about size. Null when no model succeeded.
    */
   private async summarizeWithModels(
     span: CompactionChainMessage[], previous: string | undefined,
   ): Promise<SpanSummary | null> {
-    const primary = this.options.model;
-    if (!primary || !this.options.membrane) return null;
-    const large = this.options.largeWindowModel;
-    const candidates = large && large !== primary ? [primary, large] : [primary];
+    const model = this.options.model;
+    if (!model || !this.options.membrane) return null;
     let failure: unknown;
-    // Step 1: the whole span in one call, the model that needs the least reduction first.
-    const order = candidates
-      .map((model, i) => ({ model, i, level: this.oneCallLevel(model, span, previous) }))
-      .sort((x, y) => (x.level ?? 9) - (y.level ?? 9) || x.i - y.i);
-    const rejectedBelow = new Map<string, number>();
-    for (const { model } of order) {
-      const outcome = await this.withShrinking(model, (budget) => this.summarizeOnce(model, span, previous, budget));
-      if ('summary' in outcome) return outcome.summary;
-      if (outcome.failure !== undefined) failure ??= outcome.failure;
-      if (outcome.rejectedBelow !== undefined) rejectedBelow.set(model, outcome.rejectedBelow);
-    }
-    // Step 2: chunks, only when no one-call summary fit and nothing failed for another reason.
+    // Step 1: the whole span in one call.
+    const once = await this.withShrinking(model, (budget) => this.summarizeOnce(model, span, previous, budget));
+    if ('summary' in once) return once.summary;
+    failure = once.failure;
+    // Step 2: chunks, only when the span did not fit in one call; a size already rejected is not asked again.
     if (failure === undefined) {
-      const model = candidates.reduce((best, m) => (this.summarizerWindow(m) > this.summarizerWindow(best) ? m : best));
-      this.warn(`[compaction] the span fits no summarizer in one call; summarizing it in chunks with ${model}`);
-      // A size the model already rejected is not asked again: chunks start below it.
-      const outcome = await this.withShrinking(model, (budget) => this.summarizeChunked(model, span, previous, budget), rejectedBelow.get(model));
-      if ('summary' in outcome) return outcome.summary;
-      if (outcome.failure === undefined) return null;
-      failure = outcome.failure;
+      this.warn(`[compaction] the span does not fit ${model} in one call; summarizing it in chunks`);
+      const chunked = await this.withShrinking(model, (budget) => this.summarizeChunked(model, span, previous, budget), once.rejectedBelow);
+      if ('summary' in chunked) return chunked.summary;
+      if (chunked.failure === undefined) return null;
+      failure = chunked.failure;
     }
     // Step 4: the fallback model once.
     const fallback = this.options.fallbackModel;
-    if (!fallback || candidates.includes(fallback)) return null;
+    if (!fallback || fallback === model) return null;
     try {
       return (await this.summarizeOnce(fallback, span, previous)) ?? (await this.summarizeChunked(fallback, span, previous));
     } catch (err) {
@@ -359,12 +338,6 @@ class Chain {
     }
     this.warn(`[compaction] ${model} rejected every shrunken summary request`);
     return gaveUp();
-  }
-
-  /** The lowest reduction level at which the span fits `model` in one call, or null. */
-  private oneCallLevel(model: string, span: CompactionChainMessage[], previous: string | undefined): number | null {
-    const { budget, prev } = this.budgetFor(model, previous);
-    return this.fitLevels(span, prev, budget)?.level ?? null;
   }
 
   private summarizerWindow(model: string): number {

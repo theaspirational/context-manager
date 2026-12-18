@@ -62,11 +62,8 @@ export interface CompactingOptions extends WindowedPassthroughOptions {
    *  goes straight to the deterministic summary (the strategy context does
    *  not expose the agent's model). */
   compressionModel?: string;
-  /** A summarizer with a larger window, tried for the whole span in one call
-   *  before the span is cut into chunks (see compactTranscript). */
-  largeWindowModel?: string;
-  /** Tried once when the summarizers fail for a reason other than the
-   *  request not fitting a window. */
+  /** Tried once when the compression model fails for a reason other than the
+   *  request not fitting its window. */
   fallbackModel?: string;
   /** Room kept free under the budget: compaction is due once the priced
    *  window passes budget − reserveTokens (default 16384, at most half the budget). */
@@ -158,10 +155,10 @@ interface Levels { budget: number; threshold: number; trigger: number; keep: num
  * A compaction always finishes. Its steps, each run only when the one before
  * did not succeed (the record's `method` names the one that did):
  *  1. prune old tool results to stubs when that alone is enough ('pruned');
- *  2. summarize in one call ('summarized'), with the compression model or
- *     `largeWindowModel`, whichever fits the span with the least reduction;
- *  3. only when neither fits: summarize in chunks of whole exchanges, each
- *     folded into the running summary, with the larger window ('chunked');
+ *  2. summarize, with the summarizer input reduced up front, level by level,
+ *     to fit the summarizer's window ('summarized');
+ *  3. only when it does not fit in one call: summarize in chunks of whole
+ *     exchanges, each folded into the running summary ('chunked');
  *  4. after a context-length rejection, rebuild at 85/70/50/35% of the
  *     rejected size;
  *  5. after any other failure, try `fallbackModel` once;
@@ -183,7 +180,6 @@ export class CompactingStrategy extends WindowedPassthroughStrategy {
   private readonly opts: Resolved;
   private readonly compressionModel?: string;
   private readonly fallbackModel?: string;
-  private readonly largeWindowModel?: string;
   private readonly budgetTokens?: number;
   private readonly summarizerContextTokens?: number;
   private readonly compactionStateIdOverride?: string;
@@ -245,7 +241,6 @@ export class CompactingStrategy extends WindowedPassthroughStrategy {
     };
     this.compressionModel = options.compressionModel;
     this.fallbackModel = options.fallbackModel;
-    this.largeWindowModel = options.largeWindowModel;
     if (options.budgetTokens !== undefined) this.budgetTokens = num('budgetTokens', 0);
     if (options.summarizerContextTokens !== undefined) this.summarizerContextTokens = num('summarizerContextTokens', 0);
     this.compactionStateIdOverride = options.compactionStateId;
@@ -606,7 +601,6 @@ export class CompactingStrategy extends WindowedPassthroughStrategy {
       result = await compactTranscript(span, previous, {
         ...(membrane ? { membrane } : {}),
         ...(primary ? { model: primary } : {}),
-        ...(this.largeWindowModel ? { largeWindowModel: this.largeWindowModel } : {}),
         ...(this.fallbackModel ? { fallbackModel: this.fallbackModel } : {}),
         summarizerContextTokens: (model) => this.summarizerWindow(model),
         summaryMaxTokens: this.opts.summaryMaxTokens,
