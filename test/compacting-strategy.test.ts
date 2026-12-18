@@ -6,11 +6,11 @@ import { join } from 'node:path';
 import { contextLengthError, serverError, type ContentBlock, type NormalizedRequest } from '@animalabs/membrane';
 import {
   COMPACTION_DROPPED_MARKER,
-  CompactionStrategy,
+  CompactingStrategy,
   ContextManager,
   OverBudgetError,
   defaultTokenEstimator,
-  type CompactionOptions,
+  type CompactingOptions,
 } from '../src/index.js';
 
 const dirs: string[] = [];
@@ -25,7 +25,7 @@ after(() => {
 
 // usable 3800; with reserveTokens 600 the threshold is 3200.
 const BUDGET = { maxTokens: 4000, reserveForResponse: 200 };
-const BASE: CompactionOptions = {
+const BASE: CompactingOptions = {
   compressionModel: 'fake-summarizer',
   reserveTokens: 600,
   backgroundFraction: 1,
@@ -54,8 +54,8 @@ function fakeMembrane(handler: Handler) {
   return { calls, membrane: membrane as never };
 }
 
-async function open(options: CompactionOptions, handler: Handler, path = freshPath()) {
-  const strategy = new CompactionStrategy({ ...BASE, ...options });
+async function open(options: CompactingOptions, handler: Handler, path = freshPath()) {
+  const strategy = new CompactingStrategy({ ...BASE, ...options });
   const fake = fakeMembrane(handler);
   const manager = await ContextManager.open({ path, strategy, membrane: fake.membrane });
   return { manager, strategy, calls: fake.calls, path };
@@ -82,7 +82,7 @@ const shape = (messages: Array<{ participant: string; content: ContentBlock[] }>
   messages.map((m) => JSON.stringify([m.participant, m.content]));
 
 /** Turns until a compaction lands, compiling and ticking after each. */
-async function driveUntilCompaction(manager: ContextManager, strategy: CompactionStrategy, from = 0, max = 60): Promise<number> {
+async function driveUntilCompaction(manager: ContextManager, strategy: CompactingStrategy, from = 0, max = 60): Promise<number> {
   const before = strategy.getCompactionRecords().length;
   for (let i = from; i < from + max; i++) {
     addTurn(manager, i);
@@ -103,7 +103,7 @@ function assertToolPairs(messages: Array<{ content: ContentBlock[] }>): void {
   }
 }
 
-describe('CompactionStrategy: trigger and cut', () => {
+describe('CompactingStrategy: trigger and cut', () => {
   it('compacts once the window passes budget − reserveTokens, at a turn start, never between a tool call and its result', async () => {
     const { manager, strategy, calls } = await open({}, () => 'SUMMARY ONE');
     const last = await driveUntilCompaction(manager, strategy);
@@ -129,7 +129,7 @@ describe('CompactionStrategy: trigger and cut', () => {
   });
 });
 
-describe('CompactionStrategy: cache stability and re-compaction', () => {
+describe('CompactingStrategy: cache stability and re-compaction', () => {
   it('keeps the prefix byte-stable between compactions and updates the summary with only the new span', async () => {
     let n = 0;
     const { manager, strategy, calls } = await open({}, () => `SUMMARY-${++n}`);
@@ -159,7 +159,7 @@ describe('CompactionStrategy: cache stability and re-compaction', () => {
   });
 });
 
-describe('CompactionStrategy: the summarizer input always fits', () => {
+describe('CompactingStrategy: the summarizer input always fits', () => {
   it('reduces and chunks the span for a tiny summarizer window, and clips a single exchange that alone is too big', async () => {
     const WINDOW = 700;
     let n = 0;
@@ -193,7 +193,7 @@ describe('CompactionStrategy: the summarizer input always fits', () => {
   });
 });
 
-describe('CompactionStrategy: the fallback chain', () => {
+describe('CompactingStrategy: the fallback chain', () => {
   it('writes a deterministic summary when every shrink is rejected', async () => {
     const { manager, strategy, calls } = await open({ fallbackModel: 'other' }, () => contextLengthError('prompt is too long'));
     await assert.doesNotReject(driveUntilCompaction(manager, strategy));
@@ -280,7 +280,7 @@ describe('CompactionStrategy: the fallback chain', () => {
   });
 });
 
-describe('CompactionStrategy: guards', () => {
+describe('CompactingStrategy: guards', () => {
   it('pauses after maxIneffectiveCompactions compactions that leave the window above the threshold, until a new message', async () => {
     const warnings: string[] = [];
     const warn = console.warn;
@@ -337,7 +337,7 @@ describe('CompactionStrategy: guards', () => {
   });
 });
 
-describe('CompactionStrategy: persistence', () => {
+describe('CompactingStrategy: persistence', () => {
   it('keeps the summary across a reopen and on a branch', async () => {
     const path = freshPath();
     const first = await open({}, () => 'DURABLE SUMMARY', path);
@@ -361,12 +361,12 @@ describe('CompactionStrategy: persistence', () => {
   });
 });
 
-describe('CompactionStrategy: the summary without a model', () => {
+describe('CompactingStrategy: the summary without a model', () => {
   type Det = { deterministicSummary: (span: unknown[], previous?: string) => string; deterministicSummaryCap: () => number; lastBudget?: number };
   const msg = (participant: string, content: ContentBlock[]) => ({ id: Math.random().toString(36), sequence: 0, participant, content, timestamp: new Date() });
 
   it('keeps agent replies, tool errors, the last turns, and redacts secrets', () => {
-    const strategy = new CompactionStrategy({ ...BASE, deterministicSummaryMaxChars: 20_000 }) as unknown as Det;
+    const strategy = new CompactingStrategy({ ...BASE, deterministicSummaryMaxChars: 20_000 }) as unknown as Det;
     const span = [
       msg('User', [{ type: 'text', text: 'deploy it, the key is sk-ant-api03-abcdefghijklmnopqrstuvwx and password=hunter22secret' }]),
       msg('Claude', [{ type: 'text', text: 'I decided to deploy to staging first.' }, { type: 'tool_use', id: 't1', name: 'bash', input: { path: '/srv/app.ts' } }]),
@@ -389,7 +389,7 @@ describe('CompactionStrategy: the summary without a model', () => {
   });
 
   it('sizes the default cap from summaryMaxTokens and the budget, and honours an explicit cap', () => {
-    const big = new CompactionStrategy({ ...BASE, summaryMaxTokens: 4000 }) as unknown as Det;
+    const big = new CompactingStrategy({ ...BASE, summaryMaxTokens: 4000 }) as unknown as Det;
     assert.equal(big.deterministicSummaryCap(), 16_000, 'no budget known: the size of a model summary');
     big.lastBudget = 200_000;
     assert.equal(big.deterministicSummaryCap(), 16_000, '10% of a 200k budget is more than a model summary');
@@ -397,7 +397,7 @@ describe('CompactionStrategy: the summary without a model', () => {
     assert.equal(big.deterministicSummaryCap(), 12_000, '10% of a 30k budget');
     big.lastBudget = 1_000;
     assert.equal(big.deterministicSummaryCap(), 2000, 'never under 2000');
-    const explicit = new CompactionStrategy({ ...BASE, deterministicSummaryMaxChars: 5000 }) as unknown as Det;
+    const explicit = new CompactingStrategy({ ...BASE, deterministicSummaryMaxChars: 5000 }) as unknown as Det;
     explicit.lastBudget = 200_000;
     assert.equal(explicit.deterministicSummaryCap(), 5000);
   });

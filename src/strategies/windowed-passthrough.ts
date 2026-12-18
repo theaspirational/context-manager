@@ -844,7 +844,7 @@ export class WindowedPassthroughStrategy implements ContextStrategy {
   /** A stored message's content as select sends it under the per-message
    *  cap: the content itself when no cap is set or nothing needs cutting.
    *  select prices and sends what this returns, and renderAsNewest renders
-   *  it, so a subclass that reshapes a message here (CompactionStrategy's
+   *  it, so a subclass that reshapes a message here (CompactingStrategy's
    *  pruned tool results) is priced as it is sent. */
   protected cappedContent(msg: StoredMessage): ContentBlock[] {
     const cap = this.maxMessageTokens ?? 0;

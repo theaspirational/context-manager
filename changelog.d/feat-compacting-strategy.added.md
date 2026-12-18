@@ -1,4 +1,4 @@
-- `CompactionStrategy` (`src/strategies/compaction.ts`), the simple coding-agent
+- `CompactingStrategy` (`src/strategies/compacting.ts`), the simple coding-agent
   compaction mode: a `WindowedPassthroughStrategy` whose anchor jumps are
   summarized instead of dropped. Once the priced window passes
   `budget − reserveTokens` (or `backgroundFraction` of the budget, in the

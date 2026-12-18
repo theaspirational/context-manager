@@ -24,7 +24,7 @@ import { holdsSystemChange } from '../system-changes.js';
 import { capContent } from './message-cap.js';
 import { WindowedPassthroughStrategy, type WindowedPassthroughOptions } from './windowed-passthrough.js';
 
-/** Which step of the fallback chain produced a compaction (see CompactionStrategy). */
+/** Which step of the fallback chain produced a compaction (see CompactingStrategy). */
 export type CompactionMethod = 'pruned' | 'summarized' | 'chunked' | 'deterministic' | 'dropped';
 
 /** One compaction, as persisted in the strategy's Chronicle slot. */
@@ -47,7 +47,7 @@ export interface CompactionRecord {
   chunks?: number;
 }
 
-export interface CompactionOptions extends WindowedPassthroughOptions {
+export interface CompactingOptions extends WindowedPassthroughOptions {
   /** Model that writes summaries. Unset: no model call is made, and compaction
    *  goes straight to the deterministic summary (the strategy context does
    *  not expose the agent's model). */
@@ -223,8 +223,8 @@ class CompactionSuperseded extends Error { override name = 'CompactionSuperseded
  * 'compression'), and once that time has passed it drops the span instead
  * (step 7), so the agent never stalls.
  */
-export class CompactionStrategy extends WindowedPassthroughStrategy {
-  override readonly name: string = 'compaction';
+export class CompactingStrategy extends WindowedPassthroughStrategy {
+  override readonly name: string = 'compacting';
   override readonly renderedForms: ReadonlyArray<'raw' | 'summary' | 'omitted'> = ['raw', 'summary', 'omitted'];
 
   private readonly opts: Resolved;
@@ -261,25 +261,25 @@ export class CompactionStrategy extends WindowedPassthroughStrategy {
   private pausedAt: MessageId | null | undefined;
   private noModelReported = false;
 
-  constructor(options: CompactionOptions = {}) {
+  constructor(options: CompactingOptions = {}) {
     super(options);
-    const num = (name: keyof CompactionOptions, fallback: number, min = 1): number => {
+    const num = (name: keyof CompactingOptions, fallback: number, min = 1): number => {
       const value = options[name] ?? fallback;
       if (typeof value !== 'number' || !Number.isFinite(value) || value < min) {
-        throw new Error(`CompactionStrategy: ${name} must be a finite number of at least ${min}, got ${String(value)}`);
+        throw new Error(`CompactingStrategy: ${name} must be a finite number of at least ${min}, got ${String(value)}`);
       }
       return value;
     };
     const backgroundFraction = options.backgroundFraction ?? 0.8;
     if (!(backgroundFraction > 0 && backgroundFraction <= 1)) {
-      throw new Error(`CompactionStrategy: backgroundFraction must be in (0, 1], got ${backgroundFraction}`);
+      throw new Error(`CompactingStrategy: backgroundFraction must be in (0, 1], got ${backgroundFraction}`);
     }
     const summaryPrompt = options.instructions?.summary ?? DEFAULT_SUMMARY_PROMPT;
     const updatePrompt = options.instructions?.update ?? DEFAULT_UPDATE_PROMPT;
     const once = (text: string, name: string) => text.split(`{${name}}`).length === 2;
-    if (!once(summaryPrompt, 'transcript')) throw new Error('CompactionStrategy: instructions.summary must hold {transcript} once');
+    if (!once(summaryPrompt, 'transcript')) throw new Error('CompactingStrategy: instructions.summary must hold {transcript} once');
     if (!once(updatePrompt, 'transcript') || !once(updatePrompt, 'previous')) {
-      throw new Error('CompactionStrategy: instructions.update must hold {transcript} and {previous} once each');
+      throw new Error('CompactingStrategy: instructions.update must hold {transcript} and {previous} once each');
     }
     this.opts = {
       reserveTokens: num('reserveTokens', 16384, 0),
