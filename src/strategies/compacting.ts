@@ -157,7 +157,8 @@ interface Levels { budget: number; threshold: number; trigger: number; keep: num
  *  1. prune old tool results to stubs when that alone is enough ('pruned');
  *  2. summarize, with the summarizer input reduced up front, level by level,
  *     to fit the summarizer's window ('summarized');
- *  3. summarize in chunks, each updating the running summary ('chunked');
+ *  3. only when it does not fit in one call: summarize in chunks of whole
+ *     exchanges, each folded into the running summary ('chunked');
  *  4. after a context-length rejection, rebuild at 85/70/50/35% of the
  *     rejected size;
  *  5. after any other failure, try `fallbackModel` once;

@@ -17,9 +17,12 @@ import { describeThrown } from './describe-thrown.js';
  *
  * The steps, each run only when the one before did not succeed (the result's
  * `method` names the one that did):
- *  1. summarize with `model`, the input reduced up front, level by level, to
- *     fit the summarizer's window ('summarized');
- *  2. summarize in chunks, each updating the running summary ('chunked');
+ *  1. summarize the whole span with `model` in one call, the input reduced up
+ *     front, level by level, to fit the summarizer's window ('summarized');
+ *  2. only when it does not fit in one call: summarize it in chunks of whole
+ *     exchanges, oldest first, each call folding the next chunk into the
+ *     running summary of the chunks before it ('chunked'), starting below any
+ *     size the model already rejected as too long;
  *  3. after a context-length rejection, rebuild at 85/70/50/35% of the
  *     rejected size;
  *  4. after any other failure, try `fallbackModel` once;
@@ -155,6 +158,8 @@ const MAX_CHUNKS = 16;
 class SummaryFailure extends Error { override name = 'SummaryFailure'; }
 /** The summarizer input can't be made to fit at all. */
 class NoRoomForSummary extends Error { override name = 'NoRoomForSummary'; }
+/** What one model's summary of the span came to. */
+interface SpanSummary { summary: string; model: string; level: number; chunks: number }
 /** The chain's signal was aborted while it ran; nothing it built should be used. */
 export class CompactionAborted extends Error { override name = 'CompactionAborted'; }
 
@@ -263,46 +268,76 @@ class Chain {
     if (this.options.signal?.aborted) throw new CompactionAborted();
   }
 
-  /** Primary model with its shrink ladder, then the fallback model once. Null when no model succeeded. */
+  /**
+   * The one-call summary with `model`, then the chunked one, each with its
+   * shrink ladder, then `fallbackModel` once after a failure that was not
+   * about size. Null when no model succeeded.
+   */
   private async summarizeWithModels(
     span: CompactionChainMessage[], previous: string | undefined,
-  ): Promise<{ summary: string; model: string; level: number; chunks: number } | null> {
-    const primary = this.options.model;
-    if (!primary || !this.options.membrane) return null;
-    let rejected = 0;
+  ): Promise<SpanSummary | null> {
+    const model = this.options.model;
+    if (!model || !this.options.membrane) return null;
     let failure: unknown;
-    for (let attempt = 0; attempt <= SHRINK_STEPS.length; attempt++) {
-      const inputBudget = attempt === 0 ? undefined : Math.floor(rejected * SHRINK_STEPS[attempt - 1]!);
-      try {
-        return await this.summarizeSpan(primary, span, previous, inputBudget);
-      } catch (err) {
-        if (err instanceof CompactionAborted || isAbort(err)) throw new CompactionAborted();
-        if (err instanceof NoRoomForSummary) {
-          this.warn(`[compaction] the summarizer input can't fit ${primary}'s window: ${err.message}`);
-          return null;
-        }
-        if (!isContextLengthError(err)) {
-          failure = err;
-          break;
-        }
-        if (attempt === 0) rejected = this.lastRequestTokens;
-        this.warn(`[compaction] ${primary} rejected a ${this.lastRequestTokens}-token summary request as too long; shrinking`);
-      }
-    }
+    // Step 1: the whole span in one call.
+    const once = await this.withShrinking(model, (budget) => this.summarizeOnce(model, span, previous, budget));
+    if ('summary' in once) return once.summary;
+    failure = once.failure;
+    // Step 2: chunks, only when the span did not fit in one call; a size already rejected is not asked again.
     if (failure === undefined) {
-      this.warn(`[compaction] ${primary} rejected every shrunken summary request; giving up on the model path`);
-      return null;
+      this.warn(`[compaction] the span does not fit ${model} in one call; summarizing it in chunks`);
+      const chunked = await this.withShrinking(model, (budget) => this.summarizeChunked(model, span, previous, budget), once.rejectedBelow);
+      if ('summary' in chunked) return chunked.summary;
+      if (chunked.failure === undefined) return null;
+      failure = chunked.failure;
     }
-    this.warn(`[compaction] ${primary} could not summarize: ${describeThrown(failure)}`);
+    // Step 4: the fallback model once.
     const fallback = this.options.fallbackModel;
-    if (!fallback || fallback === primary) return null;
+    if (!fallback || fallback === model) return null;
     try {
-      return await this.summarizeSpan(fallback, span, previous);
+      return (await this.summarizeOnce(fallback, span, previous)) ?? (await this.summarizeChunked(fallback, span, previous));
     } catch (err) {
       if (err instanceof CompactionAborted || isAbort(err)) throw new CompactionAborted();
       this.warn(`[compaction] fallback model ${fallback} could not summarize: ${describeThrown(err)}`);
       return null;
     }
+  }
+
+  /**
+   * One model's attempt with the shrink ladder: a summary, or `failure` for a
+   * failure that was not about size, or neither when the input could not be
+   * made to fit; `rejectedBelow` is then the smallest request size the model
+   * rejected as too long, when it rejected one. `startBudget` caps the first
+   * request.
+   */
+  private async withShrinking(
+    model: string, attemptAt: (inputBudget: number | undefined) => Promise<SpanSummary | null>, startBudget?: number,
+  ): Promise<{ summary: SpanSummary } | { failure?: unknown; rejectedBelow?: number }> {
+    let rejected = 0;
+    let smallest: number | undefined;
+    const gaveUp = () => (smallest === undefined ? {} : { rejectedBelow: smallest });
+    for (let attempt = 0; attempt <= SHRINK_STEPS.length; attempt++) {
+      const inputBudget = attempt === 0 ? startBudget : Math.floor(rejected * SHRINK_STEPS[attempt - 1]!);
+      try {
+        const summary = await attemptAt(inputBudget);
+        return summary ? { summary } : gaveUp();
+      } catch (err) {
+        if (err instanceof CompactionAborted || isAbort(err)) throw new CompactionAborted();
+        if (err instanceof NoRoomForSummary) {
+          this.warn(`[compaction] the summarizer input can't fit ${model}'s window: ${err.message}`);
+          return gaveUp();
+        }
+        if (!isContextLengthError(err)) {
+          this.warn(`[compaction] ${model} could not summarize: ${describeThrown(err)}`);
+          return { failure: err };
+        }
+        if (attempt === 0) rejected = this.lastRequestTokens;
+        smallest = Math.min(smallest ?? Infinity, this.lastRequestTokens);
+        this.warn(`[compaction] ${model} rejected a ${this.lastRequestTokens}-token summary request as too long; shrinking`);
+      }
+    }
+    this.warn(`[compaction] ${model} rejected every shrunken summary request`);
+    return gaveUp();
   }
 
   private summarizerWindow(model: string): number {
@@ -312,24 +347,34 @@ class Chain {
     return knownContextTokens(model) ?? 0;
   }
 
-  /**
-   * Summarize the span with one model: in one call when some reduction level
-   * of the input fits, else in chunks that each fit, each updating the
-   * running summary. `inputBudget` overrides the request budget (shrink).
-   */
-  private async summarizeSpan(
-    model: string, span: CompactionChainMessage[], previous: string | undefined, inputBudget?: number,
-  ): Promise<{ summary: string; model: string; level: number; chunks: number }> {
+  private budgetFor(model: string, previous: string | undefined, inputBudget?: number): { out: number; budget: number; prev: string | undefined } {
     const window = this.summarizerWindow(model);
     const out = Math.max(1, Math.min(this.summaryMaxTokens, Math.floor(window / 2)));
     const budget = Math.min(inputBudget ?? Infinity, window - out);
-    const est = this.est;
-    const prev = previous === undefined ? undefined : clipToTokens(previous, Math.floor(budget / 3), est);
+    const prev = previous === undefined ? undefined : clipToTokens(previous, Math.floor(budget / 3), this.est);
+    return { out, budget, prev };
+  }
 
+  /** The whole span in one call with `model`, or null when no reduction level fits. `inputBudget` overrides the request budget (shrink). */
+  private async summarizeOnce(
+    model: string, span: CompactionChainMessage[], previous: string | undefined, inputBudget?: number,
+  ): Promise<SpanSummary | null> {
+    const { out, budget, prev } = this.budgetFor(model, previous, inputBudget);
     const single = this.fitLevels(span, prev, budget);
-    if (single) {
-      return { summary: await this.callSummarizer(model, single.prompt, single.tokens, out), model, level: single.level, chunks: 1 };
-    }
+    if (!single) return null;
+    return { summary: await this.callSummarizer(model, single.prompt, single.tokens, out), model, level: single.level, chunks: 1 };
+  }
+
+  /**
+   * The span in chunks of whole exchanges, oldest first, each call folding
+   * the next chunk into the running summary of the chunks before it (cut only
+   * where a user turn starts and no tool call is left open).
+   */
+  private async summarizeChunked(
+    model: string, span: CompactionChainMessage[], previous: string | undefined, inputBudget?: number,
+  ): Promise<SpanSummary> {
+    const { out, budget, prev } = this.budgetFor(model, previous, inputBudget);
+    const est = this.est;
     const { chunks, omitted } = this.packChunks(span, Math.max(est(prev ?? ''), out), budget);
     let running = prev;
     let level = 0;

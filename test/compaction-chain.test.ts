@@ -92,6 +92,35 @@ describe('compactTranscript', () => {
     assert.ok(warnings.some((w) => /shrinking/.test(w)));
   });
 
+  it('chunks in order, each chunk folded into the summary of the ones before, cut only at a user request', async () => {
+    const fake = fakeMembrane((_req, n) => `summary ${n}`);
+    const result = await compactTranscript(transcript(20, 1500), undefined, {
+      membrane: fake.membrane, model: 'm', summarizerContextTokens: 6000, summaryMaxTokens: 200,
+    });
+    assert.strictEqual(result.method, 'chunked');
+    assert.ok(fake.calls.length > 1);
+    for (let k = 1; k < fake.calls.length; k++) {
+      const prompt = (fake.calls[k]!.messages[0]!.content[0] as { text: string }).text;
+      assert.ok(prompt.includes(`<previous-summary>\nsummary ${k}\n</previous-summary>`), `chunk ${k + 1} carries the summary so far`);
+      assert.match(prompt, /<transcript>\n(\[\d+ older exchanges omitted\]\n\n)?\[User\]: request \d+/);
+    }
+    assert.strictEqual(result.summary, `summary ${fake.calls.length}`);
+  });
+
+  it('chunks below the rejected size once every one-call shrink is rejected', async () => {
+    const sizes: number[] = [];
+    const fake = fakeMembrane((req) => {
+      const size = JSON.stringify(req.messages).length;
+      sizes.push(size);
+      return size > 9000 ? contextLengthError('too long') : 'chunked fine';
+    });
+    const result = await compactTranscript(transcript(12, 1500), undefined, {
+      membrane: fake.membrane, model: 'm', summarizerContextTokens: 200_000, summaryMaxTokens: 200,
+    });
+    assert.deepStrictEqual([result.summary, result.method], ['chunked fine', 'chunked']);
+    assert.ok(sizes.slice(5).every((s) => s < sizes[4]!), 'no chunk is as large as a rejected request');
+  });
+
   it('tries the fallback model once after another failure', async () => {
     const fake = fakeMembrane((req) => (req.config.model === 'primary' ? serverError('down') : 'from fallback'));
     const result = await compactTranscript(transcript(2), undefined, {

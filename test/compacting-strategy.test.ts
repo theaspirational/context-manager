@@ -197,7 +197,9 @@ describe('CompactingStrategy: the fallback chain', () => {
   it('writes a deterministic summary when every shrink is rejected', async () => {
     const { manager, strategy, calls } = await open({ fallbackModel: 'other' }, () => contextLengthError('prompt is too long'));
     await assert.doesNotReject(driveUntilCompaction(manager, strategy));
-    assert.equal(calls.length, 5, 'the request, then 85/70/50/35%');
+    assert.ok(calls.length >= 5, 'the request, then 85/70/50/35%, then chunks below the smallest rejected size');
+    const sizes = calls.slice(0, 5).map((c) => JSON.stringify(c.messages).length);
+    for (let k = 1; k < 5; k++) assert.ok(sizes[k]! < sizes[k - 1]!, 'each shrink is smaller');
     assert.ok(calls.every((c) => c.config.model === 'fake-summarizer'), 'a context-length exhaustion skips the fallback model');
     const [record] = strategy.getCompactionRecords();
     assert.equal(record!.method, 'deterministic');
