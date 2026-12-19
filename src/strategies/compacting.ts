@@ -1,5 +1,4 @@
-import * as membraneApi from '@animalabs/membrane';
-import { NativeFormatter, type ContentBlock, type NormalizedRequest, type NormalizedResponse } from '@animalabs/membrane';
+import { NativeFormatter, type ContentBlock } from '@animalabs/membrane';
 import type { JsStore } from '@animalabs/chronicle';
 import type {
   ContextEntry,
@@ -21,6 +20,17 @@ import { withoutRawForms } from '../raw-forms.js';
 import { roomUnderRequestLimit } from '../request-limit.js';
 import { registerStateIfAbsent } from '../state-registration.js';
 import { holdsSystemChange } from '../system-changes.js';
+import {
+  COMPACTION_CHARS_PER_TOKEN,
+  CompactionAborted,
+  buildDeterministicSummary,
+  checkCompactionInstructions,
+  compactTranscript,
+  droppedSummary,
+  knownContextTokens,
+  toolResultText,
+  toolSafeBoundaries,
+} from '../compaction-chain.js';
 import { capContent } from './message-cap.js';
 import { WindowedPassthroughStrategy, type WindowedPassthroughOptions } from './windowed-passthrough.js';
 
@@ -91,63 +101,12 @@ export interface CompactingOptions extends WindowedPassthroughOptions {
   compactionStateId?: string;
 }
 
-export const COMPACTION_DROPPED_MARKER = '[earlier messages were left out]';
-const DETERMINISTIC_NOTE =
-  '[Automatic partial summary: the summarizer could not be used, so this was assembled without a model from the messages it replaces. Details may be missing.]';
-const SUMMARIZER_SYSTEM =
-  'You write working-memory summaries for a coding agent whose older messages are being removed from its context. Reply with the summary text only. Do not call tools.';
-const SUMMARY_SECTIONS = [
-  'Use these sections, in markdown:',
-  '## Goal',
-  '## Constraints and preferences',
-  '## Progress',
-  '### Done',
-  '### In progress',
-  '### Blocked',
-  '## Key decisions',
-  '## Next steps',
-  '## Critical facts',
-  '(exact identifiers, file paths, commands, numbers, error messages and URLs the agent will need verbatim)',
-  '',
-  'Be concise, but keep every fact needed to continue the work without the original messages.',
-].join('\n');
-const DEFAULT_SUMMARY_PROMPT = [
-  'Below is the earlier part of this conversation, which is about to be removed from the context. Summarize it so the work can continue from the summary alone.',
-  '',
-  '<transcript>',
-  '{transcript}',
-  '</transcript>',
-  '',
-  SUMMARY_SECTIONS,
-].join('\n');
-const DEFAULT_UPDATE_PROMPT = [
-  'Here is the existing summary of the conversation so far:',
-  '',
-  '<previous-summary>',
-  '{previous}',
-  '</previous-summary>',
-  '',
-  'Below is what happened after it, which is about to be removed from the context.',
-  '',
-  '<transcript>',
-  '{transcript}',
-  '</transcript>',
-  '',
-  'Update the summary: keep everything from it that still matters, fold in the new messages, move finished work to Done and drop what is obsolete.',
-  SUMMARY_SECTIONS,
-].join('\n');
 
-/** Request tokens beyond the estimate of the system prompt and the prompt text (roles, framing). */
-const REQUEST_SLACK_TOKENS = 16;
-/** Shrink targets after a context-length rejection, as fractions of the rejected request. */
-const SHRINK_STEPS = [0.85, 0.7, 0.5, 0.35];
-/** Rough characters per token for the default cap of a summary built without a model. */
-const CHARS_PER_TOKEN = 4;
+export { COMPACTION_DROPPED_MARKER, redactSecrets } from '../compaction-chain.js';
+
 /** The default cap of a summary built without a model is at most this share of the budget. */
 const DETERMINISTIC_BUDGET_FRACTION = 0.1;
 const DETERMINISTIC_MIN_CHARS = 2000;
-/** Most summary calls one chunked compaction makes; older exchanges beyond them are omitted with a marker. */
-const MAX_CHUNKS = 16;
 /** Records kept in the slot (the current summary's record is always kept). */
 const MAX_RECORDS = 32;
 const STATE_FORMAT = 1;
@@ -167,8 +126,7 @@ interface Resolved {
   deterministicFallback: boolean;
   summaryParticipant: string;
   summaryContextLabel: string;
-  summaryPrompt: string;
-  updatePrompt: string;
+  instructions: { summary?: string; update?: string } | undefined;
 }
 
 /** The window as the next compile would send it, priced. */
@@ -183,15 +141,6 @@ interface PricedWindow {
 }
 
 interface Levels { budget: number; threshold: number; trigger: number; keep: number }
-
-interface ModelSummary { summary: string; model: string; level: number; chunks: number }
-
-/** A summarizer reply that can't be used (empty, truncated, tool call, refusal). */
-class SummaryFailure extends Error { override name = 'SummaryFailure'; }
-/** The summarizer input can't be made to fit at all. */
-class NoRoomForSummary extends Error { override name = 'NoRoomForSummary'; }
-/** The compaction's generation ended (detach / initialize) while a call was out. */
-class CompactionSuperseded extends Error { override name = 'CompactionSuperseded'; }
 
 /**
  * Coding-agent compaction: a {@link WindowedPassthroughStrategy} whose anchor
@@ -253,7 +202,6 @@ export class CompactingStrategy extends WindowedPassthroughStrategy {
   private inflightSince = 0;
   private generation = 0;
   private readonly callsOut = new Set<AbortController>();
-  private lastRequestTokens = 0;
   /** The priced window of the last committed select, before it ran. */
   private lastPricedTotal = 0;
   private ineffectiveStreak = 0;
@@ -274,13 +222,7 @@ export class CompactingStrategy extends WindowedPassthroughStrategy {
     if (!(backgroundFraction > 0 && backgroundFraction <= 1)) {
       throw new Error(`CompactingStrategy: backgroundFraction must be in (0, 1], got ${backgroundFraction}`);
     }
-    const summaryPrompt = options.instructions?.summary ?? DEFAULT_SUMMARY_PROMPT;
-    const updatePrompt = options.instructions?.update ?? DEFAULT_UPDATE_PROMPT;
-    const once = (text: string, name: string) => text.split(`{${name}}`).length === 2;
-    if (!once(summaryPrompt, 'transcript')) throw new Error('CompactingStrategy: instructions.summary must hold {transcript} once');
-    if (!once(updatePrompt, 'transcript') || !once(updatePrompt, 'previous')) {
-      throw new Error('CompactingStrategy: instructions.update must hold {transcript} and {previous} once each');
-    }
+    checkCompactionInstructions(options.instructions, 'CompactingStrategy');
     this.opts = {
       reserveTokens: num('reserveTokens', 16384, 0),
       keepRecentTokens: num('keepRecentTokens', 20000),
@@ -294,8 +236,7 @@ export class CompactingStrategy extends WindowedPassthroughStrategy {
       deterministicFallback: options.deterministicFallback !== false,
       summaryParticipant: options.summaryParticipant ?? 'Claude',
       summaryContextLabel: options.summaryContextLabel ?? 'What do you remember from before?',
-      summaryPrompt,
-      updatePrompt,
+      instructions: options.instructions,
     };
     this.compressionModel = options.compressionModel;
     this.fallbackModel = options.fallbackModel;
@@ -643,31 +584,44 @@ export class CompactingStrategy extends WindowedPassthroughStrategy {
       return 'pruned';
     }
 
-    // Steps 2-5: the model path.
+    // Steps 2-7: the compaction chain (model, shrink, fallback model, then without a model).
     const previous = this.currentRecord()?.summary;
-    let result: { summary: string; method: CompactionMethod; model: string | null; level?: number; chunks?: number } | null = null;
+    const primary = this.compressionModel;
+    const membrane = this.ctx?.membrane;
+    if ((!primary || !membrane) && !this.noModelReported) {
+      this.noModelReported = true;
+      this.diag.warn(`[compaction] ${primary ? 'no membrane' : 'no compressionModel'} is configured; compaction writes deterministic summaries`);
+    }
+    if (generation !== this.generation) return null;
+    const call = new AbortController();
+    this.callsOut.add(call);
+    let result: { summary: string; method: CompactionMethod; model: string | null; level?: number; chunks?: number };
     try {
-      const modelSummary = await this.summarizeWithModels(store, span, previous, generation);
-      if (modelSummary) {
-        result = { ...modelSummary, method: modelSummary.chunks > 1 ? 'chunked' : 'summarized' };
-      }
+      result = await compactTranscript(span, previous, {
+        ...(membrane ? { membrane } : {}),
+        ...(primary ? { model: primary } : {}),
+        ...(this.fallbackModel ? { fallbackModel: this.fallbackModel } : {}),
+        summarizerContextTokens: (model) => this.summarizerWindow(model),
+        summaryMaxTokens: this.opts.summaryMaxTokens,
+        toolResultClipChars: this.opts.toolResultClipChars,
+        perMessageClipChars: this.opts.perMessageClipChars,
+        ...(this.opts.instructions ? { instructions: this.opts.instructions } : {}),
+        isAgent: (m) => this.isAgent(m),
+        estimateTokens: (text) => this.estimate(store, [{ type: 'text', text }]),
+        deterministicFallback: this.opts.deterministicFallback,
+        deterministicSummary: (messages, prev) => this.deterministicSummary(messages as readonly StoredMessage[], prev),
+        signal: call.signal,
+        warn: (message) => this.diag.warn(message),
+        formatter: this.formatter,
+      });
     } catch (err) {
-      if (err instanceof CompactionSuperseded || !this.isCurrent(generation, branch)) return null;
-      this.diag.warn(`[compaction] the model path failed: ${describeThrown(err)}`);
+      if (err instanceof CompactionAborted) return null;
+      this.diag.warn(`[compaction] the compaction chain failed: ${describeThrown(err)}`);
+      result = { summary: droppedSummary(previous), method: 'dropped', model: null };
+    } finally {
+      this.callsOut.delete(call);
     }
     if (!this.isCurrent(generation, branch)) return null;
-    // Step 6: a summary without a model.
-    if (!result && this.opts.deterministicFallback) {
-      try {
-        result = { summary: this.deterministicSummary(span, previous), method: 'deterministic', model: null };
-      } catch (err) {
-        this.diag.warn(`[compaction] the deterministic summary failed: ${describeThrown(err)}`);
-      }
-    }
-    // Step 7: drop the span with a marker.
-    if (!result || !result.summary.trim()) {
-      result = { summary: droppedSummary(previous), method: 'dropped', model: null };
-    }
     if (this.anchorKey() !== anchorBefore) return null; // the window moved meanwhile (a drop at the hard limit)
     return this.commit(store, window.messages[cut]!, result, window.total, keptTokens) ? result.method : null;
   }
@@ -738,262 +692,14 @@ export class CompactingStrategy extends WindowedPassthroughStrategy {
     return null;
   }
 
-  private isAgent(message: StoredMessage): boolean {
+  private isAgent(message: { participant: string }): boolean {
     return message.participant === this.opts.summaryParticipant || message.participant.toLowerCase() === 'assistant';
   }
 
-  // --------------------------------------------------------------------------
-  // Steps 2-5: summarizing with a model
-  // --------------------------------------------------------------------------
-
-  /** Primary model with its shrink ladder, then the fallback model once. Null when no model succeeded. */
-  private async summarizeWithModels(
-    store: MessageStoreView, span: StoredMessage[], previous: string | undefined, generation: number,
-  ): Promise<ModelSummary | null> {
-    const primary = this.compressionModel;
-    if (!primary || !this.ctx?.membrane) {
-      if (!this.noModelReported) {
-        this.noModelReported = true;
-        this.diag.warn(`[compaction] ${primary ? 'no membrane' : 'no compressionModel'} is configured; compaction writes deterministic summaries`);
-      }
-      return null;
-    }
-    let rejected = 0;
-    let failure: unknown;
-    for (let attempt = 0; attempt <= SHRINK_STEPS.length; attempt++) {
-      const inputBudget = attempt === 0 ? undefined : Math.floor(rejected * SHRINK_STEPS[attempt - 1]!);
-      try {
-        return await this.summarizeSpan(store, primary, span, previous, generation, inputBudget);
-      } catch (err) {
-        if (err instanceof CompactionSuperseded || isAbort(err)) throw new CompactionSuperseded();
-        if (err instanceof NoRoomForSummary) {
-          this.diag.warn(`[compaction] the summarizer input can't fit ${primary}'s window: ${err.message}`);
-          return null;
-        }
-        if (!isContextLengthError(err)) {
-          failure = err;
-          break;
-        }
-        if (attempt === 0) rejected = this.lastRequestTokens;
-        this.diag.warn(`[compaction] ${primary} rejected a ${this.lastRequestTokens}-token summary request as too long; shrinking`);
-      }
-    }
-    if (failure === undefined) {
-      this.diag.warn(`[compaction] ${primary} rejected every shrunken summary request; giving up on the model path`);
-      return null;
-    }
-    this.diag.warn(`[compaction] ${primary} could not summarize: ${describeThrown(failure)}`);
-    const fallback = this.fallbackModel;
-    if (!fallback || fallback === primary) return null;
-    try {
-      return await this.summarizeSpan(store, fallback, span, previous, generation);
-    } catch (err) {
-      if (err instanceof CompactionSuperseded || isAbort(err)) throw new CompactionSuperseded();
-      this.diag.warn(`[compaction] fallback model ${fallback} could not summarize: ${describeThrown(err)}`);
-      return null;
-    }
-  }
 
   private summarizerWindow(model: string): number {
     if (this.summarizerContextTokens !== undefined) return this.summarizerContextTokens;
-    // getDefaultModelLimits is membrane >= 0.9; read through the namespace so 0.8 loads.
-    const lookup = (membraneApi as { getDefaultModelLimits?: (id: string) => { maxContextTokens: number } | undefined }).getDefaultModelLimits;
-    const known = lookup?.(model)?.maxContextTokens;
-    if (known && known > 0) return known;
-    return this.lastWindowTokens ?? this.budgetTokens ?? 0;
-  }
-
-  /**
-   * Summarize the span with one model: in one call when some reduction level
-   * of the input fits, else in chunks that each fit, each updating the
-   * running summary. `inputBudget` overrides the request budget (shrink).
-   */
-  private async summarizeSpan(
-    store: MessageStoreView, model: string, span: StoredMessage[], previous: string | undefined,
-    generation: number, inputBudget?: number,
-  ): Promise<ModelSummary> {
-    const window = this.summarizerWindow(model);
-    const out = Math.max(1, Math.min(this.opts.summaryMaxTokens, Math.floor(window / 2)));
-    const budget = Math.min(inputBudget ?? Infinity, window - out);
-    const est = (text: string) => this.estimate(store, [{ type: 'text', text }]);
-    const prev = previous === undefined ? undefined : this.clipToTokens(previous, Math.floor(budget / 3), est);
-
-    const single = this.fitLevels(span, prev, budget, est);
-    if (single) {
-      return { summary: await this.callSummarizer(model, single.prompt, single.tokens, out, generation), model, level: single.level, chunks: 1 };
-    }
-    const { chunks, omitted } = this.packChunks(span, Math.max(est(prev ?? ''), out), budget, est);
-    let running = prev;
-    let level = 0;
-    for (const [k, chunk] of chunks.entries()) {
-      const lead = k === 0 && omitted > 0 ? `[${omitted} older exchanges omitted]\n\n` : '';
-      const runningClipped = running === undefined ? undefined : this.clipToTokens(running, Math.floor(budget / 3), est);
-      const fit = this.fitLevels(chunk, runningClipped, budget, est, lead) ?? this.fitOmitting(chunk, runningClipped, budget, est, lead);
-      if (!fit) throw new NoRoomForSummary(`${budget} tokens leave no room for the transcript`);
-      level = Math.max(level, fit.level);
-      running = await this.callSummarizer(model, fit.prompt, fit.tokens, out, generation);
-    }
-    return { summary: running ?? '', model, level, chunks: chunks.length };
-  }
-
-  private prompt(transcript: string, previous: string | undefined): string {
-    const template = previous === undefined ? this.opts.summaryPrompt : this.opts.updatePrompt;
-    // One pass, so text inserted from the conversation is never read as a placeholder.
-    return template.replace(/\{(transcript|previous)\}/g, (_, key: string) => (key === 'transcript' ? transcript : previous ?? ''));
-  }
-
-  private requestTokens(prompt: string, est: (text: string) => number): number {
-    return est(SUMMARIZER_SYSTEM) + est(prompt) + REQUEST_SLACK_TOKENS;
-  }
-
-  /** Levels 0-3: the first whose prompt fits. */
-  private fitLevels(
-    messages: StoredMessage[], previous: string | undefined, budget: number, est: (text: string) => number, lead = '',
-  ): { prompt: string; tokens: number; level: number } | null {
-    for (let level = 0; level <= 3; level++) {
-      const prompt = this.prompt(lead + this.serialize(messages, level), previous);
-      const tokens = this.requestTokens(prompt, est);
-      if (tokens <= budget) return { prompt, tokens, level };
-    }
-    return null;
-  }
-
-  /** Level 4: omit the oldest exchanges (never the newest), then the newest exchange's oldest messages, then clip what is left. */
-  private fitOmitting(
-    messages: StoredMessage[], previous: string | undefined, budget: number, est: (text: string) => number, lead = '',
-  ): { prompt: string; tokens: number; level: number } | null {
-    const attempt = (transcript: string) => {
-      const prompt = this.prompt(lead + transcript, previous);
-      const tokens = this.requestTokens(prompt, est);
-      return tokens <= budget ? { prompt, tokens, level: 4 } : null;
-    };
-    const exchanges = this.exchanges(messages);
-    for (let drop = 1; drop < exchanges.length; drop++) {
-      const fit = attempt(`[${drop} older exchanges omitted]\n\n${this.serialize(exchanges.slice(drop).flat(), 3)}`);
-      if (fit) return fit;
-    }
-    const last = exchanges.at(-1) ?? [];
-    const olderNote = exchanges.length > 1 ? `[${exchanges.length - 1} older exchanges omitted]\n\n` : '';
-    for (let drop = 1; drop < last.length; drop++) {
-      const fit = attempt(`${olderNote}[${drop} older messages omitted]\n\n${this.serialize(last.slice(drop), 3)}`);
-      if (fit) return fit;
-    }
-    let text = `${olderNote}${this.serialize(last.slice(-1), 3)}`;
-    while (text.length > 0) {
-      const fit = attempt(text);
-      if (fit) return fit;
-      text = text.length > 64 ? clipMiddle(text, Math.floor(text.length / 2)) : '';
-    }
-    return attempt('');
-  }
-
-  /** Consecutive chunks of whole exchanges whose level-1 text fits beside a running summary of `reserve` tokens. */
-  private packChunks(
-    messages: StoredMessage[], reserve: number, budget: number, est: (text: string) => number,
-  ): { chunks: StoredMessage[][]; omitted: number } {
-    const room = budget - this.requestTokens(this.prompt('', 'x'), est) - reserve;
-    const chunks: StoredMessage[][] = [];
-    const counts: number[] = [];
-    let current: StoredMessage[] = [];
-    let currentTokens = 0;
-    let exchangesInCurrent = 0;
-    for (const exchange of this.exchanges(messages)) {
-      const tokens = est(this.serialize(exchange, 1));
-      if (current.length > 0 && currentTokens + tokens > room) {
-        chunks.push(current);
-        counts.push(exchangesInCurrent);
-        current = [];
-        currentTokens = 0;
-        exchangesInCurrent = 0;
-      }
-      current.push(...exchange);
-      currentTokens += tokens;
-      exchangesInCurrent++;
-    }
-    if (current.length > 0) {
-      chunks.push(current);
-      counts.push(exchangesInCurrent);
-    }
-    const dropped = Math.max(0, chunks.length - MAX_CHUNKS);
-    const omitted = counts.slice(0, dropped).reduce((a, b) => a + b, 0);
-    return { chunks: chunks.slice(dropped), omitted };
-  }
-
-  /** Split messages at user-turn starts that are safe for tools. */
-  private exchanges(messages: StoredMessage[]): StoredMessage[][] {
-    const safe = toolSafeBoundaries(messages, 0);
-    const out: StoredMessage[][] = [];
-    for (const [j, m] of messages.entries()) {
-      if (out.length === 0 || (safe[j] && !this.isAgent(m))) out.push([m]);
-      else out.at(-1)!.push(m);
-    }
-    return out;
-  }
-
-  /**
-   * Plain text of the span at a reduction level: 0 everything (each message
-   * clipped), 1 tool results clipped head+tail, 2 tool results omitted and
-   * tool inputs clipped, 3 user and assistant text only. Thinking is never
-   * included.
-   */
-  private serialize(messages: readonly StoredMessage[], level: number): string {
-    const out: string[] = [];
-    const toolInputClip = Math.max(80, Math.floor(this.opts.toolResultClipChars / 8));
-    for (const m of messages) {
-      const parts: string[] = [];
-      for (const b of m.content) {
-        if (b.type === 'text') {
-          if (b.text.trim()) parts.push(b.text);
-        } else if (b.type === 'tool_use' && level < 3) {
-          const input = safeJson(b.input);
-          parts.push(`[tool call ${b.name}] ${level >= 2 ? clipMiddle(input, toolInputClip) : input}`);
-        } else if (b.type === 'tool_result' && level < 3) {
-          const body = toolResultText(b.content);
-          if (level >= 2) parts.push(`[tool result omitted: ${body.length} chars]`);
-          else parts.push(`[tool result${b.isError ? ' (error)' : ''}] ${level === 1 ? clipMiddle(body, this.opts.toolResultClipChars) : body}`);
-        } else if (b.type === 'image' && level < 3) {
-          parts.push('[image]');
-        }
-      }
-      if (parts.length > 0) out.push(`[${m.participant}]: ${clipMiddle(parts.join('\n'), this.opts.perMessageClipChars)}`);
-    }
-    return out.join('\n\n');
-  }
-
-  private clipToTokens(text: string, tokens: number, est: (text: string) => number): string {
-    let clipped = text;
-    while (clipped.length > 64 && est(clipped) > tokens) clipped = clipMiddle(clipped, Math.floor(clipped.length * 0.75));
-    return clipped;
-  }
-
-  private async callSummarizer(
-    model: string, prompt: string, tokens: number, maxTokens: number, generation: number,
-  ): Promise<string> {
-    const membrane = this.ctx?.membrane;
-    if (!membrane) throw new SummaryFailure('no membrane');
-    if (generation !== this.generation) throw new CompactionSuperseded();
-    const request: NormalizedRequest = {
-      messages: [{ participant: 'Context Manager', content: [{ type: 'text', text: prompt }] }],
-      system: SUMMARIZER_SYSTEM,
-      config: { model, maxTokens },
-    };
-    this.lastRequestTokens = tokens;
-    const call = new AbortController();
-    this.callsOut.add(call);
-    let response: NormalizedResponse;
-    try {
-      response = await membrane.complete(request, { formatter: this.formatter, signal: call.signal });
-    } finally {
-      this.callsOut.delete(call);
-    }
-    if (generation !== this.generation) throw new CompactionSuperseded();
-    const content = response.content ?? [];
-    if (content.some((b) => b.type === 'tool_use') || (response.toolCalls?.length ?? 0) > 0) throw new SummaryFailure('the summarizer called a tool');
-    if (response.stopReason === 'max_tokens') throw new SummaryFailure('the summary was truncated (max_tokens)');
-    if (response.stopReason === 'refusal') throw new SummaryFailure('the summarizer refused');
-    const text = content.filter((b): b is Extract<ContentBlock, { type: 'text' }> => b.type === 'text').map((b) => b.text).join('\n').trim();
-    if (!text) throw new SummaryFailure('the summary was empty');
-    return text;
+    return knownContextTokens(model) ?? this.lastWindowTokens ?? this.budgetTokens ?? 0;
   }
 
   // --------------------------------------------------------------------------
@@ -1009,9 +715,9 @@ export class CompactingStrategy extends WindowedPassthroughStrategy {
    */
   protected deterministicSummaryCap(): number {
     if (this.opts.deterministicSummaryMaxChars !== undefined) return this.opts.deterministicSummaryMaxChars;
-    const modelSized = this.opts.summaryMaxTokens * CHARS_PER_TOKEN;
+    const modelSized = this.opts.summaryMaxTokens * COMPACTION_CHARS_PER_TOKEN;
     const budget = this.budgetTokens ?? this.lastBudget;
-    const budgetCap = budget ? Math.floor(budget * DETERMINISTIC_BUDGET_FRACTION) * CHARS_PER_TOKEN : Number.POSITIVE_INFINITY;
+    const budgetCap = budget ? Math.floor(budget * DETERMINISTIC_BUDGET_FRACTION) * COMPACTION_CHARS_PER_TOKEN : Number.POSITIVE_INFINITY;
     return Math.max(DETERMINISTIC_MIN_CHARS, Math.min(modelSized, budgetCap));
   }
 
@@ -1023,59 +729,7 @@ export class CompactingStrategy extends WindowedPassthroughStrategy {
    * share of the cap and keeps its newest items; the whole is capped too.
    */
   protected deterministicSummary(span: readonly StoredMessage[], previous: string | undefined): string {
-    const max = this.deterministicSummaryCap();
-    const requests: string[] = [];
-    const replies: string[] = [];
-    const errors: string[] = [];
-    const lastTurns: string[] = [];
-    const tools = new Map<string, number>();
-    const files = new Set<string>();
-    for (const m of span) {
-      const calls: string[] = [];
-      for (const b of m.content) {
-        if (b.type !== 'tool_use') continue;
-        tools.set(b.name, (tools.get(b.name) ?? 0) + 1);
-        collectPaths(b.input, files);
-        calls.push(b.name);
-      }
-      const text = redactSecrets(flat(m.content.filter((b) => b.type === 'text').map((b) => (b as { text: string }).text).join(' ')));
-      const results = m.content.filter((b): b is Extract<ContentBlock, { type: 'tool_result' }> => b.type === 'tool_result');
-      for (const r of results) {
-        const body = redactSecrets(flat(toolResultText(r.content)));
-        if (r.isError || ERROR_WORDS.test(body)) errors.push(`${r.toolName ? `${r.toolName}: ` : ''}${clipMiddle(body, 500)}`);
-      }
-      let role: string;
-      if (this.isAgent(m)) {
-        role = 'AGENT';
-        if (text) replies.push(clipMiddle(text, 600));
-      } else if (results.length > 0) {
-        role = 'TOOL';
-      } else {
-        role = 'USER';
-        if (text) requests.push(clipMiddle(text, 400));
-      }
-      const turnText = role === 'TOOL'
-        ? results.map((r) => `${r.toolName ?? 'result'}: ${redactSecrets(flat(toolResultText(r.content)))}`).join(' | ')
-        : text;
-      const line = [calls.length > 0 ? `tool calls: ${calls.slice(0, 6).join(', ')}` : '', turnText].filter(Boolean).join('; ');
-      if (line) lastTurns.push(`${role}: ${clipMiddle(line, 700)}`);
-    }
-    const share = (fraction: number) => Math.floor(max * fraction);
-    const parts = [DETERMINISTIC_NOTE];
-    if (previous?.trim()) parts.push(`Earlier summary (its most recent part):\n${clipHead(redactSecrets(previous.trim()), share(0.25))}`);
-    const pushList = (title: string, items: string[], room: number, limit: number) => {
-      const section = newestWithin(items.slice(-limit), room);
-      if (section.length === 0) return;
-      const which = section.length < items.length ? `the latest ${section.length} of ${items.length}` : 'oldest first';
-      parts.push(`${title} (${which}):\n${section.join('\n')}`);
-    };
-    pushList('User requests', requests, share(0.15), Number.MAX_SAFE_INTEGER);
-    pushList('Agent replies', replies, share(0.2), 12);
-    pushList('Errors', errors, share(0.1), 5);
-    if (tools.size > 0) parts.push(`Tools used: ${clipMiddle([...tools].map(([name, count]) => `${name} x${count}`).join(', '), share(0.03))}`);
-    if (files.size > 0) parts.push(`Files touched: ${clipMiddle([...files].join(', '), share(0.05))}`);
-    pushList('Last turns before the cut', lastTurns, share(0.2), 8);
-    return clipMiddle(redactSecrets(parts.join('\n\n')), max);
+    return buildDeterministicSummary(span, previous, { maxChars: this.deterministicSummaryCap(), isAgent: (m) => this.isAgent(m) });
   }
 }
 
@@ -1086,52 +740,6 @@ export class CompactingStrategy extends WindowedPassthroughStrategy {
 let recordCounter = 0;
 function newRecordId(): string {
   return `compaction-${Date.now().toString(36)}-${(recordCounter++).toString(36)}`;
-}
-
-function droppedSummary(previous: string | undefined): string {
-  const prev = previous?.trim();
-  if (!prev) return COMPACTION_DROPPED_MARKER;
-  return prev.endsWith(COMPACTION_DROPPED_MARKER) ? prev : `${prev}\n\n${COMPACTION_DROPPED_MARKER}`;
-}
-
-/** Newest items first into `room` characters, returned oldest first as "- " lines. */
-function newestWithin(items: readonly string[], room: number): string[] {
-  const kept: string[] = [];
-  for (let i = items.length - 1; i >= 0; i--) {
-    const line = `- ${items[i]}`;
-    if (line.length + 1 > room) break;
-    kept.unshift(line);
-    room -= line.length + 1;
-  }
-  return kept;
-}
-
-function flat(text: string): string {
-  return text.replace(/\s+/g, ' ').trim();
-}
-
-/** Words that mark a tool result as an error worth keeping (as Hermes's fallback does). */
-const ERROR_WORDS = /\b(error|errors|failed|failure|exception|traceback|timeout|timed out|fatal|denied)\b/i;
-
-const SECRET_PATTERNS: Array<[RegExp, string]> = [
-  [/-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)/g, '[REDACTED PRIVATE KEY]'],
-  [/\b(?:sk|pk|rk)-[A-Za-z0-9_-]{16,}/g, '[REDACTED]'],
-  [/\bgithub_pat_[A-Za-z0-9_]{20,}/g, '[REDACTED]'],
-  [/\bgh[pousr]_[A-Za-z0-9]{20,}/g, '[REDACTED]'],
-  [/\bxox[abprs]-[A-Za-z0-9-]{10,}/g, '[REDACTED]'],
-  [/\bAKIA[0-9A-Z]{16}\b/g, '[REDACTED]'],
-  [/\bAIza[0-9A-Za-z_-]{30,}/g, '[REDACTED]'],
-  [/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/g, '[REDACTED]'],
-  [/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{12,}/gi, '$1 [REDACTED]'],
-  [/(\b[a-z][a-z0-9+.-]*:\/\/)[^\s/:@]+:[^\s/@]+@/gi, '$1[REDACTED]@'],
-  [/\b([A-Za-z0-9_.-]*(?:password|passwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key)[A-Za-z0-9_.-]*)(\s*["']?\s*[:=]\s*["']?)([^\s"',;}]{6,})/gi, '$1$2[REDACTED]'],
-];
-
-/** Credentials, keys and tokens in `text` replaced by [REDACTED]. Best effort, for summaries built without a model. */
-export function redactSecrets(text: string): string {
-  let out = text;
-  for (const [pattern, replacement] of SECRET_PATTERNS) out = out.replace(pattern, replacement);
-  return out;
 }
 
 /** Tool results longer than this are worth a stub. */
@@ -1146,88 +754,4 @@ function stubToolResults(content: ContentBlock[]): ContentBlock[] {
     const stripped = withoutRawForms(b) as Extract<ContentBlock, { type: 'tool_result' }>;
     return { ...stripped, content: `[tool result omitted: ${toolResultText(b.content).length} chars]` };
   });
-}
-
-function toolResultText(content: string | ContentBlock[]): string {
-  if (typeof content === 'string') return content;
-  return content.map((b) => (b.type === 'text' ? b.text : b.type === 'image' ? '[image]' : '')).filter(Boolean).join('\n');
-}
-
-/**
- * For each position from `start`, whether the window can start there without
- * splitting a tool call from its result: no tool call before it whose result
- * comes at it or after (calls with no result anywhere are ignored).
- */
-function toolSafeBoundaries(messages: readonly StoredMessage[], start: number): boolean[] {
-  const results = new Set<string>();
-  for (let i = start; i < messages.length; i++) {
-    for (const b of messages[i]!.content) if (b.type === 'tool_result') results.add(b.toolUseId);
-  }
-  const open = new Set<string>();
-  const safe: boolean[] = [];
-  for (let i = start; i < messages.length; i++) {
-    const content = messages[i]!.content;
-    safe.push(open.size === 0 && !content.some((b) => b.type === 'tool_result' && open.has(b.toolUseId)));
-    for (const b of content) {
-      if (b.type === 'tool_use' && results.has(b.id)) open.add(b.id);
-      else if (b.type === 'tool_result') open.delete(b.toolUseId);
-    }
-  }
-  return safe;
-}
-
-function collectPaths(value: unknown, into: Set<string>, depth = 0): void {
-  if (depth > 3 || into.size >= 200 || !value || typeof value !== 'object') return;
-  for (const [key, v] of Object.entries(value as Record<string, unknown>)) {
-    if (typeof v === 'string' && /path|file/i.test(key) && v.length <= 300) into.add(v);
-    else if (Array.isArray(v) && /path|file/i.test(key)) for (const s of v) if (typeof s === 'string' && s.length <= 300) into.add(s);
-    else if (typeof v === 'object') collectPaths(v, into, depth + 1);
-  }
-}
-
-function safeJson(value: unknown): string {
-  try {
-    return JSON.stringify(value) ?? '';
-  } catch {
-    return '[unserializable input]';
-  }
-}
-
-/** Index moved off a low surrogate, so a slice never splits a pair. */
-function safeIndex(text: string, index: number): number {
-  const code = text.charCodeAt(index);
-  return code >= 0xdc00 && code <= 0xdfff ? index - 1 : index;
-}
-
-/** Head and tail of `text` around a marker, within about `max` characters. */
-function clipMiddle(text: string, max: number): string {
-  if (text.length <= max) return text;
-  const marker = `\n[... ${text.length - max} chars omitted ...]\n`;
-  const room = Math.max(0, max - marker.length);
-  const head = safeIndex(text, Math.ceil(room * 0.6));
-  const tail = safeIndex(text, text.length - (room - head));
-  return `${text.slice(0, head)}\n[... ${tail - head} chars omitted ...]\n${text.slice(tail)}`;
-}
-
-/** The last `max` characters of `text`, marked as cut. */
-function clipHead(text: string, max: number): string {
-  if (text.length <= max) return text;
-  return `[...] ${text.slice(safeIndex(text, text.length - max))}`;
-}
-
-function errorType(error: unknown): string | undefined {
-  const type = (error as { type?: unknown } | null)?.type;
-  return typeof type === 'string' ? type : undefined;
-}
-
-function isAbort(error: unknown): boolean {
-  return (error instanceof Error && error.name === 'AbortError') || errorType(error) === 'abort';
-}
-
-/** Membrane's 'context_length', an HTTP 413, or a provider message that says the request was too long. */
-function isContextLengthError(error: unknown): boolean {
-  if (errorType(error) === 'context_length') return true;
-  if ((error as { httpStatus?: unknown } | null)?.httpStatus === 413) return true;
-  const message = error instanceof Error ? error.message : '';
-  return /prompt is too long|context length|context window|too many tokens|payload too large|request too large/i.test(message);
 }

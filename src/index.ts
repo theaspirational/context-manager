@@ -34,6 +34,26 @@ export { WindowedPassthroughStrategy } from './strategies/windowed-passthrough.j
 export type { WindowedPassthroughOptions } from './strategies/windowed-passthrough.js';
 export { CompactingStrategy, COMPACTION_DROPPED_MARKER, redactSecrets } from './strategies/compacting.js';
 export type { CompactingOptions, CompactionRecord, CompactionMethod } from './strategies/compacting.js';
+export {
+  compactTranscript,
+  buildDeterministicSummary,
+  checkCompactionInstructions,
+  droppedSummary,
+  isContextLengthError,
+  knownContextTokens,
+  CompactionAborted,
+  COMPACTION_SUMMARIZER_SYSTEM,
+  DEFAULT_COMPACTION_SUMMARY_PROMPT,
+  DEFAULT_COMPACTION_UPDATE_PROMPT,
+} from './compaction-chain.js';
+export type {
+  CompactionChainMessage,
+  CompactionChainMethod,
+  CompactionChainOptions,
+  CompactionChainResult,
+  CompactionChainInstructions,
+  DeterministicSummaryOptions,
+} from './compaction-chain.js';
 export { filterMessageStoreView, mergeMessageStoreViews } from './message-view.js';
 export { AutobiographicalStrategy, type AutobiographicalProgressSnapshot, type Chunk } from './strategies/autobiographical.js';
 export { KnowledgeStrategy } from './strategies/knowledge.js';
