@@ -35,6 +35,7 @@ import {
 } from '../live-image-limits.js';
 import { holdsSystemChange, systemChangePositions } from '../system-changes.js';
 import { roomUnderRequestLimit } from '../request-limit.js';
+import { planCacheMarkers } from '../cache-markers.js';
 
 /**
  * Options for {@link WindowedPassthroughStrategy}.
@@ -1072,27 +1073,9 @@ export class WindowedPassthroughStrategy implements ContextStrategy {
 
   private placeCacheMarkers(entries: ContextEntry[]): void {
     for (const e of entries) if (e.cacheMarker) e.cacheMarker = false;
-    const n = entries.length;
-    if (n === 0) {
-      this.prevCacheKeys = [];
-      return;
-    }
-    // Bytes are what the provider hashes: key on participant + content.
-    const keys = entries.map((e) => `${e.participant} ${JSON.stringify(e.content)}`);
-    const prev = this.prevCacheKeys;
-    let firstDiff = n;
-    if (prev) {
-      let i = 0;
-      while (i < n && i < prev.length && keys[i] === prev[i]) i++;
-      firstDiff = i;
-    }
+    const { keys, markers } = planCacheMarkers(entries, this.prevCacheKeys);
     this.prevCacheKeys = keys;
-
-    const marks = new Set<number>();
-    const stableEnd = prev ? firstDiff - 1 : -1;
-    if (stableEnd >= 0) marks.add(stableEnd); // previous request's cached prefix, named explicitly
-    marks.add(n - 1);                          // end → pure-append reuse
-    for (const idx of marks) entries[idx].cacheMarker = true;
+    for (const idx of markers) entries[idx].cacheMarker = true;
   }
 
   /**

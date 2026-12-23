@@ -55,6 +55,7 @@ export type {
   DeterministicSummaryOptions,
 } from './compaction-chain.js';
 export { filterMessageStoreView, mergeMessageStoreViews } from './message-view.js';
+export { planCacheMarkers, type CacheMarkerPlan } from './cache-markers.js';
 export { AutobiographicalStrategy, type AutobiographicalProgressSnapshot, type Chunk } from './strategies/autobiographical.js';
 export { KnowledgeStrategy } from './strategies/knowledge.js';
 
