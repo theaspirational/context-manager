@@ -4,4 +4,6 @@
   request's keys, or null, it returns this request's keys and the indexes to
   mark, at most two: the end of the unchanged prefix and the last entry. It
   changes neither argument, so a preview can plan without marking or
-  committing. The stock strategies' markers are unchanged.
+  committing. `WindowedPassthroughStrategy` marks the same entries as before,
+  and `AutobiographicalStrategy`, `kv-unified` included, keeps a placement of
+  its own.
