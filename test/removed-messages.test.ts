@@ -1,7 +1,7 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert';
 import { existsSync, readFileSync, rmSync } from 'node:fs';
-import { ContextManager, AutobiographicalStrategy, KnowledgeStrategy, StoreTopologyError } from '../src/index.js';
+import { ContextManager, AutobiographicalStrategy, StoreTopologyError } from '../src/index.js';
 import type { StoredMessage, SummaryEntry } from '../src/types/index.js';
 import type { StrategyContext } from '../src/types/strategy.js';
 import type { ContentBlock, NormalizedRequest } from '@animalabs/membrane';
@@ -24,12 +24,6 @@ class Probe extends AutobiographicalStrategy {
   }
   labelOrder(ctx: StrategyContext): SummaryEntry[] {
     return this.sortSummariesChronologically(this.summaries, ctx.messageStore.getAll());
-  }
-  mergePositions(): Map<string, number> {
-    return this.mergePositionIndex();
-  }
-  readOrder(ctx: StrategyContext): void {
-    this.refreshStoreOrder(ctx.messageStore.getAll());
   }
   mergeAt(threshold: number): void {
     (this.config as { mergeThreshold: number }).mergeThreshold = threshold;
@@ -96,12 +90,6 @@ async function logged(run: () => Promise<void>): Promise<{ warnings: string[]; e
   }
   return { warnings, errors };
 }
-const DROPPED = /skipping stale queue entry, whose merge check found: (\d+ source\(s\); a merge needs at least two|source level mismatch: |source position unresolved |sources are not adjacent in store order \(the strategy's view: the window's order once a host presents\): )/;
-const REFUSED = /\[merge-topology\] ⛔ refused/;
-const droppedWithWarning = ({ warnings, errors }: { warnings: string[]; errors: string[] }): void => {
-  assert.ok(warnings.some((line) => DROPPED.test(line)), 'a warning names what the merge check found');
-  assert.ok(!errors.some((line) => REFUSED.test(line)), 'no operator error');
-};
 
 describe('removed messages (#321)', () => {
   it('a message removed while its chunk waits is in neither the request nor the summary\'s sources', async () => {
@@ -416,8 +404,8 @@ describe('removed messages (#321)', () => {
     });
     try {
       // A raw pin on M5, made before M6 arrives, keeps M5 out of every chunk, so it sits raw
-      // between the head and the chunks after it. A refused chunk no longer leaves its messages
-      // there: the compression quarantine holds them out of later requests.
+      // between the head and the chunks after it. A refused chunk's messages wouldn't do: the
+      // compression quarantine holds them out of later requests.
       manager.pinRange(ids[5]! as never, ids[5]! as never, { name: 'keeps M5 raw' } as never);
       for (let i = 6; i < 12; i++) ids.push(manager.addMessage(i % 2 ? 'assistant' : 'user', text(body(`M${i}`))));
       await tickUntil(manager, () => strategy.all().some((s) => s.sourceIds.includes(ids[8]!)));
@@ -1052,5 +1040,4 @@ describe('removed messages (#321)', () => {
       }
     });
   });
-
 });
