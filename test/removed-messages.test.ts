@@ -1,7 +1,8 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert';
 import { existsSync, readFileSync, rmSync } from 'node:fs';
-import { ContextManager, AutobiographicalStrategy, StoreTopologyError } from '../src/index.js';
+import { JsStore } from '@animalabs/chronicle';
+import { ContextManager, AutobiographicalStrategy, KnowledgeStrategy } from '../src/index.js';
 import type { StoredMessage, SummaryEntry } from '../src/types/index.js';
 import type { StrategyContext } from '../src/types/strategy.js';
 import type { ContentBlock, NormalizedRequest } from '@animalabs/membrane';
@@ -92,7 +93,7 @@ async function logged(run: () => Promise<void>): Promise<{ warnings: string[]; e
 }
 
 describe('removed messages (#321)', () => {
-  it('a message removed while its chunk waits is in neither the request nor the summary\'s sources', async () => {
+  it('a message removed while its chunk waits is not in its request, and the summary covers the whole chunk', async () => {
     const { manager, strategy, ids, requests, path } = await chunked(12, (call, ids, manager) => {
       if (call === 1) manager.removeMessage(ids[4]! as never);
     });
@@ -101,8 +102,7 @@ describe('removed messages (#321)', () => {
       assert.deepStrictEqual(summarized(requests[0]!), ['M0', 'M1', 'M2', 'M3']);
       assert.ok(!summarized(requests[1]!).includes('M4'), `the second request summarizes ${summarized(requests[1]!)}`);
       assert.strictEqual(summarized(requests[1]!)[0], 'M5');
-      for (const s of strategy.all()) assert.ok(!s.sourceIds.includes(ids[4]!), `${s.id} names M4 among its sources`);
-      assert.deepStrictEqual(named(ids, strategy.all()[1]!.sourceIds).slice(0, 1), ['M5']);
+      assert.deepStrictEqual(named(ids, strategy.all()[1]!.sourceIds), ['M4', 'M5', 'M6', 'M7']);
     } finally {
       await manager.close();
       rmSync(path, { recursive: true, force: true });
@@ -127,14 +127,16 @@ describe('removed messages (#321)', () => {
     }
   });
 
-  it('a chunk too thin for a model call, which gets a summary written without one, leaves out a message removed while it waited', async () => {
-    const { manager, strategy, ids, requests, path } = await chunked(12, () => undefined, {}, { minChunkCharsForLLM: 100_000 });
+  it('a chunk left too thin for a model call by a removal gets a summary written without one', async () => {
+    const { manager, strategy, ids, requests, path } = await chunked(12, () => undefined, {}, { minChunkCharsForLLM: 300 });
     try {
       manager.removeMessage(ids[1]! as never);
       await tickUntil(manager, () => strategy.all().some((s) => s.sourceIds.includes(ids[0]!)));
-      assert.strictEqual(requests.length, 0, 'premise: no model call');
+      assert.strictEqual(requests.length, 0, 'the thin chunk was sent');
       const first = strategy.all().find((s) => s.sourceIds.includes(ids[0]!))!;
-      assert.deepStrictEqual(named(ids, first.sourceIds), ['M0', 'M2', 'M3']);
+      assert.deepStrictEqual(named(ids, first.sourceIds), ['M0', 'M1', 'M2', 'M3']);
+      await tickUntil(manager, () => requests.length > 0);
+      assert.deepStrictEqual(summarized(requests[0]!), ['M4', 'M5', 'M6', 'M7'], 'premise: a whole chunk is not too thin');
     } finally {
       await manager.close();
       rmSync(path, { recursive: true, force: true });
@@ -155,7 +157,7 @@ describe('removed messages (#321)', () => {
         if (i > 0) assert.ok(!summarized(request).includes('M1'), `request ${i + 1} summarizes ${summarized(request)}`);
       }
       const first = strategy.all().find((s) => s.sourceIds.includes(ids[0]!))!;
-      assert.deepStrictEqual(named(ids, first.sourceIds), ['M0', 'M2', 'M3']);
+      assert.deepStrictEqual(named(ids, first.sourceIds), ['M0', 'M1', 'M2', 'M3']);
     } finally {
       await manager.close();
       rmSync(path, { recursive: true, force: true });
@@ -342,7 +344,291 @@ describe('removed messages (#321)', () => {
         if (i > 1) assert.ok(!summarized(request).includes('M5'), `request ${i + 1} summarizes ${summarized(request)}`);
       }
       const second = strategy.all().find((s) => s.sourceIds.includes(ids[4]!))!;
-      assert.deepStrictEqual(named(ids, second.sourceIds), ['M4', 'M6', 'M7']);
+      assert.deepStrictEqual(named(ids, second.sourceIds), ['M4', 'M5', 'M6', 'M7']);
+    } finally {
+      await manager.close();
+      rmSync(path, { recursive: true, force: true });
+    }
+  });
+
+  it('a message removed as the retry without the reasoning is announced is not in that retry', async () => {
+    const { manager, strategy, ids, requests, path } = await chunked(12, (call) => {
+      if (call === 1) return { stopReason: 'end_turn', content: [{ type: 'thinking', thinking: 'carried reasoning', signature: 'signature' } as never, ...text('MEM[1]')] };
+      if (call === 2) return Object.assign(new Error('400: thinking blocks cannot be modified'), { type: 'invalid_request', retryable: false, httpStatus: 400 });
+    });
+    const { error } = console;
+    let removedAt = 0;
+    console.error = (...args: unknown[]) => {
+      if (removedAt || !args.map(String).join(' ').includes('retrying ONCE')) return;
+      removedAt = requests.length;
+      manager.removeMessage(ids[5]! as never);
+    };
+    try {
+      await tickUntil(manager, () => strategy.all().length >= 2);
+      assert.strictEqual(removedAt, 2, 'premise: removed between the rejection and the retry');
+      assert.ok(carries(requests[1]!, 'M5'));
+      for (const request of requests.slice(2)) assert.ok(!carries(request, 'M5'), 'a later request carries M5');
+      assert.deepStrictEqual(named(ids, strategy.all()[1]!.sourceIds), ['M4', 'M5', 'M6', 'M7']);
+    } finally {
+      console.error = error;
+      await manager.close();
+      rmSync(path, { recursive: true, force: true });
+    }
+  });
+
+  for (const during of ['request', 'answer'] as const) {
+    it(`where most chunks lose every message ${during === 'request' ? 'before the first tick' : 'during a request answered with nothing'}, the intact chunk is still compressed`, async () => {
+      const { manager, strategy, ids, requests, path } = await chunked(12, (call, ids, manager) => {
+        if (during === 'answer' && call === 1) { manager.removeMessages(ids[0]! as never, ids[7]! as never); return ''; }
+      });
+      try {
+        if (during === 'request') manager.removeMessages(ids[0]! as never, ids[7]! as never);
+        for (let i = 0; i < 6; i++) await manager.tick();
+        assert.deepStrictEqual(strategy.all().map((s) => named(ids, s.sourceIds)), [['M8', 'M9', 'M10', 'M11']]);
+        assert.deepStrictEqual(requests.slice(during === 'answer' ? 1 : 0).map(summarized), [['M8', 'M9', 'M10', 'M11']]);
+      } finally {
+        await manager.close();
+        rmSync(path, { recursive: true, force: true });
+      }
+    });
+  }
+
+  it('where most chunks lose every message, a chunk that keeps some is compressed over those', async () => {
+    const { manager, strategy, ids, requests, path } = await chunked(20, () => undefined);
+    try {
+      manager.removeMessages(ids[0]! as never, ids[12]! as never);
+      for (let i = 0; i < 8; i++) await manager.tick();
+      assert.deepStrictEqual(requests.map(summarized), [['M13', 'M14', 'M15'], ['M16', 'M17', 'M18', 'M19']]);
+      assert.deepStrictEqual(strategy.all().map((s) => named(ids, s.sourceIds)), [['M12', 'M13', 'M14', 'M15'], ['M16', 'M17', 'M18', 'M19']]);
+    } finally {
+      await manager.close();
+      rmSync(path, { recursive: true, force: true });
+    }
+  });
+
+  const KV_UNIFIED = {
+    policy: {
+      alpha: 0.7, budgetLowRatio: 0.5, budgetHighRatio: 0.9, budgetUnderLambda: 10, budgetOverLambda: 10,
+      cacheLambda: 1, cacheScale: 1000, cacheReadPrice: 0.1, cacheWritePrice: 1.25,
+      continuityLambda: 1, continuityScale: 1000, continuityRecencyHalfLifeTokens: 1000, continuityRecencyFloor: 0.2,
+      continuityStableHalfLife: 10, continuityStableFloor: 0.25,
+    },
+    tokenBucketSize: 100, continuityBucketSize: 100, fidelityBucketSize: 100, labelCeiling: 10_000,
+    adoptEpsilon: 0, treeifyNonContiguousSummaries: false, preserveGapBearingSummaries: false,
+  };
+  const adaptive = (foldingStrategy: string): Record<string, unknown> =>
+    ({ adaptiveResolution: true, speculativeProduction: false, foldingStrategy, ...(foldingStrategy === 'kv-unified' ? { kvUnified: KV_UNIFIED } : {}) });
+  for (const [selector, config] of [
+    ['hierarchical', {}], ...['flat-profile', 'oldest-first', 'kv-stable', 'kv-unified'].map((f) => [f, adaptive(f)] as const),
+  ] as ReadonlyArray<readonly [string, Record<string, unknown>]>) {
+    describe(`a chunk that lost messages before its first request (${selector})`, () => {
+      const debtLater = (strategy: Probe) => strategy.getCompressionDebt(Date.now() + 2 * 60 * 60 * 1000);
+      const parents = (strategy: Probe): string[] => strategy.all().filter((s) => s.level === 2)
+        .map((s) => s.sourceIds.map((id) => named(currentIds, strategy.all().find((c) => c.id === id)!.sourceIds)[0]).join(','));
+      let currentIds: string[] = [];
+
+      it('merges with the chunk after it, and the store opens again', async () => {
+        const { manager, strategy, ids, requests, path } = await chunked(8, () => undefined, {}, { ...config, mergeThreshold: 2 });
+        currentIds = ids;
+        let reopened: ContextManager | undefined;
+        try {
+          manager.removeMessage(ids[1]! as never);
+          for (let i = 0; i < 4; i++) await manager.tick();
+          assert.deepStrictEqual(parents(strategy), ['M0,M4']);
+          for (const request of requests) assert.ok(!carries(request, 'M1'), 'a request carries M1');
+          await manager.close();
+          const again = new Probe({
+            compressionModel: 'm', headWindowTokens: 1, recentWindowTokens: 0, l1HoldbackChunks: 0, targetChunkTokens: 60,
+            autoTickOnNewMessage: false, minChunkCharsForLLM: 0, mergeThreshold: 2, topologyPolicy: 'reject', ...config,
+          } as never);
+          reopened = await ContextManager.open({ path, strategy: again, membrane: { complete: async () => assert.fail('nothing is left to ask') } as never } as never);
+          for (let i = 0; i < 4; i++) await reopened.tick();
+          assert.strictEqual(again.all().length, 3);
+          assert.strictEqual(debtLater(again).state, 'healthy');
+        } finally {
+          await manager.close();
+          await reopened?.close();
+          rmSync(path, { recursive: true, force: true });
+        }
+      });
+
+      it('stays quarantined once refused, and out of the next chunk\'s history', async () => {
+        const { manager, strategy, ids, requests, path } = await chunked(12, (call) =>
+          call === 1 ? { stopReason: 'refusal', content: [] } : undefined, {}, { ...config, compressionRefusalCurveFallbacks: 0 });
+        try {
+          manager.removeMessage(ids[1]! as never);
+          await tickUntil(manager, () => requests.length >= 2);
+          assert.deepStrictEqual(summarized(requests[0]!), ['M0', 'M2', 'M3']);
+          for (const name of ['M0', 'M1', 'M2', 'M3']) assert.ok(!carries(requests[1]!, name), `the second request carries ${name}`);
+          assert.strictEqual(strategy.getCompressionQuarantineStatus().count, 1);
+        } finally {
+          await manager.close();
+          rmSync(path, { recursive: true, force: true });
+        }
+      });
+
+      it('is done when it has none left: nothing is pending, and the chunks beside it merge', async () => {
+        const { manager, strategy, ids, requests, path } = await chunked(12, () => undefined, {}, { ...config, mergeThreshold: 2 });
+        currentIds = ids;
+        try {
+          manager.removeMessages(ids[4]! as never, ids[7]! as never);
+          for (let i = 0; i < 6; i++) await manager.tick();
+          const debt = debtLater(strategy);
+          assert.deepStrictEqual([debt.state, debt.pendingChunks], ['healthy', 0]);
+          assert.deepStrictEqual(requests.slice(0, 2).map(summarized), [['M0', 'M1', 'M2', 'M3'], ['M8', 'M9', 'M10', 'M11']]);
+          assert.deepStrictEqual(parents(strategy), ['M0,M8']);
+        } finally {
+          await manager.close();
+          rmSync(path, { recursive: true, force: true });
+        }
+      });
+    });
+  }
+
+  it('the attempt log names the messages each request was sent with', async () => {
+    const logPath = `${freshPath()}.log`;
+    const before = process.env.CONTEXT_MANAGER_COMPRESSION_LOG;
+    process.env.CONTEXT_MANAGER_COMPRESSION_LOG = logPath;
+    const { manager, ids, requests, path } = await chunked(12, (call, ids, manager) => {
+      if (call !== 1) return;
+      manager.removeMessage(ids[1]! as never);
+      return '';
+    });
+    try {
+      await tickUntil(manager, () => requests.length >= 2);
+      const lines = readFileSync(logPath, 'utf8').trim().split('\n')
+        .map((line) => JSON.parse(line) as { event?: string; metadata?: { chunk_message_ids: string[] } });
+      assert.deepStrictEqual(lines.filter((line) => line.event === 'compression:attempt').map((line) => named(ids, line.metadata!.chunk_message_ids)),
+        requests.map(summarized));
+      assert.deepStrictEqual(requests.map(summarized), [['M0', 'M1', 'M2', 'M3'], ['M0', 'M2', 'M3']]);
+    } finally {
+      if (before === undefined) delete process.env.CONTEXT_MANAGER_COMPRESSION_LOG;
+      else process.env.CONTEXT_MANAGER_COMPRESSION_LOG = before;
+      await manager.close();
+      rmSync(path, { recursive: true, force: true });
+      rmSync(logPath, { force: true });
+    }
+  });
+
+  it('a message retracted, edited and presented again during its chunk\'s request is in no later request as it was', async () => {
+    const { manager, strategy, ids, requests, path } = await chunked(0, (call, ids, manager) => {
+      if (call !== 1) return;
+      manager.retractRows([ids[1]! as never]);
+      manager.editMessage(ids[1]! as never, text(body('EDITED')));
+      manager.presentRows([ids[1]! as never]);
+      return '';
+    });
+    try {
+      for (let i = 0; i < 12; i++) ids.push(manager.addMessage(i % 2 ? 'assistant' : 'user', text(body(`M${i}`))));
+      manager.presentRows(ids as never);
+      await tickUntil(manager, () => strategy.all().length >= 3);
+      assert.ok(carries(requests[0]!, 'M1') && requests.length > 1);
+      for (const request of requests.slice(1)) assert.ok(!carries(request, 'M1'), 'a later request carries M1 as it was');
+      assert.deepStrictEqual(named(ids, strategy.all()[0]!.sourceIds), ['M0', 'M2', 'M3']);
+    } finally {
+      await manager.close();
+      rmSync(path, { recursive: true, force: true });
+    }
+  });
+
+  /** Two instances on one store: `a` adds `count` messages, and `b` opens after `before` has run. */
+  async function shared<S extends AutobiographicalStrategy>(
+    make: (config: never) => S, count: number, before: (a: ContextManager, ids: string[]) => void,
+    run: (sides: { a: ContextManager; b: ContextManager; ids: string[]; requests: string[]; waiting: () => string[][] }) => Promise<void>,
+  ): Promise<void> {
+    const path = freshPath();
+    const store = JsStore.openOrCreate({ path });
+    const requests: string[] = [];
+    const membrane = {
+      complete: async (request: unknown) => {
+        requests.push(JSON.stringify(request));
+        return { stopReason: 'end_turn', content: text(`MEM[${requests.length}]`) };
+      },
+    } as never;
+    const strategy = () => make({
+      compressionModel: 'm', headWindowTokens: 1, recentWindowTokens: 0, l1HoldbackChunks: 0, targetChunkTokens: 60,
+      autoTickOnNewMessage: false, minChunkCharsForLLM: 0,
+    } as never);
+    const a = await ContextManager.open({ store, strategy: strategy(), membrane });
+    let b: ContextManager | undefined;
+    try {
+      const ids: string[] = [];
+      for (let i = 0; i < count; i++) ids.push(a.addMessage(i % 2 ? 'assistant' : 'user', text(body(`M${i}`))));
+      before(a, ids);
+      const second = strategy();
+      b = await ContextManager.open({ store, strategy: second, membrane });
+      const waiting = () => {
+        const { chunks, compressionQueue } = second as unknown as { chunks: Array<{ messages: StoredMessage[] }>; compressionQueue: number[] };
+        return compressionQueue.map((index) => chunks[index]!.messages.map((m) => m.id as string));
+      };
+      await run({ a, b, ids, requests, waiting });
+    } finally {
+      b?.close();
+      a.close();
+      store.close();
+      rmSync(path, { recursive: true, force: true });
+    }
+  }
+
+  it('a message another instance retracted, edited and presented again while its chunk waits is not sent as it was', () =>
+    shared((config) => new KnowledgeStrategy(config), 12, (a, ids) => a.presentRows(ids as never), async ({ a, b, ids, requests, waiting }) => {
+      const row = waiting()[0]!.at(-1)!;
+      const name = named(ids, [row])[0]!;
+      a.holdCompression(row as never);
+      a.retractRows([row as never]);
+      a.editMessage(row as never, text(body('EDITED')));
+      a.presentRows([row as never]);
+      a.releaseCompression(row as never);
+      assert.strictEqual(waiting()[0]!.at(-1), row, 'premise: the waiting chunk still ends with the row');
+      for (let i = 0; i < 30 && waiting().length > 0; i++) await b.tick();
+      assert.deepStrictEqual(waiting(), [], 'the queue drains');
+      assert.ok(requests.some((request) => carries(request, 'EDITED')), 'the row is sent as it is now');
+      for (const request of requests) assert.ok(!carries(request, name), `a request carries ${name} as it was`);
+    }));
+
+  it('the chunk another instance left when it retracted the others, writing the window down as this one waits, is compressed', () =>
+    shared((config) => new AutobiographicalStrategy(config), 24, () => {}, async ({ a, b, ids, requests, waiting }) => {
+      assert.strictEqual(waiting().length, 6, 'premise: six chunks wait');
+      a.retractRows(ids.slice(0, 20) as never);
+      for (let i = 0; i < 16 && requests.length === 0; i++) await b.tick();
+      assert.deepStrictEqual(requests.map(summarized), [['M20', 'M21', 'M22', 'M23']]);
+      await b.tick();
+      assert.deepStrictEqual(waiting(), [], 'the queue drains');
+    }));
+
+  it('a head message retracted, edited and presented again while the transport rejects a merge\'s reasoning is not in the retry as it was', async () => {
+    let at = 0;
+    const { manager, strategy, ids, requests, path } = await chunked(0, (call, ids, manager, request) => {
+      if (call === 5) return { stopReason: 'end_turn', content: [{ type: 'thinking', thinking: 'carried reasoning', signature: 'signature' } as never, ...text('MEM[5]')] };
+      if (at || call < 6 || !request.includes('carried reasoning')) return;
+      at = call;
+      assert.ok(carries(request, 'M0'), 'premise: M0 is the head');
+      manager.retractRows([ids[0]! as never]);
+      manager.editMessage(ids[0]! as never, text(body('EDITED')));
+      manager.presentRows([ids[0]! as never]);
+      return Object.assign(new Error('400: thinking blocks cannot be modified'), { type: 'invalid_request', retryable: false, httpStatus: 400 });
+    }, {}, { hierarchical: true, headWindowTokens: 60 });
+    try {
+      for (let i = 0; i < 20; i++) ids.push(manager.addMessage(i % 2 ? 'assistant' : 'user', text(body(`M${i}`))));
+      manager.presentRows(ids as never);
+      await tickUntil(manager, () => strategy.all().length >= 4);
+      strategy.mergeAt(2);
+      await tickUntil(manager, () => strategy.all().filter((s) => s.level === 2).length >= 2);
+      assert.ok(at > 0 && requests.length > at, 'premise: a request after the rejection');
+      for (const request of requests.slice(at)) assert.ok(!carries(request, 'M0'), 'a later request carries M0 as it was');
+    } finally {
+      await manager.close();
+      rmSync(path, { recursive: true, force: true });
+    }
+  });
+
+  it('a head message removed while the transition summary\'s request is prepared is not in it, and the reset goes ahead', async () => {
+    const { manager, strategy, ids, requests, path } = await chunked(12, () => undefined, {}, { headWindowTokens: 90 });
+    try {
+      strategy.onPrepare = () => { strategy.onPrepare = undefined; manager.removeMessage(ids[0]! as never); };
+      await manager.resetHeadWindow();
+      assert.strictEqual(requests.length, 1);
+      assert.ok(!carries(requests[0]!, 'M0') && carries(requests[0]!, 'M1'));
     } finally {
       await manager.close();
       rmSync(path, { recursive: true, force: true });
@@ -557,95 +843,31 @@ describe('removed messages (#321)', () => {
     }
   });
 
-  it('with a predicate whose answer an edit changes, which viewFilter\'s contract forbids, a message hidden while its chunk waits is left out of the next request and of the summary, and the store opens again while it stays hidden', async () => {
-    const viewFilter = (m: StoredMessage): boolean =>
-      !m.content.some((b) => b.type === 'text' && (b as { text: string }).text.startsWith('HIDE'));
-    const { manager, strategy, ids, requests, path } = await chunked(12, (call, ids, manager) => {
-      if (call === 1) manager.editMessage(ids[5]! as never, text(body('HIDE M5')));
-    }, { viewFilter });
-    let reopened: ContextManager | undefined;
-    try {
-      await tickUntil(manager, () => requests.length >= 2 && strategy.all().length >= 2);
-      assert.deepStrictEqual(summarized(requests[1]!), ['M4', 'M6', 'M7']);
-      assert.deepStrictEqual(named(ids, strategy.all()[1]!.sourceIds), ['M4', 'M6', 'M7']);
-      await manager.close();
-      const again = new Probe({
-        compressionModel: 'm', headWindowTokens: 1, recentWindowTokens: 0, l1HoldbackChunks: 0, targetChunkTokens: 60,
-        autoTickOnNewMessage: false, minChunkCharsForLLM: 0, mergeThreshold: 99,
-      } as never);
-      reopened = await ContextManager.open({ path, strategy: again, membrane: { complete: async () => ({ stopReason: 'end_turn', content: text('MEM') }) } as never, viewFilter } as never);
-      assert.deepStrictEqual(again.all().map((s) => named(ids, s.sourceIds).join(',')), ['M0,M1,M2,M3', 'M4,M6,M7']);
-    } finally {
-      await manager.close();
-      await reopened?.close();
-      rmSync(path, { recursive: true, force: true });
-    }
-  });
-
-  for (const route of ['by an edit', 'by a later open that passes no filter'] as const) {
-    it(`with a predicate whose answer an edit changes, which viewFilter's contract forbids, a message hidden while its chunk waits and shown again ${route} leaves a store that open refuses under topologyPolicy 'reject', and that 'report' opens`, async () => {
+  for (const mode of ['legacy', 'presented'] as const) for (const route of ['while it stays hidden', 'once an edit shows it again', 'with no filter'] as const) {
+    it(`with a predicate whose answer an edit changes, which viewFilter's contract forbids, a message hidden while its chunk waits is left out of the request and stays covered, and the store opens ${route} (${mode})`, async () => {
       const viewFilter = (m: StoredMessage): boolean =>
         !m.content.some((b) => b.type === 'text' && (b as { text: string }).text.startsWith('HIDE'));
       const { manager, strategy, ids, requests, path } = await chunked(12, (call, ids, manager) => {
         if (call === 1) manager.editMessage(ids[5]! as never, text(body('HIDE M5')));
       }, { viewFilter });
-      const config = {
-        compressionModel: 'm', headWindowTokens: 1, recentWindowTokens: 0, l1HoldbackChunks: 0, targetChunkTokens: 60,
-        autoTickOnNewMessage: false, minChunkCharsForLLM: 0, mergeThreshold: 99,
-      };
-      const membrane = { complete: async () => ({ stopReason: 'end_turn', content: text('MEM') }) };
-      const filter = route === 'by an edit' ? { viewFilter } : {};
-      let reported: ContextManager | undefined;
-      try {
-        await tickUntil(manager, () => requests.length >= 2 && strategy.all().length >= 2);
-        assert.deepStrictEqual(named(ids, strategy.all()[1]!.sourceIds), ['M4', 'M6', 'M7'], 'premise: the summary left M5 out');
-        if (route === 'by an edit') manager.editMessage(ids[5]! as never, text(body('M5')));
-        await manager.close();
-        await assert.rejects(
-          ContextManager.open({ path, strategy: new Probe({ ...config, topologyPolicy: 'reject' } as never), membrane: membrane as never, ...filter } as never),
-          StoreTopologyError,
-        );
-        const opened = new Probe({ ...config, topologyPolicy: 'report' } as never);
-        reported = await ContextManager.open({ path, strategy: opened, membrane: membrane as never, ...filter } as never);
-        assert.strictEqual(opened.getTopologyViolations().length, 1, 'the one summary that left M5 out');
-      } finally {
-        await manager.close();
-        await reported?.close();
-        rmSync(path, { recursive: true, force: true });
-      }
-    });
-
-    it(`with a predicate whose answer an edit changes, which viewFilter's contract forbids, a message hidden while its chunk waits and shown again ${route}, in presented mode, leaves a store that an open under topologyPolicy 'reject' opens, dropping the summary that left it out, unless the open is audit-only`, async () => {
-      const viewFilter = (m: StoredMessage): boolean =>
-        !m.content.some((b) => b.type === 'text' && (b as { text: string }).text.startsWith('HIDE'));
-      const { manager, strategy, ids, requests, path } = await chunked(12, (call, ids, manager) => {
-        if (call === 1) manager.editMessage(ids[5]! as never, text(body('HIDE M5')));
-      }, { viewFilter });
-      manager.presentRows(ids as never);
-      const config = {
-        compressionModel: 'm', headWindowTokens: 1, recentWindowTokens: 0, l1HoldbackChunks: 0, targetChunkTokens: 60,
-        autoTickOnNewMessage: false, minChunkCharsForLLM: 0, mergeThreshold: 99,
-      };
-      const membrane = { complete: async () => ({ stopReason: 'end_turn', content: text('MEM') }) };
-      const filter = route === 'by an edit' ? { viewFilter } : {};
+      if (mode === 'presented') manager.presentRows(ids as never);
       let reopened: ContextManager | undefined;
       try {
-        assert.strictEqual(manager.windowMode(), 'presented', 'premise: the host presented the rows');
+        assert.strictEqual(manager.windowMode(), mode);
         await tickUntil(manager, () => requests.length >= 2 && strategy.all().length >= 2);
-        assert.deepStrictEqual(named(ids, strategy.all()[1]!.sourceIds), ['M4', 'M6', 'M7'], 'premise: the summary left M5 out');
-        if (route === 'by an edit') manager.editMessage(ids[5]! as never, text(body('M5')));
+        assert.deepStrictEqual(summarized(requests[1]!), ['M4', 'M6', 'M7']);
+        if (route === 'once an edit shows it again') manager.editMessage(ids[5]! as never, text(body('M5')));
         await manager.close();
-        await assert.rejects(
-          ContextManager.open({ path, strategy: new Probe({ ...config, topologyPolicy: 'reject', auditOnly: true } as never), membrane: membrane as never, ...filter } as never),
-          StoreTopologyError,
-        );
-        const again = new Probe({ ...config, topologyPolicy: 'reject' } as never);
-        const { warnings } = await logged(async () => {
-          reopened = await ContextManager.open({ path, strategy: again, membrane: membrane as never, ...filter } as never);
-        });
-        assert.deepStrictEqual(again.all().map((s) => named(ids, s.sourceIds).join(',')), ['M0,M1,M2,M3'], 'the summary that left M5 out is dropped');
-        assert.strictEqual(again.getTopologyViolations().length, 0);
-        assert.ok(warnings.some((line) => line.includes('the window holds the leaves of 1 summary apart')), 'the open says what it dropped');
+        const again = new Probe({
+          compressionModel: 'm', headWindowTokens: 1, recentWindowTokens: 0, l1HoldbackChunks: 0, targetChunkTokens: 60,
+          autoTickOnNewMessage: false, minChunkCharsForLLM: 0, mergeThreshold: 99, topologyPolicy: 'reject',
+        } as never);
+        const membrane = { complete: async () => ({ stopReason: 'end_turn', content: text('MEM') }) };
+        reopened = await ContextManager.open({
+          path, strategy: again, membrane: membrane as never, ...(route === 'with no filter' ? {} : { viewFilter }),
+        } as never);
+        assert.deepStrictEqual(again.all().map((s) => named(ids, s.sourceIds).join(',')), ['M0,M1,M2,M3', 'M4,M5,M6,M7']);
+        assert.ok(!carries(JSON.stringify(await reopened.compile()), 'M5'), 'the covered message is shown raw');
       } finally {
         await manager.close();
         await reopened?.close();

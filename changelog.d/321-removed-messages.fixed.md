@@ -1,18 +1,20 @@
 - A message removed from the store, or no longer shown by the view's filter,
-  is in no compression or merge request built after it leaves (#321).
-  - A chunk holding it is rebuilt from the messages it still has before its
-    request. A compression or merge under way when it leaves makes no further
-    call whose request carries it, whether to be summarized or as the history
-    before it; a call that carries only the chunk still goes out when the
-    message was in the history before it. The chunk is then compressed, and
-    the merge built, again without the message.
-  - Each such discard of a compression writes a
+  is in no compression, merge or transition-summary request sent after it
+  leaves (#321). Nor is one taken out of the window and presented again,
+  edited or not, in a request built before that. One that another instance on
+  the same store took out, edited and presented again while its chunk waited
+  here isn't sent as it was either, except where the window was first written
+  down during that wait (by the store's first `presentRows` or `retractRows`):
+  its older text can then still be sent and summarized, as before.
+  - Every request is checked once more as it is sent. One that carries such a
+    message isn't sent: the chunk or merge stays queued and its request is
+    built again without it. Each such discard of a compression writes a
     `compression:removed-message-discarded` entry to the compression log
     (`CONTEXT_MANAGER_COMPRESSION_LOG`).
-  - The strategy checks before each call it makes, so a request the transport
-    already holds, such as one membrane sends again after a rate limit, goes
-    out with the messages it was built with. The answer to a request sent
-    before the message left is kept, as a summary written before it left is.
+  - The summary of a chunk that lost messages still covers the whole chunk.
+    A chunk with none left gets no summary and is no longer pending.
+  - A request the transport already holds, such as one membrane sends again
+    after a rate limit, goes out with the messages it was built with.
 - A compile in the hierarchical strategy, and the label of a combined recall
   pair, place a summary whose first message was removed at its first message
   still in the store. Where the host never calls `presentRows`, such a summary

@@ -1017,6 +1017,8 @@ export interface Chunk {
   phaseType?: string;
   /** ID of the persisted ChunkRecord backing this chunk (chunk persistence). */
   recordId?: string;
+  /** The window index's length as `messages` were read (0 in legacy mode): a row at that ordinal or past it was presented since. */
+  windowLength?: number;
 }
 
 /**
@@ -2142,6 +2144,23 @@ function sentMessageIds(
 }
 
 /**
+ * The rows a request sends something of, each with its ordinal in the window
+ * as the request read it (undefined in legacy mode, where a row has none).
+ */
+type CarriedRows = ReadonlyMap<MessageId, number | undefined>;
+
+/**
+ * A request callProvider didn't send: a row it carries left the store or the
+ * view since the request read it, or left the window and was presented again.
+ */
+class CarriedRowLeft extends Error {
+  override name = 'CarriedRowLeft';
+  constructor(readonly messageId: MessageId) {
+    super(`message ${messageId}, which its request carries, left the store or the view, or was presented again, since the request was built`);
+  }
+}
+
+/**
  * Capture the summarizer's verbatim response blocks for storage on the
  * SummaryEntry — but only when the response carried reasoning blocks.
  *
@@ -2592,6 +2611,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    * would cover that row where the window no longer holds it.
    */
   private _spanLeftWindow = new WeakSet<Chunk>();
+  /** The window index's length at the last rebuild, which each chunk it makes keeps (Chunk.windowLength). */
+  private windowLengthAsChunked: number | undefined;
   private mergePicksDeferred = false;
 
   /**
@@ -3791,8 +3812,17 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    * cancellation. That check is what tells it from the generation's own
    * cancellation, since endGeneration() ends the generation before it aborts
    * the calls.
+   *
+   * Every request the strategy sends goes out here, so here is where a row it
+   * `carries` is looked up once more: nothing of the host's runs between that
+   * and the call but its viewFilter. Throws CarriedRowLeft, sending nothing,
+   * when one has left.
    */
-  private async callProvider(membrane: Membrane, request: NormalizedRequest): Promise<NormalizedResponse> {
+  private async callProvider(
+    membrane: Membrane, request: NormalizedRequest, carries: CarriedRows, ctx: StrategyContext,
+  ): Promise<NormalizedResponse> {
+    const left = this.carriedRowLeft(carries, ctx);
+    if (left !== undefined) throw new CarriedRowLeft(left);
     const call = new AbortController();
     this.callsOut.add(call);
     try {
@@ -3800,6 +3830,15 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     } finally {
       this.callsOut.delete(call);
     }
+  }
+
+  /** The first of the rows a request carries that has left since the request read it (CarriedRowLeft), if any. */
+  private carriedRowLeft(carries: CarriedRows, ctx: StrategyContext): MessageId | undefined {
+    const ordinals = ctx.window?.ordinals();
+    for (const [id, readAt] of carries) {
+      if (ctx.messageStore.get(id) === null || (readAt !== undefined && ordinals && ordinals.get(id) !== readAt)) return id;
+    }
+    return undefined;
   }
 
   /** Drop every branch-derived mirror without touching durable state. */
@@ -12389,7 +12428,18 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       : this.chunkRecords.find((record) => record.id === chunk.recordId)?.sourceIds.slice();
     // The span's ordinals in the window as the compression begins, which a
     // row presented again since no longer has (rowsMovedInWindow).
-    const spanOrdinals = this.windowOrdinalsOf(chunk.messages.map((m) => m.id), ctx);
+    let spanOrdinals = this.windowOrdinalsOf(chunk.messages.map((m) => m.id), ctx);
+    // The chunk's text was read at the last rebuild, and its rows' places only
+    // now. Where another instance presented a row again in between, edited
+    // perhaps, the text may be the old one at the new place, which the check
+    // in callProvider would pass. Such a row's ordinal is past the window's
+    // length as the text was read: it counts as moved (-1, no row's ordinal).
+    // Chunked before the window was written down (0), no ordinal tells it from
+    // the others, and it isn't found.
+    const readAt = chunk.windowLength;
+    if (spanOrdinals && readAt) {
+      spanOrdinals = new Map([...spanOrdinals].map(([id, at]) => [id, at < readAt ? at : -1]));
+    }
 
     // Another instance sharing the store let go of a row of the span since
     // this one chunked it, which this one didn't hear (spanLetGoElsewhere,
@@ -12403,12 +12453,6 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     // written, no call is made, and the instance takes it up
     // (takeUpSpanLetGoElsewhere).
     if (this.takeUpSpanLetGoElsewhere(chunk, recordSources, ctx, spanOrdinals, `not compressing chunk ${chunk.recordId ?? `#${chunk.index}`}`, 'before its compression began')) return;
-    // In legacy mode the strategy isn't told of a removal, so a chunk can still
-    // hold the message: chunk again over what the store holds.
-    if (chunk.messages.some((m) => ctx.messageStore.get(m.id) === null)) {
-      this.rebuildChunks(ctx.messageStore);
-      return;
-    }
 
     // ---- Duplicate-formation guards (layered) ----
     // Merged from two independent fixes for the same disease:
@@ -12488,6 +12532,21 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       return;
     }
 
+    // In legacy mode the strategy isn't told of a removal, so the chunk can
+    // still hold the message. The chunk stays as it is, since its ids are what
+    // its record, quarantine and summary go by; a request is written from
+    // `asked`, its messages the store still holds.
+    const left = chunk.messages.filter((m) => ctx.messageStore.get(m.id) !== null);
+    if (left.length === 0) {
+      // Nothing to ask: done with no summary, as a rebuild would leave the
+      // chunk out. The merges beside it then read a listing without it.
+      chunk.compressed = true;
+      this.refreshStoreOrder(ctx.messageStore.getAll());
+      await this.clearQuarantineForCompressedChunk(chunk, sourceBranch);
+      return;
+    }
+    const asked: Chunk = left.length === chunk.messages.length ? chunk : { ...chunk, messages: left };
+
     const targetTokens = this.config.summaryTargetTokens ?? 2000;
     const agentParticipant = this.config.summaryParticipant ?? 'Claude';
 
@@ -12500,7 +12559,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     // mechanical stub without an LLM call instead. Chunks with any
     // non-text blocks (tool cycles, images) are never stubbed.
     const minChunkChars = this.config.minChunkCharsForLLM ?? 200;
-    const substantiveChars = this.thinChunkChars(chunk);
+    const substantiveChars = this.thinChunkChars(asked);
     if (substantiveChars !== undefined) {
       const messageIds = chunk.messages.map(m => m.id);
       const stub: SummaryEntry = {
@@ -12600,6 +12659,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     // future information into the model's KV state and corrupt the
     // as-of framing of memory formation.
     const allMessages = ctx.messageStore.getAll();
+    const windowAsRead = new Map(ctx.window?.ordinals() ?? []);
+    const asRead = (ids: readonly MessageId[]): CarriedRows => new Map(ids.map((id) => [id, spanOrdinals?.get(id) ?? windowAsRead.get(id)]));
     // Message IDs are opaque strings, not sortable sequence numbers. Chronicle's
     // default IDs happen to be decimal text, where lexical order corrupts the
     // timeline at the first width transition (`"103" < "15"`). Use the store's
@@ -12762,11 +12823,11 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     // Instead, it asks what reading was like and what was learned, forcing
     // the model to reflect from its own vantage point in agent-first-person.
     // Worked out here, before the layout, since admitting pins prices it.
-    const docContext = this.detectDocContext(chunk, ctx);
+    const docContext = this.detectDocContext(asked, ctx);
     const instructionText = this.applyIdentityReminder(
       docContext
-        ? this.getReadingChunkInstruction(chunk, docContext.totalTokens, targetTokens)
-        : this.getCompressionInstruction(chunk, targetTokens),
+        ? this.getReadingChunkInstruction(asked, docContext.totalTokens, targetTokens)
+        : this.getCompressionInstruction(asked, targetTokens),
       this.chunkIsWitnessed(chunk),
     );
     // Generous output ceiling so a memory-write is never truncated mid-thought:
@@ -12895,7 +12956,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       });
 
       // ---- 5. Chunk messages raw ----
-      for (const m of chunk.messages) {
+      for (const m of asked.messages) {
         const content = compressionInputContent(m.content);
         offered.push({ id: m.id, content });
         llmMessages.push({ participant: m.participant, content });
@@ -12934,7 +12995,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       // by its tool_result, and any tool_result that doesn't follow a use.
       const cleaned = stripUnpairedToolBlocks(collapsed);
 
-      return { llmMessages, carried: sentMessageIds(offered, llmMessages), sourceOnlyStartIndex, customOpening, cleaned, headCoveredSkipped };
+      return { llmMessages, carried: asRead(sentMessageIds(offered, llmMessages)), sourceOnlyStartIndex, customOpening, cleaned, headCoveredSkipped };
     };
 
     // The store's price of a built request as it is sent: each message with
@@ -12997,12 +13058,12 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     const { priorSummaries, excludedSummaryIds, pinnedRawTokens } = history;
     const { kept: keptSummaries, keptTokens: recallTokens } = recall;
     const { llmMessages, carried, sourceOnlyStartIndex, customOpening, cleaned, headCoveredSkipped } = built;
-    const carriedOf = (messages: readonly StoredMessage[]): MessageId[] => {
+    const carriedOf = (messages: readonly StoredMessage[]): CarriedRows => {
       const offered = messages.map((m) => ({ id: m.id, content: compressionInputContent(m.content) }));
-      return sentMessageIds(offered, offered);
+      return asRead(sentMessageIds(offered, offered));
     };
     /** What the requests over the chunk alone carry. */
-    const chunkCarried = carriedOf(chunk.messages);
+    const chunkCarried = carriedOf(asked.messages);
 
     const sourceOnlyFallbackMessages = this.config.compressionSourceOnlyFallback === true && !sourceOnly
       ? structuredClone(llmMessages.slice(sourceOnlyStartIndex))
@@ -13173,7 +13234,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       undefined,
       sourceOnlyFallbackRequestHash,
     );
-    const runSubject = chunkRunSubject(quarantineRecord.chunkSourceHash, chunk.messages);
+    const runSubject = chunkRunSubject(quarantineRecord.chunkSourceHash, asked.messages);
     // The attempt's first read of the ledger that can stop it, before any
     // model call: while the ledger can't be read, every attempt that would
     // call the model stops here, so the error says what that means for the
@@ -13428,14 +13489,17 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     let stitchedFoldRequestHashes: string[] | undefined;
 
     let carriedLeft = false;
-    /** The request holds messages as they were when it was built: one removed since keeps its next call from going out. */
-    const discardIfRemoved = (carries: readonly MessageId[], phase: string, sentNothing: boolean): void => {
-      const gone = carries.find((id) => ctx.messageStore.get(id) === null);
-      if (gone === undefined) return;
-      carriedLeft = true;
-      this.diag.warn(`[autobiographical] discarding the compression of the chunk from ${chunk.messages[0]?.id ?? '?'}: message ${gone}, which its request carries, left the store or the view (${phase})`);
-      logCompressionCall({ event: 'compression:removed-message-discarded', operation: 'compress_l1', metadata: { phase, message_id: gone } }, this.ns);
-      throw Object.assign(new Error('A message the compression request carries left the store or the view'), { name: 'CompressionBranchDiscard', sentNothing });
+    /** callProvider, its CarriedRowLeft logged and thrown as a discard. `sentNothing`: the attempt has made no call before this one. */
+    const send = async (toSend: NormalizedRequest, carries: CarriedRows, phase: string, sentNothing: boolean): Promise<NormalizedResponse> => {
+      try {
+        return await this.callProvider(ctx.membrane!, toSend, carries, ctx);
+      } catch (error) {
+        if (!(error instanceof CarriedRowLeft)) throw error;
+        carriedLeft = true;
+        this.diag.warn(`[autobiographical] discarding the compression of the chunk from ${chunk.messages[0]?.id ?? '?'} (${phase}): ${error.message}`);
+        logCompressionCall({ event: 'compression:removed-message-discarded', operation: 'compress_l1', metadata: { phase, message_id: error.messageId } }, this.ns);
+        throw Object.assign(new Error(error.message), { name: 'CompressionBranchDiscard', sentNothing });
+      }
     };
 
     try {
@@ -13447,7 +13511,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         leafCoverageHash: string,
         expandedParentId?: string,
         expandedChildIds?: string[],
-        carries: readonly MessageId[] = carried,
+        carries: CarriedRows = carried,
       ): Promise<unknown> => {
         failedAttempt = undefined;
         attemptStripped = false;
@@ -13462,7 +13526,6 @@ export class AutobiographicalStrategy implements ResettableStrategy {
             sentNothing: true,
           });
         }
-        discardIfRemoved(carries, `${curveLabel}:before_call`, true);
         // Not sent: a provider blocked the chunk for this model. The rung is
         // answered as the block was (ladderStep, the split rung's pieces).
         const attemptModel = this.compressionRequestModel(attemptRequest);
@@ -13531,12 +13594,13 @@ export class AutobiographicalStrategy implements ResettableStrategy {
           if (carrierKnownRejected) {
             throw Object.assign(new Error('carrier rejection known from progress'), { name: 'CompressionKnownCarrierRejection' });
           }
-          response = await this.callProvider(ctx.membrane!, attemptRequest);
+          response = await send(attemptRequest, carries, `${curveLabel}:before_call`, true);
           providerAnswered = true;
           // Keep main's local resume boundary, including carrier retry and
           // error-model attribution, without tracing it as a provider failure.
           this.resumeCompressionLane(ctx.membrane!, this.compressionRequestModel(attemptRequest));
         } catch (error) {
+          if (error instanceof Error && error.name === 'CompressionBranchDiscard') throw error;
           const known = error instanceof Error && error.name === 'CompressionKnownCarrierRejection';
           if (!known) {
             if (!providerAnswered) noteFailedAttempt(attemptRequest);
@@ -13573,26 +13637,29 @@ export class AutobiographicalStrategy implements ResettableStrategy {
           // Preserve main's reset boundary: the carrier progress write above
           // must succeed before this shared local/provider run is ended.
           this.endCompressionFailureRun(runSubject, chunkRunKey(runSubject, curveLabel, false));
-          discardIfRemoved(carries, `${carrierLabel}:before_call`, false);
-          this.diag.error(
-            `[autobiographical] transport rejected reasoning carriers on '${curveLabel}' ` +
-              `(${String(error).slice(0, 200)}) — retrying ONCE with text-only recall pairs (degraded mode)`,
-          );
-          logCompressionCall({
-            event: 'compression:carrier-transport-fallback',
-            operation: 'compress_l1',
-            metadata: { curveLabel, error: String(error).slice(0, 300) },
-          }, this.ns, quarantineRecord.chunkSourceHash);
+          // Not announced where send() below will find a row gone.
+          if (this.carriedRowLeft(carries, ctx) === undefined) {
+            this.diag.error(
+              `[autobiographical] transport rejected reasoning carriers on '${curveLabel}' ` +
+                `(${String(error).slice(0, 200)}) — retrying ONCE with text-only recall pairs (degraded mode)`,
+            );
+            logCompressionCall({
+              event: 'compression:carrier-transport-fallback',
+              operation: 'compress_l1',
+              metadata: { curveLabel, error: String(error).slice(0, 300) },
+            }, this.ns, quarantineRecord.chunkSourceHash);
+          }
           // Stripping removes only blocks and the messages it empties, so the
           // prepared request stays prepared.
           failedAttempt = undefined;
           acceptedRequest = stripReasoningFromRequest(attemptRequest);
           attemptStripped = true;
           try {
-            response = await this.callProvider(ctx.membrane!, acceptedRequest);
+            response = await send(acceptedRequest, carries, `${carrierLabel}:before_call`, known);
             // Later local errors are not failures of this settled provider call.
             attemptStripped = false;
           } catch (retryError) {
+            if (retryError instanceof Error && retryError.name === 'CompressionBranchDiscard') throw retryError;
             noteFailedAttempt(acceptedRequest);
             noteDispatchedModel(retryError, acceptedRequest);
             throw retryError;
@@ -14212,7 +14279,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
           recallIds: string[],
           recallLevels: number[],
           coverageHash: string,
-          carries: readonly MessageId[] = carried,
+          carries: CarriedRows = carried,
         ): Promise<void> => {
           // Hashed as prepared; runAttempt logs what was replaced as it sends it.
           hoistedRequest = this.prepareCompressionAhead(hoistedRequest);
@@ -14624,16 +14691,16 @@ export class AutobiographicalStrategy implements ResettableStrategy {
           const hasType = (m: { content: ContentBlock[] }, t: string): boolean => m.content.some((blk) => blk.type === t);
           const groupEnd = (i: number): number => {
             let j = i;
-            if (hasType(chunk.messages[i], 'tool_use')) {
-              while (j + 1 < chunk.messages.length && hasType(chunk.messages[j + 1], 'tool_result')) j++;
+            if (hasType(asked.messages[i], 'tool_use')) {
+              while (j + 1 < asked.messages.length && hasType(asked.messages[j + 1], 'tool_result')) j++;
             }
             return j;
           };
-          const buildSub = (subset: typeof chunk.messages, target: number): NormalizedRequest => {
+          const buildSub = (subset: typeof asked.messages, target: number): NormalizedRequest => {
             const msgs = [
               { participant: 'Context Manager', content: [{ type: 'text', text: this.getCompressionOpening() }] as ContentBlock[] },
               ...subset.map((m) => ({ participant: m.participant, content: compressionInputContent(m.content) })),
-              { participant: 'Context Manager', content: [{ type: 'text', text: this.applyIdentityReminder(this.getCompressionInstruction(chunk, target), this.chunkIsWitnessed(chunk)) }] as ContentBlock[] },
+              { participant: 'Context Manager', content: [{ type: 'text', text: this.applyIdentityReminder(this.getCompressionInstruction(asked, target), this.chunkIsWitnessed(chunk)) }] as ContentBlock[] },
             ];
             const cleaned = stripUnpairedToolBlocks(this.collapseConsecutiveMessages(splitMixedToolMessages(msgs)));
             // runAttempt prepares this request before dispatch and trace hashing.
@@ -14654,7 +14721,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
           // not as its payload: otherwise the part holding it takes nearly
           // the whole target and its siblings fall to the floor. Each message
           // is stripped once, on a copy.
-          const sentTokens = chunk.messages.map((m) => sentTokensOf(m.content));
+          const sentTokens = asked.messages.map((m) => sentTokensOf(m.content));
           const chunkTokens = Math.max(1, sentTokens.reduce((n, c) => n + c, 0));
           const parts: SplitPart[] = [];
           let lastGood: NormalizedResponse | undefined;
@@ -14687,7 +14754,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
           // always the compression one.
           const fold = async (a: number, b: number, attempt = true): Promise<boolean> => {
             if (abortReason) return false;
-            const subset = chunk.messages.slice(a, b + 1);
+            const subset = asked.messages.slice(a, b + 1);
             if (attempt) {
             // A piece for a model blocked for this chunk is not sent
             // (runAttempt answers it as the block), so it is charged nothing:
@@ -14837,7 +14904,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
               ? this.splitWindowWait(Math.min(MAX_SPLIT_CALLS, MAX_WINDOW_CALLS), MAX_WINDOW_CALLS, WINDOW_MS)
               : null;
             if (windowWait) throw windowWait;
-            complete = await fold(0, chunk.messages.length - 1, false);
+            complete = await fold(0, asked.messages.length - 1, false);
           } catch (error) {
             if (error instanceof Error && error.name === 'CompressionBranchDiscard') throw error;
             // The attempt's receipt stands either way.
@@ -14871,7 +14938,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
             const contentHash = sha256Json(stitchedText);
             const partsMeta = parts.map(({ text: _text, ...p }) => p);
             const compositeHash = sha256Json({ leafHash, parts: partsMeta.map((p) => ({ range: p.range, kind: p.kind, requestHash: p.requestHash ?? null, responseContentHash: p.responseContentHash ?? null, contentHash: p.contentHash })) });
-            const placeholders = parts.filter((p) => p.kind === 'placeholder').map((p) => ({ messageId: chunk.messages[p.range[0]].id, author: 'operator:compressionSplitPlaceholder', text: p.text, contentHash: p.contentHash }));
+            const placeholders = parts.filter((p) => p.kind === 'placeholder').map((p) => ({ messageId: asked.messages[p.range[0]].id, author: 'operator:compressionSplitPlaceholder', text: p.text, contentHash: p.contentHash }));
             const synthetic: NormalizedResponse = {
               content: [{ type: 'text', text: stitchedText }],
               rawAssistantText: stitchedText,
@@ -14917,7 +14984,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
             stitchedFoldRequestHashes = parts.flatMap((p) => (p.kind === 'fold' && p.requestHash ? [p.requestHash] : []));
             successfulTrace = {
               curveLabel: 'split-stitch', recallIds: [], recallLevels: [], leafCoverageHash: leafHash,
-              requestHash: compositeHash, messageCount: chunk.messages.length, estimatedTokens: 0, latencyMs: 0, persisted: false, outcome: 'success', stopReason: 'end_turn',
+              requestHash: compositeHash, messageCount: asked.messages.length, estimatedTokens: 0, latencyMs: 0, persisted: false, outcome: 'success', stopReason: 'end_turn',
             };
             this.diag.error(`[autobiographical] split-stitch fold stitched for chunk ${chunk.index}: ${parts.length} part(s), ${placeholders.length} placeholder(s), ${calls} call(s)`);
             logCompressionCall({ event: 'compression:split-stitch', operation: 'compress_l1', metadata: { quarantine_key: quarantineRecord.key, leaf_hash: leafHash, composite_hash: compositeHash, content_hash: contentHash, parts: partsMeta, placeholders, calls, attempted } }, this.ns, quarantineRecord.chunkSourceHash);
@@ -15249,9 +15316,9 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       this.checkMergeThreshold();
     } catch (error) {
       if (error instanceof Error && error.name === 'CompressionBranchDiscard') {
-        if (carriedLeft && !this.takeUpSpanLetGoElsewhere(chunk, recordSources, ctx, spanOrdinals, 'discarding its compression')) {
-          this.rebuildChunks(ctx.messageStore);
-        }
+        // The chunk waits at the head to be asked without the row, unless a rebuild since has replaced it.
+        if (carriedLeft && !this.takeUpSpanLetGoElsewhere(chunk, recordSources, ctx, spanOrdinals, 'discarding its compression') &&
+          this.chunks[chunk.index] === chunk) this.requeuePendingChunk(chunkIdKey, 'head', false);
         return;
       }
       // No failure: compressChunkHierarchical runs the chunk again on the
@@ -15314,7 +15381,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
           event: 'compression:attempt',
           operation: 'compress_l1',
           metadata: {
-            chunk_message_ids: chunk.messages.map((message) => message.id),
+            chunk_message_ids: asked.messages.map((message) => message.id),
             chunk_hash: quarantineRecord.chunkSourceHash,
             model,
             ...trace,
@@ -15340,8 +15407,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         system: request.system ? summarizeTelemetryText(request.system) : null,
         messages: summarizeTelemetryMessages(request.messages),
         metadata: {
-          chunk_message_ids: chunk.messages.map((m) => m.id),
-          chunk_size: chunk.messages.length,
+          chunk_message_ids: asked.messages.map((m) => m.id),
+          chunk_size: asked.messages.length,
           prior_summary_count: priorSummaries.length,
           prior_summary_count_kept: keptSummaries.length,
           prior_summary_tokens: recallTokens,
@@ -16076,6 +16143,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     const summariesById = new Map<string, SummaryEntry>();
     for (const s of this.summaries) summariesById.set(s.id, s);
     const allMessages = ctx.messageStore.getAll();
+    const windowAsRead = new Map(ctx.window?.ordinals() ?? []);
     const messageById = new Map<MessageId, typeof allMessages[number]>();
     for (const m of allMessages) messageById.set(m.id, m);
 
@@ -16574,12 +16642,22 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       logDiscardReason = 'stale_branch';
       return true;
     };
-    const carried = sentMessageIds(offered, llmMessages);
-    const requireCarried = (): void => {
-      const gone = carried.find((id) => ctx.messageStore.get(id) === null);
-      if (gone === undefined) return;
-      logDiscardReason = 'carried_message_removed';
-      throw new MergeHoldDiscard(`L${targetLevel} merge request not sent: message ${gone}, which it carries, was removed`);
+    const carried: CarriedRows = new Map(sentMessageIds(offered, llmMessages)
+      .map((id) => [id, leafOrdinals?.get(id) ?? windowAsRead.get(id)]));
+    /** callProvider, its CarriedRowLeft thrown as the discard that keeps the merge queued. */
+    const send = async (toSend: NormalizedRequest): Promise<NormalizedResponse> => {
+      const lastSent = acceptedRequest;
+      acceptedRequest = toSend;
+      sends++;
+      try {
+        return await this.callProvider(ctx.membrane!, toSend, carried, ctx);
+      } catch (error) {
+        if (!(error instanceof CarriedRowLeft)) throw error;
+        acceptedRequest = lastSent;
+        sends--;
+        logDiscardReason = 'carried_message_removed';
+        throw new MergeHoldDiscard(`L${targetLevel} merge request not sent: ${error.message}`);
+      }
     };
     const requireUnheld = (): void => {
       if (this.mergeBlockedByHold(sourceIds, ctx.messageStore)) {
@@ -16613,13 +16691,12 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     try {
       // Request preparation may have run a host hook since the entry check.
       if (!mergeStillCurrent('its request is not sent')) return false;
-      requireCarried();
       let response: NormalizedResponse;
       try {
-        sends++;
         if (queued && askedAlone) this.mergesAskedAlone.set(queued, askedAlone);
-        response = await this.callProvider(ctx.membrane, dispatchRequest);
+        response = await send(dispatchRequest);
       } catch (error) {
+        if (error instanceof MergeHoldDiscard) throw error;
         noteDispatchedModel(error, dispatchRequest);
         // An error on work that lost its currency is discarded as its result
         // would be, before the carrier fallback: no second call follows.
@@ -16649,28 +16726,28 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         // A carrier rejection still has a same-attempt retry available.
         // A hold defers that attempt instead of spending the retry budget.
         requireUnheld();
-        requireCarried();
-        this.diag.error(
-          `[autobiographical] transport rejected reasoning carriers on L${targetLevel} merge ` +
-            `(${String(error).slice(0, 200)}) — retrying ONCE with text-only recall pairs (degraded mode)`,
-        );
-        logCompressionCall({
-          event: 'compression:carrier-transport-fallback',
-          operation: `merge_l${targetLevel}`,
-          metadata: { error: String(error).slice(0, 300) },
-        }, this.ns);
+        // Not announced where send() below will find a row gone.
+        if (this.carriedRowLeft(carried, ctx) === undefined) {
+          this.diag.error(
+            `[autobiographical] transport rejected reasoning carriers on L${targetLevel} merge ` +
+              `(${String(error).slice(0, 200)}) — retrying ONCE with text-only recall pairs (degraded mode)`,
+          );
+          logCompressionCall({
+            event: 'compression:carrier-transport-fallback',
+            operation: `merge_l${targetLevel}`,
+            metadata: { error: String(error).slice(0, 300) },
+          }, this.ns);
+        }
         // Stripping removes only blocks and the messages it empties, so the
         // prepared request stays prepared.
         const retryRequest = stripReasoningFromRequest(dispatchRequest);
         // Diagnostics above can reenter the host. Validate again at send,
         // with no yield or callback between the check and dispatch.
         if (!mergeStillCurrent('its carrier retry is not sent')) return false;
-        requireCarried();
-        acceptedRequest = retryRequest;
         try {
-          sends++;
-          response = await this.callProvider(ctx.membrane, acceptedRequest);
+          response = await send(retryRequest);
         } catch (retryError) {
+          if (retryError instanceof MergeHoldDiscard) throw retryError;
           noteDispatchedModel(retryError, acceptedRequest);
           if (stale(retryError)) return false;
           if (rejectedObsolete(retryError)) return false;
@@ -22171,20 +22248,37 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    * Generate a transition summary from the current head window + top summaries.
    * Used when `/newtopic` is called without explicit context. Throws, with no
    * call made, where leaving out a refused merge's summaries leaves nothing.
+   * A message that leaves after the request read it and before it's sent is
+   * left out, and the request built again.
    */
   async generateTransitionSummary(ctx: StrategyContext): Promise<string> {
+    const left = new Set<MessageId>();
+    for (;;) {
+      try {
+        return await this.askTransitionSummary(ctx, left);
+      } catch (error) {
+        if (!(error instanceof CarriedRowLeft)) throw error;
+        left.add(error.messageId);
+        this.diag.warn(`[autobiographical] writing the transition summary's request again: ${error.message}`);
+      }
+    }
+  }
+
+  private async askTransitionSummary(ctx: StrategyContext, left: ReadonlySet<MessageId>): Promise<string> {
     const sourceBranch = this.requireLoadedBranch('generateTransitionSummary');
     if (!ctx.membrane) {
       throw new Error('No membrane instance for transition summary generation');
     }
 
     const messages = ctx.messageStore.getAll();
+    const windowAsRead = new Map(ctx.window?.ordinals() ?? []);
+    const carried = new Map<MessageId, number | undefined>();
     const headStart = this.getHeadWindowStartIndex(ctx.messageStore);
     const headEnd = Math.min(this.getHeadWindowEnd(ctx.messageStore), this.holdBoundary(ctx.messageStore));
     const chunkSources = this.quarantinedChunkSources();
     const { messageIds: held, summaryIds: heldSummaryIds } = this.requestExclusions(chunkSources);
     const headRange = messages.slice(headStart, headEnd);
-    const headMessages = headRange.filter((m) => !held.has(m.id));
+    const headMessages = headRange.filter((m) => !held.has(m.id) && !left.has(m.id));
 
     // Format head content, truncated to ~2000 tokens (~8000 chars)
     const MAX_HEAD_CHARS = 8000;
@@ -22206,6 +22300,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       }
       headContent += (headContent ? '\n\n' : '') + entry;
       headReplacements += replaced;
+      carried.set(m.id, windowAsRead.get(m.id));
     }
 
     // Gather top summaries for broader context
@@ -22267,7 +22362,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     if (!this.isCompressionBranchCurrent(sourceBranch)) throw crossed();
     let response: NormalizedResponse;
     try {
-      response = await this.callProvider(ctx.membrane, prepared);
+      response = await this.callProvider(ctx.membrane, prepared, carried, ctx);
     } catch (error) {
       // An error on work that lost its currency while the call was out says
       // so, as its result would below. A host's withdrawal
@@ -22336,6 +22431,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
 
   /** Empty the chunk list and its queue for a rebuild: an attempt in flight finds its queue superseded. */
   protected resetChunks(): void {
+    this.windowLengthAsChunked = this.hostContext?.window?.length();
     this.chunks = [];
     this.compressionQueue = [];
     this.compressionQueueGeneration++;
@@ -22411,6 +22507,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         summaryId: rec.summaryId,
         phaseType: rec.phaseType,
         recordId: rec.id,
+        windowLength: this.windowLengthAsChunked,
       };
       for (const at of positions) byPosition[at] = chunk;
       this.chunks.push(chunk);
@@ -22478,6 +22575,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         messages: [...currentChunk],
         tokens: currentTokens,
         compressed: false,
+        windowLength: this.windowLengthAsChunked,
       };
       // Persist the boundary the moment it closes — from here on this
       // span is owned and never re-keyed by config drift or restarts. A dry
@@ -22687,6 +22785,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       messages: [...messages],
       tokens,
       compressed: false,
+      windowLength: this.windowLengthAsChunked,
     };
 
     const key = this.chunkKey(chunk);
