@@ -1,3 +1,4 @@
+import { compressionInstruction, hasCompressionTemplate, validateCompressionInstructions } from '../compression-instructions.js';
 import type { JsStore } from '@animalabs/chronicle';
 import type { Membrane, NormalizedRequest, NormalizedResponse, ContentBlock, CompleteOptions } from '@animalabs/membrane';
 import { NativeFormatter } from '@animalabs/membrane';
@@ -39,14 +40,17 @@ import type {
   DerivationManifest,
   DerivationManifestOptions,
   RenderedSummaryInfo,
+  ExternalMemoryProvenance,
+  MemoryWorkItem,
+  MemoryWorkTarget,
+  SummaryTextEdit,
 } from '../types/index.js';
 import { DEFAULT_AUTOBIOGRAPHICAL_CONFIG } from '../types/index.js';
 import { getSummaryParentId, NoFoldPlanToPreviewError } from '../types/strategy.js';
 import {
-  adjacentRuns, mergeGroupProblem, mergeRecordHoldsIn, mergeRunsByLevel, placeOf, placeRangeEnds, queuedMergeRuns, runGroups, runsAtLevel,
-  spanInStore,
-  strandedIn,
-  type LevelRuns, type PendingFill, type StoreRunsInput,
+  adjacentRuns, carriesAtLevel, carriesItsSource, frontierEnds, holesBeside, isMergeAuthorizationRefusal, mergeGroupProblem, mergeLeafLineageProblem, mergeRecordHoldsIn, mergeRunsByLevel, placeOf,
+  projectLadder, queuedMergeRuns, runGroups, runsAtLevel, strandedIn,
+  type LadderStep, type LevelRuns, type MergeAuthorizationOutcome, type MergeRun, type PendingFill, type RunHole, type StoreRunsInput,
 } from './merge-runs.js';
 import {
   hasSummaryText, isIdList, isReadableRange, loadedChunkRecords, releasedRecordsLine, releaseUnsummarizedRecords,
@@ -54,7 +58,7 @@ import {
 } from './settle-summaries.js';
 import { resolveEffectiveConfig, type ConfigLayer, type EffectiveConfigReport } from '../config-provenance.js';
 import { selectKeeperL1s } from './keeper-selection.js';
-import { pairedToolBlocks, splitMixedToolMessages, stripUnpairedToolBlocks } from '../normalize-tool-messages.js';
+import { answeredCallIndexes, splitMixedToolMessages, stripUnpairedToolBlocks } from '../normalize-tool-messages.js';
 import {
   hoistToolProse,
   DEFAULT_TOOL_PROSE_FIELD,
@@ -67,8 +71,13 @@ import { defaultTokenEstimator, MessageStore } from '../message-store.js';
 import { persistMintRequestPreimage } from '../mint-preimage.js';
 import { appendFileSync, mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
+import type {
+  CompressionQuarantineBinding, CompressionQuarantineInspection, CompressionQuarantineRecordView,
+  CompressionQuarantineReleaseSelection, CompressionQuarantineReleaseResult,
+} from '../types/compression-quarantine.js';
 import { Picker, OverBudgetError, UncoveredDropError, type OverBudgetClearedBy, type OverBudgetDiagnostics, type OverBudgetRawPin, type PickerChunk, type PickerInputs, type PickerResult } from '../adaptive/picker.js';
+import { noRoomUnderRequestLimit, requestOverheadContent } from '../request-limit.js';
 import { FlatProfileStrategy } from '../adaptive/strategies/flat-profile.js';
 import { KvStableStrategy } from '../adaptive/strategies/kv-stable.js';
 import { reportOverlap } from '../adaptive/kv-control.js';
@@ -77,10 +86,7 @@ import { heldLevelPin, CanonicalSummaryForest } from '../adaptive/kv-unified.js'
 import { SummaryTree } from '../adaptive/summary-tree.js';
 import { renderLayout, type RenderLayout } from '../adaptive/render-offsets.js';
 import { describeFoldDiff, formatFoldDiff, type FoldDiff, type RequestDivergence } from '../adaptive/fold-diff.js';
-import {
-  KvUnifiedReceiptChain,
-  type SerializedReceiptChain,
-} from '../adaptive/kv-unified-receipts.js';
+import { KvUnifiedReceiptChain, LeafBaseMismatchError } from '../adaptive/kv-unified-receipts.js';
 import type { CacheRenderRecord, PresentedLeaf, ProviderCacheReference } from '../adaptive/kv-unified-policy.js';
 import { OldestFirstStrategy } from '../adaptive/strategies/oldest-first.js';
 import type {
@@ -94,9 +100,9 @@ import { chunkMessage, DEFAULT_CHUNKER_OPTIONS } from '../adaptive/chunker.js';
 import { observeStoreBranch } from '../branch-generation.js';
 import { bodyBoundsIn, bodyEnd, bodyStart } from '../body-runs.js';
 import { canonicalJson } from '../canonical-json.js';
-import { withoutThinking } from '../thinking-binding.js';
+import { isThinkingBlock, withoutThinking } from '../thinking-binding.js';
 import { releaseEditedRawForms, releaseSharedRawFormsOnMove, releaseTrailingReasoning, releaseVanishedRawForms, withoutRawForms } from '../raw-forms.js';
-import { isCompressionWithdrawn } from '../compression-withdrawn.js';
+import { CompressionWithdrawn, isCompressionWithdrawn } from '../compression-withdrawn.js';
 import { hasImage, imagePayload, imagesIn, inlineImageBytes, isImageBlock, replaceImages, strippedImageSaving } from '../inline-images.js';
 import { CAP_OMISSION_TEXT, capContent, cappedPriceExtra, cappedWhole, isCapMarker, isEmptyTextBlock } from './message-cap.js';
 import {
@@ -136,16 +142,29 @@ function isCalibrationReset(v: unknown): v is CalibrationReset {
  * Every entry names the namespace whose compression it describes, since one
  * process's strategies share the log (#239).
  */
-function logCompressionCall(entry: Record<string, unknown>, namespace: string): void {
+function withCompressionLog(work: (logPath: string) => void, namespace: string, failure: string | (() => string) = 'compression log write failed:'): void {
   const logPath = process.env.CONTEXT_MANAGER_COMPRESSION_LOG;
   if (!logPath) return;
   try {
-    mkdirSync(dirname(logPath), { recursive: true });
-    const line = JSON.stringify({ ...entry, namespace, timestamp: Date.now() }) + '\n';
-    appendFileSync(logPath, line);
+    work(logPath);
   } catch (err) {
-    namespaceDiagnostics(() => namespace).warn('compression log write failed:', err);
+    try { namespaceDiagnostics(() => namespace).warn(typeof failure === 'function' ? failure() : failure, err); } catch { /* Diagnostics remain nonfatal. */ }
   }
+}
+
+function logCompressionCall(entry: Record<string, unknown>, namespace: string, chunkHash?: string): void {
+  let line: string | undefined;
+  let context = '';
+  withCompressionLog(() => {
+    const metadata = entry.metadata as Record<string, unknown> | undefined;
+    context = ` event=${entry.event ?? 'compression-call'} rung=${metadata?.curveLabel ?? 'n/a'} chunk=${chunkHash ?? metadata?.chunk_hash ?? 'n/a'}`;
+    line = JSON.stringify({ ...entry, namespace, timestamp: Date.now() }) + '\n';
+  }, namespace, () => 'compression log serialization failed:' + context);
+  if (line === undefined) return;
+  withCompressionLog((logPath) => {
+    mkdirSync(dirname(logPath), { recursive: true });
+    appendFileSync(logPath, line!);
+  }, namespace, 'compression log write failed:' + context);
 }
 
 /**
@@ -246,6 +265,15 @@ function strandedSummariesFailedMessage(cause: unknown): string {
   ].join('\n');
 }
 
+function carryPreviewFailedMessage(cause: unknown): string {
+  return [
+    'The carry preview could not be made.',
+    `Cause: ${causeText(cause)}`,
+    'Effect: nothing is listed, and the store is as it was.',
+    'Fix: fix what the cause names in the store or its quarantine ledger, then ask again. If it names neither, this is a fault in context-manager or in its options: report it.',
+  ].join('\n');
+}
+
 function strandedNoStoreMessage(): string {
   return [
     'Stranded summaries were not listed.',
@@ -285,22 +313,33 @@ class CompressionQuarantineUnreadableError extends Error {
 }
 
 /**
- * Whether a merge group still stands as it was recorded: every source present
- * and unparented. The sweep removes a merge-quarantine record once it
- * doesn't, the debt report counts a topology refusal only while it does, and
- * a record neither holds its sources nor is retried or cleared by a valid
- * merge of its group while it doesn't. A record of no sources stands: it is
- * the refusal of the empty group mergeThreshold 0 queues (#285), and while it
- * stands, enqueueMerge() keeps that group from being queued again.
+ * A merge record stands while every source is still present and unpaid.
+ * A carry preserves the same memory, so a chain consisting only of carries
+ * does not by itself resolve an authorization refusal. Queue admission
+ * (which supplies no outcome) still requires actually unparented sources.
+ * A record of no sources stands: it is the refusal of the empty group that
+ * mergeThreshold 0 queues (#285).
  */
 function mergeRecordStands(
-  record: Pick<MergeQuarantineRecord, 'sourceIds'>,
+  record: Pick<MergeQuarantineRecord, 'sourceIds'> & Partial<Pick<MergeQuarantineRecord, 'lastOutcome'>>,
   summaryById: (id: string) => SummaryEntry | undefined,
 ): boolean {
+  const followCarries = isMergeAuthorizationRefusal(record.lastOutcome);
   return record.sourceIds.every((id) => {
-    const summary = summaryById(id);
-    return summary !== undefined && !getSummaryParentId(summary);
+    const form = unmergedForm(id, summaryById);
+    return form !== undefined && (followCarries || form.id === id);
   });
+}
+
+/** The summary `id` names or, where it was carried up, its topmost carry; undefined once it has merged or is gone. */
+function unmergedForm(id: string, summaryById: (id: string) => SummaryEntry | undefined): SummaryEntry | undefined {
+  let source = summaryById(id);
+  for (let parentId = source && getSummaryParentId(source); source && parentId; parentId = getSummaryParentId(source)) {
+    const parent = summaryById(parentId);
+    if (!parent || parent.carriedFrom !== source.id || !carriesItsSource(parent) || parent.level !== source.level + 1) return undefined;
+    source = parent;
+  }
+  return source;
 }
 
 /** A no-call refusal by the caller's provider admission: nothing failed. */
@@ -441,11 +480,44 @@ function mergeFailureKey(merge: { level: number; sourceIds: readonly string[] })
   return `${merge.level}\u0000${merge.sourceIds.join('\u0000')}`;
 }
 
+/**
+ * A provider's policy block of a compression request: membrane's error with
+ * the provider code `cyber_policy`, typed `safety`, `invalid_request` or
+ * `unknown` by the way the provider sent it. It is a refusal of category
+ * `cyber` by the provider, of the model the request named, not a transient
+ * failure: the work goes to compressionFallbackModel, or is quarantined, and
+ * the blocked model is not sent it again (best-effort: blockedModels in the
+ * chunk's family progress, blockedModel on a merge's queue entry).
+ */
+function isCompressionPolicyBlock(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false;
+  const { type, providerErrorCode } = error as { type?: unknown; providerErrorCode?: unknown };
+  return providerErrorCode === 'cyber_policy' && (type === 'safety' || type === 'invalid_request' || type === 'unknown');
+}
+
+/**
+ * An L1 ladder's model was blocked (isCompressionPolicyBlock) where the
+ * fallback model was not: compressChunkHierarchical runs the chunk again,
+ * on compressionFallbackModel. No failure: nothing pauses or counts it.
+ */
+class CompressionModelBlocked extends Error {
+  override name = 'CompressionModelBlocked';
+  constructor(
+    message: string,
+    /** The blocked run's branch: the rerun goes only while it is current. */
+    readonly sourceBranch: CompressionOperationBranch,
+    readonly record: CompressionRefusalQuarantineRecord,
+  ) { super(message); }
+  /** Settles the in-flight call the blocked run registered, which its waiters joined, once the rerun ends. */
+  settleJoined?: (result: CompressionInFlightResult) => void;
+}
+
 function compressionFailureKind(error: unknown): CompressionFailureKind {
   // A host's withdrawal is no outcome of the call, as an abort is none: it is
   // rethrown with nothing recorded, and the work keeps its place.
   if (isCompressionWithdrawn(error)) return 'abort';
   if (error instanceof Error && error.name === 'AbortError') return 'abort';
+  if (isCompressionPolicyBlock(error)) return 'rejection';
   const type = compressionErrorType(error);
   if (type === 'abort') return 'abort';
   if (type === 'context_length' || type === 'invalid_request' || type === 'safety' || type === 'unsupported') {
@@ -456,6 +528,9 @@ function compressionFailureKind(error: unknown): CompressionFailureKind {
 
 /** Longest failure text a compression log line carries. */
 const COMPRESSION_FAILURE_LOG_MAX_CHARS = 2_000;
+
+/** Bound each floor warning lane to 64 SHA-256 hex digests (4 KiB of ASCII key content). */
+const FLOOR_FAILURE_KEY_LIMIT = 64;
 
 /**
  * `text` when it fits; otherwise its head and tail around a marker stating
@@ -687,52 +762,36 @@ type StripReplay = {
  *  answers it, by message and place in its content. */
 type AnsweredCall = { message: number; place: number; results: Array<{ message: MessageId; index: number }> };
 
-function extendsListing(prev: ReadonlyArray<unknown>, next: ReadonlyArray<unknown>): boolean {
-  for (let i = 0; i < prev.length; i++) if (next[i] !== prev[i]) return false;
-  return true;
-}
-
 /**
  * Each tool's answered calls, as toolPruning counts them. A result answers
- * the earliest call with its id before it, in its own message or an earlier
- * one, that no result has answered yet; a result with no such call goes with
- * the call its id last answered, as a further result; a result with neither
- * answers none. Epoch 4's predicate reads the same calls, so it sees what the
- * count sees.
+ * the nearest call with its id before it, in its own message or an earlier
+ * one (answeredCallIndexes); a result whose call a result has already
+ * answered goes with that call, as a further result; a result with no call
+ * before it with its id answers none.
+ * Epoch 4's predicate reads the same calls, so it sees what the count sees.
  */
 function answeredToolCalls(messages: readonly StoredMessage[]): Map<string, AnsweredCall[]> {
-  type Waiting = { toolName: string; call: AnsweredCall };
-  // Calls no result has answered yet, oldest first, by id, and the call
-  // each id's latest first answer went to.
-  const waiting = new Map<string, Waiting[]>();
-  const answeredLast = new Map<string, AnsweredCall>();
+  const blocks: ContentBlock[] = [];
+  const where: Array<{ message: number; index: number }> = [];
+  messages.forEach((m, message) => m.content.forEach((block, index) => {
+    blocks.push(block);
+    where.push({ message, index });
+  }));
+  const calls = new Map<number, AnsweredCall>();
   const byTool = new Map<string, AnsweredCall[]>();
-  let place = 0;
-  for (let at = 0; at < messages.length; at++) {
-    const m = messages[at]!;
-    for (let i = 0; i < m.content.length; i++, place++) {
-      const block = m.content[i]!;
-      if (block.type === 'tool_use') {
-        let queue = waiting.get(block.id);
-        if (!queue) waiting.set(block.id, (queue = []));
-        queue.push({ toolName: block.name, call: { message: at, place: -1, results: [] } });
-      } else if (block.type === 'tool_result') {
-        const first = waiting.get(block.toolUseId)?.shift();
-        let call: AnsweredCall | undefined;
-        if (first) {
-          call = first.call;
-          call.place = place;
-          answeredLast.set(block.toolUseId, call);
-          let answered = byTool.get(first.toolName);
-          if (!answered) byTool.set(first.toolName, (answered = []));
-          answered.push(call);
-        } else {
-          call = answeredLast.get(block.toolUseId);
-        }
-        call?.results.push({ message: m.id, index: i });
-      }
+  answeredCallIndexes(blocks).forEach((callAt, place) => {
+    if (callAt === undefined) return;
+    let call = calls.get(callAt);
+    if (!call) {
+      calls.set(callAt, (call = { message: where[callAt]!.message, place, results: [] }));
+      const toolName = (blocks[callAt] as { name: string }).name;
+      let answered = byTool.get(toolName);
+      if (!answered) byTool.set(toolName, (answered = []));
+      answered.push(call);
     }
-  }
+    const { message, index } = where[place]!;
+    call.results.push({ message: messages[message]!.id, index });
+  });
   return byTool;
 }
 
@@ -1017,6 +1076,8 @@ interface CompressionRefusalQuarantineRecord {
   contextBudgetTokens: number;
   plan: CompressionRefusalPlanRecord[];
   created: number;
+  /** `cyber` where a provider's policy block (isCompressionPolicyBlock) ended the family. */
+  category?: string;
 }
 
 /**
@@ -1049,15 +1110,18 @@ interface CompressionFamilyProgress {
    *  admits that hoist as it did before. Absent on entries written before it
    *  was added. */
   sourceOnlyProviderInputTokens?: number;
+  /** Models a provider blocked this chunk for (isCompressionPolicyBlock): not sent it again. */
+  blockedModels?: string[];
   updated: number;
 }
 
 /**
  * In-process pacing of the compression lane after a failure that says
  * nothing about the request (see compressionFailureKind). Scoped to the
- * membrane instance and compression model it was observed on: a different
- * provider or model ignores and clears it. A durable, restart-stable provider
- * deadline is the caller's (agent-framework's provider admission).
+ * membrane instance and model it was observed on, the compression model or
+ * the fallback-model rung's: a different provider or model ignores and clears
+ * it. A durable, restart-stable provider deadline is the caller's
+ * (agent-framework's provider admission).
  */
 interface CompressionLanePause {
   /** The lane's own backoff: 5 s doubling per failure, capped at 10 min. */
@@ -1116,19 +1180,15 @@ const pauseUntilText = (pause: CompressionLanePause): string => {
   if (Number.isFinite(until)) return `until ${new Date(until).toISOString()}`;
   return 'until a restart, a change of model, or an explicit release (the provider stated a wait that cannot be held as an instant)';
 };
+/** How a long hold of the fallback model reads in its line (see fallbackModelHeldUntil). */
+const heldUntilText = (until: number): string =>
+  Number.isFinite(until) ? `until ${new Date(until).toISOString()}` : 'with no end stated';
 /**
  * The model each failed compression call was dispatched with, keyed by its
  * error: the pause describes the call that failed, even if the configured
  * compression model changed while it was in flight.
  */
 const dispatchedCompressionModel = new WeakMap<object, string>();
-/**
- * The hash of the request each failed L1 call actually dispatched, keyed by
- * its error. A rung's outcome keeps the rung's identity, but after a carrier
- * rejection the rung dispatches its stripped request, whose failures are a
- * run of their own (chunkRunKey).
- */
-const dispatchedRequestHash = new WeakMap<object, string>();
 function noteDispatchedModel(error: unknown, request: NormalizedRequest): void {
   const model = (request.config as { model?: unknown } | undefined)?.model;
   if (error !== null && typeof error === 'object' && typeof model === 'string') dispatchedCompressionModel.set(error, model);
@@ -1143,12 +1203,13 @@ interface CompressionRefusalNormalizedConfig {
   sourceOnlyFallbackRequestHash?: string;
   /** Normalized tool-prose hoist options; absent when the rung is off. */
   toolProseFallback?: ToolProseHoistOptions;
+  /** `compressionFallbackModel`; absent when the rung is off. */
+  fallbackModel?: string;
 }
 
 type CompressionAttemptOutcome =
   | 'refusal'
-  /** The merge group is not contiguous in store order (the strategy's view: the window's order once a host presents); refused before any model call. */
-  | 'topology_violation'
+  | MergeAuthorizationOutcome
   | 'unusable_empty'
   | 'provider_error'
   | 'admission_rejected'
@@ -1170,15 +1231,12 @@ type CompressionAttemptOutcome =
  * next tick with no attempt accounting).
  */
 /**
- * A merge whose work is kept out: a compression hold placed on its span
- * during the call keeps its answer out (the entry waits for the release), and
- * a message its request carries that left the store or the view keeps its
- * retry without reasoning from going out (the next tick builds the request
- * again from the messages still there). The entry stays queued, and nothing
- * is counted or paused.
+ * A merge kept out by a compression hold on its span, or one whose next
+ * request carries a message that left the store. No failure is counted or
+ * paused: the entry stays queued, for the hold's release or a new request.
  */
-class MergeDiscard extends Error {
-  override name = 'MergeDiscard';
+class MergeHoldDiscard extends Error {
+  override name = 'MergeHoldDiscard';
 }
 
 class SummariesAcrossWindows extends Error {
@@ -1217,6 +1275,12 @@ class MergeDispositionRejection extends Error {
   readonly stopReason?: string;
   readonly errorType?: string;
   readonly requestHash: string;
+  /** `cyber` for a provider's policy block (isCompressionPolicyBlock). */
+  refusalCategory?: string;
+  /** Nothing was sent: the model is blocked for the merge (executeMerge). No attempt is counted, and no request hash is kept. */
+  notSent?: boolean;
+  /** The fallback model is held for long (fallbackModelHeldUntil): its attempts end here, as its one-shot rung's do. */
+  fallbackHeld?: boolean;
 
   constructor(
     targetLevel: number,
@@ -1246,8 +1310,10 @@ class MergeDispositionRejection extends Error {
  * (mergeRecordHolds), so merges form around them — the debt is surfaced by
  * the merge-quarantine klaxon instead of being retried in a loop. Cleared by
  * operator action (`clearMergeQuarantine`, which retries a held group) or
- * swept automatically once any source is covered by a parent or gone; a
- * topology refusal's record holds nothing, and goes once its group is a
+ * swept automatically once any source is covered by a parent or gone, or,
+ * where the sources were refused alone (refusedAlone), once every source is: until then later
+ * requests leave those that remain out (requestExclusions); a
+ * merge authorization refusal holds nothing, and goes once its group is a
  * valid merge again and queues (enqueueMerge).
  */
 interface MergeQuarantineRecord {
@@ -1259,7 +1325,32 @@ interface MergeQuarantineRecord {
   lastStopReason?: string;
   lastErrorType?: string;
   lastRequestHash?: string;
+  /** The final rejection's refusal category: `cyber` for a provider's policy block. */
+  lastRefusalCategory?: string;
+  /** The sources were refused with nothing else in the request, on any attempt (recordMergeRejection). */
+  refusedAlone?: boolean;
+  triedAlone?: MergeAsk[];
   quarantinedAt: number;
+}
+
+// docs/compression-recall-curve-fallback-spec.md#trying-a-refused-group-again
+interface MergeAsk { model: string; parts: string; tries: number; landed?: boolean }
+
+function withAsks(asks: readonly MergeAsk[] = [], more: readonly MergeAsk[] = []): MergeAsk[] {
+  const all = new Map(asks.map((ask) => [ask.model, ask]));
+  for (const ask of more) all.set(ask.model, { ...ask, tries: ask.tries + (all.get(ask.model)?.tries ?? 0) });
+  return [...all.values()];
+}
+
+function refusedMark(of: { refusedAlone?: boolean; triedAlone?: MergeAsk[] } | undefined): Pick<MergeQuarantineRecord, 'refusedAlone' | 'triedAlone'> {
+  return of?.refusedAlone ? { refusedAlone: true, triedAlone: withAsks(of.triedAlone) } : {};
+}
+
+/** A lazy durable snapshot for synchronous exact offers in one select (live,
+ * retries and shadow). Dispatch and landing never use this snapshot. */
+interface MergeOfferView {
+  queue?: unknown[];
+  lineage?: ReadonlyMap<string, SummaryEntry | undefined> | null;
 }
 
 /** One summary whose leaves are not contiguous among chunk-owned messages. */
@@ -1311,6 +1402,19 @@ export class StoreTopologyError extends Error {
   }
 }
 
+function isCanonicalQuarantineKey(value: unknown): value is string {
+  return typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
+}
+function metadataDigest(value: unknown): string | null {
+  return isCanonicalQuarantineKey(value) ? value : null;
+}
+function metadataString(value: unknown): string | null {
+  return typeof value === 'string' ? value : null;
+}
+function metadataNumber(value: unknown): number | null {
+  return typeof value === 'number' && Number.isFinite(value) ? value : null;
+}
+
 interface CompressionRefusalOutcomeRecord {
   curveLabel: string;
   requestHash: string;
@@ -1326,8 +1430,10 @@ const CANONICAL_STAGE_LABELS = new Set(['canonical', 'canonical-no-tools', 'cano
 
 /**
  * A rung decided by its failures (COMPRESSION_PERSISTENT_FAILURES transient
- * failures, the first and each later one after a landing): the policy's
- * outcome, `persistent-<class>`, not an answer any provider gave.
+ * failures, the first and each later one after a landing, or the
+ * fallback-model rung's one failure that says its model is held for long:
+ * fallbackModelHeldUntil): the policy's outcome, `persistent-<class>`, not an
+ * answer any provider gave.
  */
 function isFailureDecision(entry: { outcome: string; errorType?: string }): boolean {
   return entry.outcome === 'provider_error' && typeof entry.errorType === 'string' && entry.errorType.startsWith('persistent-');
@@ -1341,6 +1447,42 @@ interface CompressionAdmission {
   admittedTokens: number;
   budgetTokens: number;
   disposition: 'provider_attempt' | 'admission_rejected';
+}
+
+/** Log-only decomposition of an already computed admission; never part of a
+ *  refusal plan, family identity, outcome or persisted progress record. */
+interface CompressionAdmissionTrace extends CompressionAdmission {
+  baseCurveLabel: 'canonical' | 'source-only-final';
+  accountingSource:
+    | 'complete_normalized_request_bound'
+    | 'canonical_provider_usage_plus_expansion'
+    | 'source_only_provider_usage_plus_expansion';
+  /** Null means no usable observation of the planned base, not measured zero.
+   *  A count of its carrier-stripped copy is not an observation of that base. */
+  baseProviderInputTokens: number | null;
+}
+
+
+function compressionAdmissionTrace(
+  admission: CompressionAdmission,
+  baseCurveLabel: CompressionAdmissionTrace['baseCurveLabel'],
+  baseProviderInputTokens: number | undefined,
+): CompressionAdmissionTrace {
+  return {
+    baseCurveLabel,
+    accountingSource: baseProviderInputTokens === undefined
+      ? 'complete_normalized_request_bound'
+      : baseCurveLabel === 'canonical'
+        ? 'canonical_provider_usage_plus_expansion'
+        : 'source_only_provider_usage_plus_expansion',
+    baseProviderInputTokens: baseProviderInputTokens ?? null,
+    expansionDeltaTokens: admission.expansionDeltaTokens,
+    boundedInputTokens: admission.boundedInputTokens,
+    outputReserveTokens: admission.outputReserveTokens,
+    admittedTokens: admission.admittedTokens,
+    budgetTokens: admission.budgetTokens,
+    disposition: admission.disposition,
+  };
 }
 
 interface CompressionRefusalPlanRecord extends CompressionRefusalVariantRecord {
@@ -1376,6 +1518,8 @@ type CompressionQuarantineEvent =
   | (CompressionQuarantineEventBase & {
       kind: 'clear';
       targetClaimId: string;
+      /** Additive metadata: old readers ignore it; projection/clear identity is unchanged. */
+      reason?: 'operator-waiver';
     })
   | (CompressionQuarantineEventBase & {
       kind: 'exhausted';
@@ -1426,6 +1570,53 @@ function isUsableQuarantineRecord(record: unknown): record is CompressionRefusal
     typeof (record as { chunkSourceHash?: unknown }).chunkSourceHash === 'string';
 }
 
+/** Distinguishes damaged stored data from store execution/I/O failures. */
+class UnreadableCompressionQuarantineError extends Error {}
+
+/** Only errors thrown by the store-read boundary, not projection/programmer errors. */
+class CompressionQuarantineStoreReadError extends Error {
+  constructor(cause: unknown) { super('Compression quarantine store read failed', { cause }); }
+}
+
+/** Fixed categories only: store error messages, names and arbitrary codes may contain payloads. */
+function quarantineFailureCategory(error: unknown): string {
+  try {
+    const code = error && typeof error === 'object' ? (error as { code?: unknown }).code : undefined;
+    switch (code) {
+      case 'EACCES': case 'EPERM': case 'EIO': case 'ENOSPC': case 'EROFS': case 'EMFILE': case 'ENOENT':
+        return code;
+    }
+  } catch { /* A foreign error can have throwing accessors. */ }
+  return 'unclassified';
+}
+
+/** Shared by the native shape cap and metadata inspection; never counts old accounting. */
+function compressionQuarantineCountsTowardShapeCap(
+  record: CompressionRefusalQuarantineRecord,
+  chunkSourceHash: string,
+  regime: Pick<CompressionRefusalNormalizedConfig,
+    'sourceOnlyFallbackEnabled' | 'sourceOnlyFallbackRequestHash' | 'toolProseFallback' | 'fallbackModel'>,
+): boolean {
+  return record.chunkSourceHash === chunkSourceHash &&
+    record.normalizedConfig?.accountingVersion === COMPRESSION_BUDGET_ACCOUNTING_VERSION &&
+    record.normalizedConfig?.sourceOnlyFallbackEnabled === regime.sourceOnlyFallbackEnabled &&
+    record.normalizedConfig?.sourceOnlyFallbackRequestHash === regime.sourceOnlyFallbackRequestHash &&
+    canonicalJson(record.normalizedConfig?.toolProseFallback ?? null) === canonicalJson(regime.toolProseFallback ?? null) &&
+    // Naming a fallback model, or another one, is a request-family change.
+    record.normalizedConfig?.fallbackModel === regime.fallbackModel;
+}
+
+/** Native key/source digests and optional recorded membership must be readable. No repair. */
+function requireReadableQuarantineMembership(record: CompressionRefusalQuarantineRecord): void {
+  if (!isCanonicalQuarantineKey(record.key) || !isCanonicalQuarantineKey(record.chunkSourceHash)) {
+    throw new UnreadableCompressionQuarantineError('Unreadable quarantine key/source digest');
+  }
+  if (record.sourceIds !== undefined &&
+      (!isIdList(record.sourceIds) || sha256Json(record.sourceIds) !== record.chunkSourceHash)) {
+    throw new UnreadableCompressionQuarantineError('Unreadable quarantine source membership');
+  }
+}
+
 /**
  * The active quarantine, replayed from the ledger (and the legacy snapshot
  * before it). An entry is made only from a usable record
@@ -1450,11 +1641,28 @@ function projectCompressionQuarantineEvents(
   legacyRecords: CompressionRefusalQuarantineRecord[] = [],
   dropped?: Set<string>,
   unlisted?: Set<string>,
+  strict = false,
 ): Map<string, ActiveCompressionQuarantine> {
   const active = new Map<string, ActiveCompressionQuarantine>();
   const legacyClaims = new Map<string, ActiveCompressionQuarantine>();
+  // Strict reads validate only the state the latest checkpoint supersedes
+  // history with, even if append-first hygiene stopped before redaction.
+  let firstEvent = 0;
+  if (strict) {
+    for (let i = events.length - 1; i >= 0; i--) {
+      if (events[i]?.kind === 'checkpoint') {
+        firstEvent = i;
+        legacyRecords = [];
+        break;
+      }
+    }
+  }
   for (const record of legacyRecords) {
-    if (!isUsableQuarantineRecord(record)) continue;
+    if (!isUsableQuarantineRecord(record)) {
+      if (strict) throw new UnreadableCompressionQuarantineError('Unreadable legacy quarantine record');
+      continue;
+    }
+    if (strict) requireReadableQuarantineMembership(record);
     active.set(record.key, {
       generationId: `legacy:${record.key}`,
       record,
@@ -1465,34 +1673,64 @@ function projectCompressionQuarantineEvents(
     });
   }
   for (const [index, event] of events.entries()) {
-    if (!event) continue;
+    if (index < firstEvent) {
+      // Checkpoints supersede active state, not claim identities referenced by
+      // later legacy exhaustions. Retain these without validating superseded
+      // history; a referenced record is validated at the exhaustion below.
+      if (event?.kind === 'claim' && typeof event.key === 'string' && event.eventId) {
+        legacyClaims.set(event.eventId, {
+          generationId: event.eventId,
+          record: event.record,
+          outcomes: [],
+          sentAlertKeys: new Set(),
+        });
+      }
+      continue;
+    }
+    if (!event) {
+      if (strict) throw new UnreadableCompressionQuarantineError('Unreadable quarantine event');
+      continue;
+    }
+    if (strict && !['checkpoint', 'claim', 'clear', 'exhausted', 'alert_pending', 'alert_sent'].includes(event.kind)) {
+      throw new UnreadableCompressionQuarantineError('Unknown quarantine event');
+    }
     // A checkpoint is known by its kind; its key isn't read.
     if (event.kind === 'checkpoint') {
       active.clear();
       if (!Array.isArray(event.active)) {
+        if (strict) throw new UnreadableCompressionQuarantineError('Unreadable quarantine checkpoint');
         unlisted?.add(`the ledger's checkpoint at index ${index}`);
         continue;
       }
       for (const item of event.active) {
         if (!isUsableGenerationId(item?.generationId) || !isUsableQuarantineRecord(item.record)) {
+          if (strict) throw new UnreadableCompressionQuarantineError('Unreadable checkpoint generation/record');
           const key = (item as { record?: { key?: unknown } | null } | null | undefined)?.record?.key;
           if (typeof key === 'string') dropped?.add(key);
           continue;
         }
+        if (strict) requireReadableQuarantineMembership(item.record);
         active.set(item.record.key, {
           generationId: item.generationId,
           record: item.record,
-          outcomes: outcomeList(item.outcomes),
+          outcomes: outcomeList(item.outcomes, strict),
           ...(item.pendingAlert ? { pendingAlert: item.pendingAlert } : {}),
           sentAlertKeys: new Set(Array.isArray(item.sentAlertKeys) ? item.sentAlertKeys : []),
         });
       }
       continue;
     }
-    if (typeof event.key !== 'string') continue;
+    if (typeof event.key !== 'string') {
+      if (strict) throw new UnreadableCompressionQuarantineError('Unreadable quarantine key');
+      continue;
+    }
     if (event.kind === 'claim') {
       const generationId = event.eventId;
+      if (strict && (!isUsableGenerationId(generationId) || !isUsableQuarantineRecord(event.record))) {
+        throw new UnreadableCompressionQuarantineError('Unreadable quarantine claim');
+      }
       if (!generationId) continue;
+      if (strict) requireReadableQuarantineMembership(event.record);
       legacyClaims.set(generationId, {
         generationId,
         record: event.record,
@@ -1510,17 +1748,20 @@ function projectCompressionQuarantineEvents(
         : event.targetClaimId ? legacyClaims.get(event.targetClaimId)?.record : undefined;
       const generationId = own ? event.eventId : event.targetClaimId;
       if (!isUsableQuarantineRecord(record) || record.key !== event.key || !isUsableGenerationId(generationId)) {
+        if (strict) throw new UnreadableCompressionQuarantineError('Unreadable exhaustion generation/record');
         dropped?.add(event.key);
         continue;
       }
+      if (strict) requireReadableQuarantineMembership(record);
       active.set(event.key, {
         generationId,
         record,
-        outcomes: outcomeList(event.outcomes),
+        outcomes: outcomeList(event.outcomes, strict),
         sentAlertKeys: new Set<string>(),
       });
       continue;
     }
+    if (strict && !isUsableGenerationId(event.targetClaimId)) throw new UnreadableCompressionQuarantineError('Unreadable quarantine target');
     const current = active.get(event.key);
     if (!current || current.generationId !== event.targetClaimId) continue;
     if (event.kind === 'clear') {
@@ -1538,6 +1779,7 @@ function projectCompressionQuarantineEvents(
   return active;
 }
 
+/** Pass a lazy legacy read to avoid accessing a snapshot superseded by a checkpoint. */
 export function compressionQuarantineHolds(ledger: unknown, legacy: unknown): {
   holds(messageIds: readonly string[]): boolean;
   dropped: string[];
@@ -1545,10 +1787,11 @@ export function compressionQuarantineHolds(ledger: unknown, legacy: unknown): {
 } {
   const dropped = new Set<string>();
   const unlisted = new Set<string>();
+  const hasCheckpoint = Array.isArray(ledger) && ledger.some((event) => event?.kind === 'checkpoint');
   const ledgerHoldsNoList = ledger != null && !Array.isArray(ledger);
+  legacy = hasCheckpoint || ledgerHoldsNoList ? undefined : typeof legacy === 'function' ? legacy() : legacy;
   if (ledgerHoldsNoList) unlisted.add('the ledger');
   if (legacy != null && !Array.isArray(legacy)) unlisted.add('the legacy snapshot');
-  if (ledgerHoldsNoList && Array.isArray(legacy)) for (const record of legacy) if (isUsableQuarantineRecord(record)) dropped.add(record.key);
   const active = projectCompressionQuarantineEvents(
     Array.isArray(ledger) ? ledger as CompressionQuarantineEvent[] : [],
     !ledgerHoldsNoList && Array.isArray(legacy) ? legacy as CompressionRefusalQuarantineRecord[] : [],
@@ -1560,7 +1803,11 @@ export function compressionQuarantineHolds(ledger: unknown, legacy: unknown): {
 }
 
 /** A quarantine entry's outcomes as read back from the ledger: the objects in a list that carry a string `outcome`, and nothing else. */
-function outcomeList(value: unknown): CompressionRefusalOutcomeRecord[] {
+function outcomeList(value: unknown, strict = false): CompressionRefusalOutcomeRecord[] {
+  if (strict && (!Array.isArray(value) || value.some((entry) =>
+    typeof entry !== 'object' || entry === null || typeof entry.outcome !== 'string'))) {
+    throw new UnreadableCompressionQuarantineError('Unreadable quarantine outcomes');
+  }
   return Array.isArray(value)
     ? value.filter((entry): entry is CompressionRefusalOutcomeRecord =>
       typeof entry === 'object' && entry !== null && typeof (entry as { outcome?: unknown }).outcome === 'string')
@@ -1589,6 +1836,10 @@ interface CompressionOperationBranch {
   name: string;
   generation: number;
   strategyGeneration: number;
+}
+
+function compressionBranchOf(identity: CompressionOperationBranch): CompressionOperationBranch {
+  return { name: identity.name, generation: identity.generation, strategyGeneration: identity.strategyGeneration };
 }
 
 interface LoadedBranchIdentity extends CompressionOperationBranch {
@@ -1635,6 +1886,10 @@ interface RecallCurveVariant {
 }
 
 interface CompressionAttemptTrace {
+  /** Opt-in, log-only; never copied into durable outcomes or progress. */
+  admission?: CompressionAdmissionTrace;
+  /** Failed final-request diagnostics fell back to the planned request; log-only. */
+  requestIdentity?: 'planned-fallback';
   curveLabel: string;
   recallIds: string[];
   recallLevels: number[];
@@ -1653,6 +1908,8 @@ interface CompressionAttemptTrace {
   errorType?: string;
   admittedTokens?: number;
   budgetTokens?: number;
+  /** The model the attempt was sent to, where it isn't the compression model (the fallback-model rung). */
+  model?: string;
 }
 
 /** What kv-unified's cache check rebuilt at a compile's solve, for the
@@ -1723,7 +1980,6 @@ const COMPRESSION_BUDGET_ACCOUNTING_VERSION = 2;
 const COMPRESSION_BUDGET_ACCOUNTING_SOURCE =
   'provider_total_input+positive_serialized_delta_or_complete_normalized_request_utf8_bound+output_reserve:v2';
 const COMPRESSION_QUARANTINE_CHECKPOINT_EVENTS = 256;
-const COMPRESSION_QUARANTINE_MAX_ACTIVE = 1_024;
 
 async function withCompressionStateLock<T>(
   store: JsStore,
@@ -1866,12 +2122,23 @@ function compressionInputContent(content: ContentBlock[]): ContentBlock[] {
   return holdsSystemChange(stripped) ? stripped.filter((b) => !isSystemChange(b)) : stripped;
 }
 
+/**
+ * The messages a request sends something of: `offered`, each raw message as
+ * it was offered to the request, less those with nothing but blank text and
+ * tool blocks the strip takes out (stripUnpairedToolBlocks, whose pairing
+ * this reads). `request` holds the same block objects.
+ */
 function sentMessageIds(
   offered: ReadonlyArray<{ id: MessageId; content: ContentBlock[] }>,
   request: ReadonlyArray<{ content: ContentBlock[] }>,
 ): MessageId[] {
-  const keeps = pairedToolBlocks(request);
-  return offered.filter(({ content }) => stripEmptyTextBlocks(content.filter(keeps)).length > 0).map(({ id }) => id);
+  const blocks = request.flatMap((m) => m.content);
+  const paired = new Set<ContentBlock>();
+  answeredCallIndexes(blocks).forEach((call, at) => {
+    if (call !== undefined) paired.add(blocks[call]!).add(blocks[at]!);
+  });
+  const sent = (b: ContentBlock): boolean => (b.type !== 'tool_use' && b.type !== 'tool_result') || paired.has(b);
+  return offered.filter(({ content }) => stripEmptyTextBlocks(content.filter(sent)).length > 0).map(({ id }) => id);
 }
 
 /**
@@ -2164,14 +2431,16 @@ const OUT_OF_BAND_RUN_AGREEMENT = 0.1;
 const DECLARED_PAIR_AGREEMENT = 0.1;
 const CALIBRATION_CEILING = 1.8;
 
-type SelectPricing = { overhead: ContentBlock[]; injections?: ReadonlyArray<ContentBlock[]> };
-
-function requestOverheadContent(overhead: RequestOverhead): ContentBlock[] {
-  const content: ContentBlock[] = [];
-  if (overhead.system) content.push({ type: 'text', text: overhead.system });
-  if (overhead.tools && overhead.tools.length > 0) content.push({ type: 'text', text: JSON.stringify(overhead.tools) });
-  return content;
-}
+type SelectPricing = {
+  overhead: ContentBlock[];
+  injections?: ReadonlyArray<ContentBlock[]>;
+  limitTokens?: number;
+  allowance?: number;
+  allowanceTokens?: number;
+  limitBound?: boolean;
+  stubTokens?: number;
+  stubReserve?: number;
+};
 
 /**
  * A summary getStrandedSummaries lists: alone in a run at its level that is
@@ -2186,7 +2455,8 @@ function requestOverheadContent(overhead: RequestOverhead): ContentBlock[] {
  * named as each), with its `side` and the `level` of what it holds (0 for a
  * chunk). It is empty when no such hole lies between it and the summaries
  * beside it, as when what stands there is a summary of its level that
- * already has a parent.
+ * already has a parent. With `carryStrandedSummaries` set, a summary the
+ * next merge check carries up a level is not listed: it is not stranded.
  */
 export interface StrandedSummary {
   id: string;
@@ -2194,8 +2464,6 @@ export interface StrandedSummary {
   tokens: number;
   beside: Array<{ kind: 'compression-quarantine' | 'merge-quarantine' | 'hold'; id: string; side: 'before' | 'after'; level: number }>;
 }
-
-const NO_LISTING: ReadonlyArray<{ id: MessageId }> = Object.freeze([]);
 
 /**
  * Autobiographical chunking strategy.
@@ -2372,7 +2640,10 @@ export class AutobiographicalStrategy implements ResettableStrategy {
   // Hierarchical state
   protected summaries: SummaryEntry[] = [];
   protected summaryIdCounter = 0;
-  protected mergeQueue: Array<{ level: SummaryLevel; sourceIds: string[]; attempts?: number; lastStopReason?: string; lastOutcome?: string; hadRefusal?: boolean }> = [];
+  protected mergeQueue: Array<{ level: SummaryLevel; sourceIds: string[]; attempts?: number; lastStopReason?: string; lastOutcome?: string; hadRefusal?: boolean; hadNonRefusal?: boolean; hadSafety?: boolean; refusedAlone?: boolean; triedAlone?: MergeAsk[]; fallbackModel?: boolean; blockedModel?: string; refusedRun?: string; again?: MergeAsk }> = [];
+
+  private readonly mergesAskedAlone = new WeakMap<object, MergeAsk>();
+  private noRetryFor?: string;
 
   /**
    * Live merge-quarantine records keyed by sha256(sourceIds). Loaded from
@@ -2383,10 +2654,9 @@ export class AutobiographicalStrategy implements ResettableStrategy {
   private mergeQuarantineAlarmActive = false;
   protected nativeFormatter = new NativeFormatter();
 
-  /** Message ID from which the head window starts. null = start from message 0. An id no longer in the view gives
-   *  the latest topic transition still there, or message 0 (getHeadWindowStartIndex). */
+  /** Message ID from which the head window starts. null = start from message 0. */
   protected headWindowStartId: string | null = null;
-  /** Cached result of getHeadWindowStartIndex for one listing, to avoid repeated linear scans. */
+  /** Cached result of getHeadWindowStartIndex to avoid repeated linear scans. */
   private _cachedHeadStartIndex: { id: string | null; listing: readonly StoredMessage[]; result: number } | null = null;
 
   /** Chronicle store for persistent state. Set in `initialize()`. */
@@ -2421,6 +2691,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
   protected get locksStateId(): string { return `${this.ns}/autobio:locks`; }
   protected get calibrationStateId(): string { return `${this.ns}/autobio:calibration`; }
   protected get kvUnifiedReceiptStateId(): string { return `${this.ns}/kvunified:presentation-receipt`; }
+  /** The leaf table a format-3 receipt builds on, written at compaction and when a chain has no base there yet. */
+  protected get kvUnifiedLeafBaseStateId(): string { return `${this.ns}/kvunified:presentation-leaf-base`; }
   private kvUnifiedReceipts = new KvUnifiedReceiptChain();
   /** A persisted kv-unified receipt was found while loading under another
    * folding strategy; superseded at this strategy's first presentation. */
@@ -2443,6 +2715,10 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    *  markers whose prefix has changed in place since it was accepted are left
    *  out (kvUnifiedCacheForSolve). Set by selectAdaptive before buildPicker. */
   private kvUnifiedSolveCache: ProviderCacheReference | null = null;
+  /** What a change of layout would cost this compile in dropped thinking
+   *  (thinkingAtStake), in the solver's points; 0 where it prices none. Set
+   *  by selectAdaptive before buildPicker, and reported with the plan. */
+  private kvUnifiedChangePenalty = 0;
   /** Content arrays' and blocks' hashes (kvUnifiedEntryFingerprint), by the
    *  object: the store and the passes replace one rather than change it. It
    *  keeps what this compile and the one before fingerprinted, so it follows
@@ -2486,6 +2762,9 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    */
   private compressionFailureOrder = new Map<string, number>();
   private mergeFailureOrder = new Map<string, number>();
+  /** Queue mirrors with a native, process-local retry rotation. A reload
+   * installs a different mirror and starts in durable order. */
+  private readonly rotatedMergeQueues = new WeakSet<typeof this.mergeQueue>();
   /** The failure mark of the head merge the relief rule last gave way for,
    *  and `l1Attempts` then (mergeTakesTurnByRelief): that merge competes by
    *  relief again once an L1 has run since. Branch-local, like the queues. */
@@ -2587,6 +2866,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
   private _previewInFlight = false;
 
   constructor(config: AutobiographicalOptions = {}) {
+    // Retain TypeError for malformed caller settings before structuredClone runs.
+    validateCompressionInstructions(config.compressionInstructions);
     const suppliedLayers: ConfigLayer[] = [
       { source: 'library-default', values: { ...DEFAULT_AUTOBIOGRAPHICAL_CONFIG } as Record<string, unknown> },
       { source: 'caller', values: config as Record<string, unknown> },
@@ -2619,6 +2900,14 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     // AutobiographicalConfig that the caller did not itself override, which is
     // what makes this narrowing as sound as the spread it replaces.
     this.config = resolved.effective as unknown as AutobiographicalConfig;
+    // Snapshot JSON settings so caller mutation cannot invalidate a checked template.
+    if (this.config.compressionInstructions !== undefined) {
+      this.config.compressionInstructions = structuredClone(this.config.compressionInstructions);
+    }
+    validateCompressionInstructions(this.config.compressionInstructions);
+    if (this.config.witnessedInstruction && this.config.compressionInstructions?.templates?.witnessedChunk !== undefined) {
+      throw new TypeError('Conflicting witnessed instruction configuration');
+    }
     this.configProvenance = resolved.provenance;
     this.unreportedEffectiveConfig = this.config.logEffectiveConfig ? resolved : null;
     // The solver committed to at construction. buildPicker compares the live
@@ -2698,9 +2987,18 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    * drop would otherwise leave them).
    */
   async clearCompressionRefusalQuarantine(key?: string): Promise<void> {
-    this.requireLoadedBranch('clearCompressionRefusalQuarantine');
-    if (!this.store) return;
-    const sourceBranch = this.captureCompressionBranch();
+    const source = this.requireLoadedBranch('clearCompressionRefusalQuarantine');
+    await this.clearObservedCompressionQuarantine(key, undefined, source);
+  }
+
+  // Internal decisions retain both the load and the hold generation they observed.
+  private async clearObservedCompressionQuarantine(
+    key: string | undefined,
+    expectedGeneration: string | undefined,
+    sourceBranch: CompressionOperationBranch,
+  ): Promise<boolean> {
+    const store = this.store;
+    if (!store || this.compressionBranchGeneration !== sourceBranch.strategyGeneration) return false;
     // Capture exhaustion identities at invocation. A delayed clear can
     // tombstone only those exact generations; it cannot erase a newer one.
     const observed = this.readCompressionQuarantineProjection();
@@ -2708,16 +3006,17 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       ? [...observed.values()].map((active) => ({
           key: active.record.key, generationId: active.generationId,
         }))
-      : observed.has(key)
+      : observed.has(key) && (expectedGeneration === undefined || observed.get(key)!.generationId === expectedGeneration)
         ? [{ key, generationId: observed.get(key)!.generationId }]
         : [];
-    await withCompressionStateLock(
-      this.store,
+    return withCompressionStateLock(
+      store,
       sourceBranch.name,
       this.compressionRefusalQuarantineLedgerStateId,
       () => {
-      if (!this.isCompressionBranchCurrent(sourceBranch)) return;
+      if (!this.isCompressionBranchCurrent(sourceBranch)) return false;
       const current = this.readCompressionQuarantineProjection();
+      if (!this.isCompressionBranchCurrent(sourceBranch)) return false;
       const cleared = targets.flatMap((target) => {
         const active = current.get(target.key);
         return active?.generationId === target.generationId ? [{ ...target, familyKey: active.record.familyKey }] : [];
@@ -2727,7 +3026,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       // family whose recorded answers would exhaust it again at once.
       if (cleared.length > 0) {
         const families = new Set(cleared.map((target) => target.familyKey));
-        this.forgetCompressionFamilyProgress((entry) => families.has(entry.familyKey));
+        this.forgetCompressionFamilyProgress((entry) => families.has(entry.familyKey), undefined, sourceBranch);
       }
       for (const target of cleared) {
         this.appendCompressionQuarantineEvent({
@@ -2735,10 +3034,173 @@ export class AutobiographicalStrategy implements ResettableStrategy {
           key: target.key,
           targetClaimId: target.generationId,
           created: Date.now(),
-        });
+        }, sourceBranch);
       }
       this.compressionRefusalQuarantine = this.readCompressionQuarantineProjection();
       this.checkpointCompressionQuarantineIfNeeded(sourceBranch);
+      return cleared.length > 0;
+    });
+  }
+
+  private readonly quarantineLoadIds = new WeakMap<LoadedBranchIdentity, string>();
+
+  private quarantineBinding(): CompressionQuarantineBinding | null {
+    if (!this.isLoadedBranchCurrent() || !this.loadedBranchIdentity) return null;
+    const identity = this.loadedBranchIdentity;
+    let loadId = this.quarantineLoadIds.get(identity);
+    if (!loadId) {
+      loadId = randomUUID();
+      this.quarantineLoadIds.set(identity, loadId);
+    }
+    return { namespace: identity.namespace, branch: identity.name, loadId };
+  }
+
+  /** Metadata only: no sweep, repair, journal write, or provider call. */
+  inspectCompressionRefusalQuarantine(options: { key?: string; limit?: number } = {}): CompressionQuarantineInspection {
+    if (!options || typeof options !== 'object' || Array.isArray(options) || (options.key !== undefined && !isCanonicalQuarantineKey(options.key)) ||
+        (options.limit !== undefined && (!Number.isInteger(options.limit) || options.limit < 1 || options.limit > 100))) {
+      return { status: 'invalidSelection' };
+    }
+    let binding: CompressionQuarantineBinding | null;
+    try { binding = this.quarantineBinding(); } catch { return { status: 'branchUnavailable' }; }
+    try {
+      if (!binding) return { status: 'branchUnavailable' };
+      const identity = this.loadedBranchIdentity;
+      const projection = this.readCompressionQuarantineProjection(true, true);
+      try {
+        if (this.loadedBranchIdentity !== identity || !this.isBranchIdentityCurrent(identity)) return { status: 'branchUnavailable' };
+      } catch { return { status: 'branchUnavailable' }; }
+      const limit = options.limit ?? 50;
+      const chunksByHash = new Map(this.chunks.map((chunk) => [sha256Json(chunk.messages.map((message) => message.id)), chunk]));
+      const selected = options.key === undefined ? [...projection.keys()].sort() : projection.has(options.key) ? [options.key] : [];
+      const records = selected.slice(0, limit).map((key): CompressionQuarantineRecordView => {
+        const active = projection.get(key)!;
+        const record = active.record;
+        const chunk = chunksByHash.get(record.chunkSourceHash);
+        const recordedIds = Array.isArray(record.sourceIds) && record.sourceIds.every((id) => typeof id === 'string') ? record.sourceIds : null;
+        const ids = recordedIds ?? chunk?.messages.map((message) => message.id) ?? null;
+        const siblings = [...projection.keys()].filter((other) => other !== key && projection.get(other)!.record.chunkSourceHash === record.chunkSourceHash).sort();
+        const generation = active.generationId.startsWith('legacy:') ? null : active.generationId;
+        // Inspect each recorded source-only request regime under today's config.
+        // No request is rebuilt here: this is cap accounting, not eligibility.
+        const regime = {
+          sourceOnlyFallbackEnabled: this.config.compressionSourceOnlyFallback === true ? true : undefined,
+          sourceOnlyFallbackRequestHash: this.config.compressionSourceOnlyFallback === true
+            ? record.normalizedConfig?.sourceOnlyFallbackRequestHash : undefined,
+          toolProseFallback: this.toolProseHoistOptions(),
+          fallbackModel: this.config.compressionFallbackModel || undefined,
+        };
+        const countsTowardShapeCap = compressionQuarantineCountsTowardShapeCap(record, record.chunkSourceHash, regime);
+        const sameRegimeRecords = countsTowardShapeCap ? [...projection.values()].filter((item) =>
+          compressionQuarantineCountsTowardShapeCap(item.record, record.chunkSourceHash, regime)).length : 0;
+        return {
+          key, generation, selectable: generation !== null && isCanonicalQuarantineKey(key) && isCanonicalQuarantineKey(record.familyKey),
+          chunkSourceHash: record.chunkSourceHash,
+          familyKey: metadataDigest(record.familyKey), canonicalRequestHash: metadataDigest(record.canonicalRequestHash),
+          frontierHash: metadataDigest(record.frontierHash), created: metadataNumber(record.created),
+          recordedModel: metadataString(record.model), recordedProvider: null, recordedCategory: metadataString(record.category),
+          sourceIds: ids?.slice(0, 100) ?? null, sourceIdsComplete: ids !== null && ids.length <= 100,
+          membership: recordedIds ? 'recorded' : chunk ? 'loaded-chunk' : 'unknown',
+          loadedChunkMatch: chunk !== undefined,
+          profile: {
+            accountingVersion: metadataNumber(record.normalizedConfig?.accountingVersion),
+            fallbackLimit: metadataNumber(record.fallbackLimit), contextBudgetTokens: metadataNumber(record.contextBudgetTokens),
+            sourceOnlyFallbackEnabled: typeof record.normalizedConfig?.sourceOnlyFallbackEnabled === 'boolean' ? record.normalizedConfig.sourceOnlyFallbackEnabled : null,
+          },
+          outcomes: active.outcomes.slice(0, 32).map((entry) => ({
+            outcome: ['refusal', 'topology_violation', 'unusable_empty', 'provider_error', 'admission_rejected', 'incomplete'].includes(entry.outcome) ? entry.outcome : 'unknown',
+            stopReason: ['end_turn', 'refusal', 'max_tokens', 'tool_use', 'abort', 'stop_sequence'].includes(entry.stopReason ?? '') ? entry.stopReason! : null,
+            requestHash: metadataDigest(entry.requestHash),
+          })),
+          outcomesComplete: active.outcomes.length <= 32,
+          countsTowardShapeCap, sameRegimeRecords,
+          sameSourceRecords: siblings.length + 1, siblingKeys: siblings.slice(0, 100), siblingKeysComplete: siblings.length <= 100,
+        };
+      });
+      return { status: 'ok', binding, records, totalRecords: projection.size, complete: selected.length <= limit,
+        configuredModel: metadataString(this.config.compressionModel), configuredProvider: null, configuredCredentialAlias: null };
+    } catch (error) {
+      // Never return store error text (paths/payloads), or disguise programmer errors.
+      if (error instanceof UnreadableCompressionQuarantineError) return { status: 'unreadable', reason: 'ledger-entry' };
+      if (error instanceof CompressionQuarantineStoreReadError) return { status: 'unreadable', reason: 'store-read' };
+      throw error;
+    }
+  }
+
+  /** One explicit generation, compared and cleared under the native branch/state lock. */
+  async releaseCompressionRefusalQuarantine(selection: CompressionQuarantineReleaseSelection): Promise<CompressionQuarantineReleaseResult> {
+    if (!selection || !isCanonicalQuarantineKey(selection.key) || !isUsableGenerationId(selection.expectedGeneration) ||
+        !selection.expectedBinding || typeof selection.expectedBinding.namespace !== 'string' ||
+        typeof selection.expectedBinding.branch !== 'string' || !isUsableGenerationId(selection.expectedBinding.loadId)) {
+      return { status: 'invalidSelection' };
+    }
+    // Copy caller-owned input before waiting; later edits cannot change what was authorized.
+    const { key, expectedGeneration } = selection;
+    const expected = { ...selection.expectedBinding };
+    let binding: CompressionQuarantineBinding | null;
+    try { binding = this.quarantineBinding(); } catch { return { status: 'branchUnavailable' }; }
+    if (!binding || !this.store) return { status: 'branchUnavailable' };
+    const store = this.store;
+    return withCompressionStateLock(store, binding.branch, this.compressionRefusalQuarantineLedgerStateId, () => {
+      let currentBinding: CompressionQuarantineBinding | null;
+      try { currentBinding = this.quarantineBinding(); } catch { return { status: 'branchUnavailable' } as const; }
+      if (!currentBinding) return { status: 'branchUnavailable' };
+      if (currentBinding.loadId !== expected.loadId || currentBinding.namespace !== expected.namespace || currentBinding.branch !== expected.branch) return { status: 'stale' };
+      const identity = this.loadedBranchIdentity;
+      let current: Map<string, ActiveCompressionQuarantine>;
+      try { current = this.readCompressionQuarantineProjection(true, true); } catch (error) {
+        if (error instanceof UnreadableCompressionQuarantineError) return { status: 'unreadable', reason: 'ledger-entry' };
+        if (error instanceof CompressionQuarantineStoreReadError) return { status: 'unreadable', reason: 'store-read' };
+        throw error;
+      }
+      // Reads can reenter branch lifecycle code. Classify loss of the load
+      // before any selection result or mutation-path uncertainty guard.
+      try { currentBinding = this.quarantineBinding(); } catch { return { status: 'branchUnavailable' }; }
+      if (!currentBinding) return { status: 'branchUnavailable' };
+      if (currentBinding.loadId !== expected.loadId || currentBinding.namespace !== expected.namespace || currentBinding.branch !== expected.branch) return { status: 'stale' };
+      const active = current.get(key);
+      if (!active) return { status: 'not-held' };
+      if (active.generationId.startsWith('legacy:')) return { status: 'unsupported' };
+      if (active.generationId !== expectedGeneration) return { status: 'stale' };
+      // Never waive a native hold without the identity needed to forget ALL
+      // of its family's progress. Do not guess from its source, key or model.
+      if (!isCanonicalQuarantineKey(active.record.familyKey)) return { status: 'unreadable', reason: 'ledger-entry' };
+      const requireReleaseBinding = () => {
+        if (this.loadedBranchIdentity !== identity || !this.isBranchIdentityCurrent(identity)) {
+          throw new Error('Compression quarantine release uncertain: authorized branch binding changed during operation');
+        }
+      };
+      requireReleaseBinding();
+      // The identity just validated, not a fresh observation (see the legacy clear).
+      const sourceBranch = compressionBranchOf(identity!);
+      // An attempted write can land and then throw. Mark an open alarm episode
+      // conservatively BEFORE writing, so a later empty read never calls that
+      // uncertainty proof of coverage. This flag is in-memory, not a receipt.
+      if (this.quarantineAlarmActive && this.quarantineAlarmScope?.ns === currentBinding.namespace && this.quarantineAlarmScope.branch === currentBinding.branch) {
+        this.quarantineAlarmOperatorWaived = true;
+      }
+      // As in the legacy native clear: progress first, then the targeted tombstone.
+      // From here on exceptions propagate; a landed write followed by a failure is uncertain.
+      this.forgetCompressionFamilyProgress((entry) => entry.familyKey === active.record.familyKey, requireReleaseBinding, sourceBranch);
+      requireReleaseBinding();
+      this.appendCompressionQuarantineEvent({ kind: 'clear', key, targetClaimId: expectedGeneration, reason: 'operator-waiver', created: Date.now() }, sourceBranch);
+      requireReleaseBinding();
+      // Hygiene can return normally after losing branch currency. Neither it
+      // nor sync/postread may turn another branch's absence into an acknowledgement.
+      this.checkpointCompressionQuarantineIfNeeded(sourceBranch);
+      requireReleaseBinding();
+      store.sync();
+      requireReleaseBinding();
+      const remaining = this.readCompressionQuarantineProjection(true);
+      requireReleaseBinding();
+      // Acknowledge only what the reread shows: a store adapter that moved the
+      // raw handle under a write and back can leave the selected generation
+      // active here while its tombstone landed elsewhere.
+      if (remaining.get(key)?.generationId === expectedGeneration) {
+        throw new Error('Compression quarantine release uncertain: the selected generation is still active after its clear');
+      }
+      this.compressionRefusalQuarantine = remaining;
+      return { status: 'released', key, generation: expectedGeneration, remainingRecords: this.compressionRefusalQuarantine.size };
     });
   }
 
@@ -2755,10 +3217,14 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    * `opts.excludePins` lists read as absent (an id no pin has is ignored),
    * optionally with a scoped config swap for knobs that are otherwise
    * recipe-and-restart only (tail, head window, chunk size, merge
-   * threshold, folding strategy...). Commits nothing: no resolution
-   * persistence, no compression enqueue, no transition bookkeeping, and no
-   * pin is removed or written; the pins it leaves out are left out of what
-   * the select reads, not of the strategy's list.
+   * threshold, folding strategy...). Does not persist resolutions, enqueue
+   * compression, or advance live transition bookkeeping. Dry floor-warning
+   * keys can persist (see `SelectOptions.dryRun`). Excluded pins are left
+   * out of what the select reads, not removed from the strategy's list.
+   *
+   * Budget refusals return `fits: false`, not rendered entries or stats,
+   * even with `opts.render: true`. An over-budget adaptive plan is refused
+   * before rendering; a fitting preview can include both fields on request.
    *
    * Two things this deliberately does NOT do:
    *  - It does not apply anything. Applying is `updateHotContextSettings` (for
@@ -2788,7 +3254,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     // The config swap below is this method's own to undo. What the dry select
     // leaves for observers (transition status, render stats, calibration),
     // select() puts back for every dry run, whichever of selectAdaptive's
-    // OverBudgetError sites throws; any throw is turned into a report below.
+    // OverBudgetError sites throws; only budget refusals become reports below.
     const savedConfig = this.config;
     const savedPicker = this._adaptivePicker;
     const savedHeadCache = this._cachedHeadStartIndex;
@@ -2826,13 +3292,11 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         if (!(err instanceof OverBudgetError)) throw err;
         // Read through a cast: control-flow narrowing still has this pinned to
         // `undefined` from the reset above, but selectAdaptive may have filled
-        // it in before a late render-stage throw.
+        // it in before a plan-check or later render-stage throw.
         const partial = this._lastPreview as PreviewResult | undefined;
-        // A plan already over the budget is refused at its gate by the live
-        // compile, with the numbers its preview recorded and the plan's list
-        // (which the preview gives as this dry run sees it), so a later stage's
-        // refusal of this dry run doesn't change the answer: the preview is the
-        // plan's, as when nothing later throws.
+        // Live and dry compiles refuse an over-budget plan before rendering.
+        // Return its recorded report rather than reconstructing it from
+        // refusal diagnostics: even render:true has no entries or stats.
         if (partial?.fits === false) return partial;
         // Infeasible at this budget. That is an ANSWER, not a failure — it is
         // the whole reason to preview before applying. Report it with the
@@ -2841,13 +3305,15 @@ export class AutobiographicalStrategy implements ResettableStrategy {
           finalTokens: err.actual,
           budgetTokens: err.budget,
           fits: false,
-          exhausted: true,
+          exhausted: this.stubRefusals.has(err) ? partial?.exhausted ?? true : true,
           clearedBy: err.clearedBy,
           headTokens: err.diagnostics.headTokens,
           tailTokens: err.diagnostics.tailTokens,
           middleTokens: err.diagnostics.middleTokens,
           middleChunkCount: err.diagnostics.middleChunkCount,
           deepestLevel: err.diagnostics.deepestLevel,
+          ...(err.diagnostics.requestLimitTokens !== undefined ? { requestLimitTokens: err.diagnostics.requestLimitTokens } : {}),
+          ...(err.diagnostics.requestAllowanceTokens !== undefined ? { requestAllowanceTokens: err.diagnostics.requestAllowanceTokens } : {}),
           // An early throw means no fold plan was computed at all; a late one
           // means we have it.
           resolutions: partial?.resolutions ?? {},
@@ -2862,7 +3328,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       if (!preview) throw new NoFoldPlanToPreviewError();
       // Segment breakdown for the hypothetical compile, which select() kept
       // apart from the live one. Lets a caller show the previewed
-      // head/middle/tail split without re-deriving it.
+      // head/middle/tail split without re-deriving it. Budget refusals return
+      // above without entries or stats, even when rendering was requested.
       return {
         ...preview,
         ...(opts?.render
@@ -2938,6 +3405,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         `${ns}/autobio:calibration`,
         `${ns}/autobio:merge-quarantine`,
         `${ns}/kvunified:presentation-receipt`,
+        `${ns}/kvunified:presentation-leaf-base`,
       ],
       statePrefixes: [],
     };
@@ -3165,8 +3633,10 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     // itself leaves this load in place until the manager initializes it again
     // (setStrategy(getStrategy())).
     this.namedDroppedQuarantineKeys.clear();
-    this.floorFailure = undefined;
+    this.floorFailures.clear();
+    this.dryFloorFailures.clear();
     this.namedUnlistedQuarantineState.clear();
+    this.quarantineHygieneSkipLogged = false;
     this.compressionDebtFailureLogged = null;
 
     // Bind to the chronicle store + namespace for persistent strategy state.
@@ -3178,6 +3648,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     this.windowLengthLooked = undefined;
     observeStoreBranch(ctx.store);
     const sourceBranch = this.captureCompressionBranch();
+    if (this.compressionBranchGeneration !== sourceBranch.strategyGeneration) return;
     this.initializingBranchIdentity = {
       store: ctx.store,
       namespace: ctx.namespace,
@@ -3222,7 +3693,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       if (abortIfStale()) return;
       this.migrateChunkRecords(ctx.messageStore);
       if (abortIfStale()) return;
-      this.rechunk(ctx.messageStore);
+      this.rebuildChunks(ctx.messageStore);
       if (abortIfStale()) return;
       this.releaseRowsThatLeft(ctx);
       if (abortIfStale()) return;
@@ -3351,6 +3822,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     this.summaries = [];
     this.summaryIdCounter = 0;
     this.mergeQueue = [];
+    this.noRetryFor = undefined;
     this.reliefYield = undefined;
     this.sentPrices = null;
     this.mergePicksDeferred = false;
@@ -3387,10 +3859,9 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     this._imageStripReplayMemo = null;
     this._lastKvStable = null;
     this._storeOrder = new Map();
-    this._storeOrderSource = NO_LISTING;
+    this._storeOrderSource = undefined;
     this._chunkByPosition = null;
     this._l1ByMessage = null;
-    this._summaryIndex = null;
     this._recordChunks = null;
     this._salience = null;
     this._exactL1 = null;
@@ -3526,6 +3997,10 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     if (this.config.foldingStrategy === 'kv-unified') {
       registerState({
         id: this.kvUnifiedReceiptStateId,
+        strategy: 'snapshot',
+      });
+      registerState({
+        id: this.kvUnifiedLeafBaseStateId,
         strategy: 'snapshot',
       });
     }
@@ -3679,19 +4154,10 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     this.heldAsStored(this.summariesStateId);
     if (this.chunkPersistenceEnabled) this.heldAsStored(this.chunksStateId);
 
-    const queue = this.store.getStateJson(this.mergeQueueStateId);
-    this.mergeQueue = Array.isArray(queue)
-      ? (queue as Array<{ level: SummaryLevel; sourceIds: string[]; attempts?: number; lastStopReason?: string; lastOutcome?: string; hadRefusal?: boolean }>)
-      : [];
+    const storedQueue = this.store.getStateJson(this.mergeQueueStateId);
     const mergeQuarantine = this.store.getStateJson(this.mergeQuarantineStateId);
     const storedMergeRecords = Array.isArray(mergeQuarantine) ? (mergeQuarantine as MergeQuarantineRecord[]) : [];
-    // A record's sources are a list of ids, each a non-empty string. The list
-    // may be empty: at mergeThreshold 0 the threshold pass and the demand path
-    // queue an empty group, and its refused record, standing, is what keeps
-    // enqueueMerge() from queuing that group again (mergeRecordStands; #285,
-    // whose fix decides what such a record means).
-    const isSourceList = (ids: unknown): boolean => Array.isArray(ids) && (ids.length === 0 || isIdList(ids));
-    const loadedMergeRecords = storedMergeRecords.filter((r) => r && typeof r.key === 'string' && isSourceList(r.sourceIds));
+    const loadedMergeRecords = storedMergeRecords.filter((r) => this.isMergeQuarantineRecord(r));
     this.mergeQuarantine = new Map(loadedMergeRecords.map((r) => [r.key, r]));
     // What the load can't read is named and written back without, as the merge
     // queue's load below names what it removes and writes its queue back.
@@ -3721,14 +4187,11 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     // A queued merge is kept only while it is an entry whose sources are kept
     // summaries, as for a summary above L1.
     const keptIds = new Set(this.summaries.map((summary) => summary.id));
-    const validMergeQueue = this.mergeQueue.filter(
-      merge => merge && isIdList(merge.sourceIds) && merge.sourceIds.every((sourceId) => keptIds.has(sourceId)),
-    );
-    if (validMergeQueue.length !== this.mergeQueue.length) {
-      const removed = this.mergeQueue.length - validMergeQueue.length;
-      this.mergeQueue = validMergeQueue;
+    const entries = Array.isArray(storedQueue) ? storedQueue : [];
+    this.mergeQueue = this.readableMergeQueue(entries, keptIds);
+    if (entries.length !== this.mergeQueue.length) {
       this.store.setStateJson(this.mergeQueueStateId, this.mergeQueue);
-      this.diag.warn(`[autobiographical] removed ${removed} merge queue item(s) with missing or unreadable sources`);
+      this.diag.warn(`[autobiographical] removed ${entries.length - this.mergeQueue.length} merge queue item(s) with missing or unreadable sources`);
     }
 
     this.compressionRefusalQuarantine = this.readCompressionQuarantineProjection();
@@ -3764,16 +4227,20 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     }
     if (this.config.foldingStrategy === 'kv-unified') {
       if (!options.keepKvUnifiedPresentation) {
-        const receiptState = this.store.getStateJson(this.kvUnifiedReceiptStateId);
-        this.kvUnifiedReceipts = receiptState && typeof receiptState === 'object'
-          ? KvUnifiedReceiptChain.deserialize(receiptState as unknown as SerializedReceiptChain)
-          : new KvUnifiedReceiptChain();
+        this.kvUnifiedReceipts = this.restoreKvUnifiedReceipts(this.store);
         this.kvUnifiedDraft = null;
         this.kvUnifiedPendingDraft = null;
         this.kvUnifiedPendingLayout = null;
         this.kvUnifiedPendingMarkerUnitIndices = [];
         this.kvUnifiedPendingImmutablePrefixHash = null;
         this.kvUnifiedPendingRender = null;
+      } else {
+        // Another instance on this store may have compacted since this
+        // chain last wrote the base slot: then the next persist writes the
+        // base again rather than build on one the slot no longer holds.
+        const persisted = this.kvUnifiedReceipts.persistedLeafState;
+        const slot = this.store.getStateJson(this.kvUnifiedLeafBaseStateId) as { receiptHash?: unknown } | null;
+        if (persisted && slot?.receiptHash !== persisted.baseReceiptHash) this.kvUnifiedReceipts.forgetPersistedBase();
       }
     } else {
       // A presentation receipt is kv-unified's record of the LAST accepted
@@ -3954,6 +4421,14 @@ export class AutobiographicalStrategy implements ResettableStrategy {
 
   /**
    * Look up a single summary by id. Returns null if not found.
+   *
+   * This is the stored entry as it is, where `searchSummaries` and
+   * `listSummariesInRange` read the summaries past carried entries
+   * (`carryStrandedSummaries`): it returns an entry marked `carriedFrom` for
+   * that entry's id, the parent it gives a carried summary is the entry
+   * that carries it, and a merge's `sourceIds` name the carried entry it
+   * took. Follow `carriedFrom` down, or the parent up, to reach what the
+   * lists show.
    */
   getSummary(id: string): SummaryEntry | null {
     this.requireLoadedBranch('getSummary');
@@ -4004,7 +4479,9 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     const levelsFilter = query.levels && query.levels.length > 0 ? new Set(query.levels) : null;
 
     const results: SearchResult[] = [];
-    for (const s of this.summaries) {
+    // Read as a select reads them (pastCarries): a carried entry repeats the
+    // text of the summary it carries, which is listed in its place.
+    for (const s of this.pastCarries(this.summaries)) {
       if (!includeMerged && s.mergedInto) continue;
       if (levelsFilter && !levelsFilter.has(s.level)) continue;
       const matches = matcher(s.content);
@@ -4024,10 +4501,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
   /**
    * List summaries whose source message span overlaps `[opts.fromMs, opts.toMs]`,
    * for a "browse my history" table-of-contents (agent-framework consumer) —
-   * read-only, generates nothing. A summary's span runs from the first to
-   * the last of its messages still in the view, in record order (a message
-   * removed from the store, or hidden by the view's filter, no longer
-   * bounds it). A summary with none left isn't listed.
+   * read-only, generates nothing.
    *
    * Deliberately channel-agnostic: `SummaryEntry` has no channel field — a
    * summary is a fold over whatever messages landed in a chunk, which can span
@@ -4056,11 +4530,10 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     const toMs = opts.toMs ?? Infinity;
 
     // A summary's messages first and last in the record, by sequence, from
-    // its leaves still in the view (memoized per summary). While both are in
-    // the view, and until a host presents rows out of record order, these are
-    // sourceRange's ends; once it does, a chunk is in the window's order
-    // (agent-framework #291), and its ends needn't be the earliest and latest
-    // messages it covers.
+    // its leaves (memoized per summary). Until a host presents rows out of
+    // record order these are sourceRange's ends; once it does, a chunk is in
+    // the window's order (agent-framework #291), and its ends needn't be the
+    // earliest and latest messages it covers.
     const sequenceOf = (id: string) => (store.sequenceOf ? store.sequenceOf(id) : store.get(id)?.sequence);
     const ends = new Map<string, { first: string; firstAt: number; last: string; lastAt: number } | null>();
     const endsOf = (summary: SummaryEntry): { first: string; firstAt: number; last: string; lastAt: number } | null => {
@@ -4089,14 +4562,15 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     };
 
     const out: TimeRangeSummaryEntry[] = [];
-    for (const entry of this.summaries) {
+    // Read as a select reads them (pastCarries), as searchSummaries does.
+    for (const entry of this.pastCarries(this.summaries)) {
       if (opts.level !== undefined && entry.level !== opts.level) continue;
 
       // Resolve the source span to wall-clock time via the message store.
-      // The summary's ends are the first and last of its messages still in
-      // the view, in record order: a message removed, or one the view hides,
-      // answers no sequence, so a summary keeps its place by the messages it
-      // still has, and one that has none left is left out.
+      // A source message can in principle be gone (redacted) by the time
+      // this runs; skip rather than throw so one stale entry doesn't blank
+      // the whole table-of-contents.
+      if (!store.get(entry.sourceRange.first) || !store.get(entry.sourceRange.last)) continue;
       const span = endsOf(entry);
       const firstMsg = span ? store.get(span.first) : null;
       const lastMsg = span ? store.get(span.last) : null;
@@ -4349,10 +4823,41 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    * instance didn't hold, which kv-unified's canonical forest refuses on
    * every compile.
    */
+  /**
+   * The persisted summary list, for callers that only read it (findExactL1,
+   * persistedCanonicalSummariesById), shared while the slot's head stays
+   * where it was: one compression read the whole list several times
+   * (11-20 s of main-thread time in 8 minutes on a 276k-message resident).
+   * Held by a WeakRef, so the copy costs no memory the collector wants.
+   * Callers must not mutate what it returns.
+   */
+  private _persistedSummariesMemo: { branch: string; head: number; value: WeakRef<object> | null; raw: unknown } | null = null;
+  private readPersistedSummariesShared(): unknown {
+    const store = this.store;
+    if (!store) return undefined;
+    const heads = store as { stateHeadOffset?: (id: string) => number | null };
+    if (typeof heads.stateHeadOffset !== 'function' || typeof WeakRef !== 'function') {
+      return store.getStateJson(this.summariesStateId);
+    }
+    const branch = store.currentBranch().id;
+    const head = heads.stateHeadOffset(this.summariesStateId) ?? -1;
+    const memo = this._persistedSummariesMemo;
+    if (memo && memo.branch === branch && memo.head === head) {
+      if (memo.value === null) return memo.raw;
+      const held = memo.value.deref();
+      if (held !== undefined) return held;
+    }
+    const value = store.getStateJson(this.summariesStateId);
+    this._persistedSummariesMemo = value !== null && typeof value === 'object'
+      ? { branch, head, value: new WeakRef(value), raw: undefined }
+      : { branch, head, value: null, raw: value };
+    return value;
+  }
+
   private findExactL1(chunkIdKey: string): SummaryEntry | undefined {
     const held = this.heldExactL1(chunkIdKey);
     if (held) return held;
-    const persisted = this.store?.getStateJson(this.summariesStateId);
+    const persisted = this.readPersistedSummariesShared();
     if (!Array.isArray(persisted)) return undefined;
     const written = (persisted as Array<SummaryEntry | null>).some(
       (summary) => summary?.level === 1 && isIdList(summary.sourceIds) && summary.sourceIds.join(':') === chunkIdKey,
@@ -4463,6 +4968,11 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    * fix (2026-08-19); on stores minted under the older lexical order the
    * markers are merely harmless.
    *
+   * Only a pair that ends before `recallPairsEnd` counts, for every seam:
+   * the head seam goes on the message before the first such pair. The L1
+   * prompt passes the custom opening's wire index; every other call reads
+   * the whole sequence.
+   *
    * Returns true iff at least one breakpoint was placed — callers attach
    * `cacheTtl` only then, so every marker-less request (kill switch, capped
    * ladder with no head window, no ladder yet) keeps the exact pre-seam request shape and its
@@ -4472,6 +4982,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     messages: NormalizedRequest['messages'],
     recallLadder: readonly SummaryEntry[],
     capped: boolean,
+    recallPairsEnd = messages.length,
   ): boolean {
     if (this.config.compressionCacheMarkers === false) return false;
     // Replayed history can carry stale BLOCK-level cache_control from the
@@ -4497,7 +5008,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     let headEnd = -1;
     let deepEnd = -1;
     let frontierEnd = -1;
-    for (let i = 0; i < messages.length - 1; i++) {
+    for (let i = 0; i < Math.min(recallPairsEnd, messages.length) - 1; i++) {
       const id = recallHeaderId(messages[i]!);
       if (id === undefined) continue;
       const level = levelById.get(id);
@@ -4543,7 +5054,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    * authored node identity.
    */
   private persistedCanonicalSummariesById(): Map<string, SummaryEntry> {
-    const stored = this.store?.getStateJson(this.summariesStateId);
+    const stored = this.readPersistedSummariesShared();
     if (!Array.isArray(stored)) return new Map();
     const copiesById = new Map<string, SummaryEntry[]>();
     for (const alternate of stored as Array<SummaryEntry | null>) {
@@ -4560,6 +5071,17 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       }
     }
     return canonical;
+  }
+
+  private compressionFailedAttemptTrace(
+    failed: { request: NormalizedRequest; latencyMs: number },
+  ): Pick<CompressionAttemptTrace, 'requestHash' | 'messageCount' | 'estimatedTokens' | 'latencyMs'> {
+    return {
+      requestHash: sha256Json(failed.request),
+      messageCount: failed.request.messages.length,
+      estimatedTokens: this.estimateCompressionRequestTokens(failed.request),
+      latencyMs: failed.latencyMs,
+    };
   }
 
   private estimateCompressionRequestTokens(request: NormalizedRequest): number {
@@ -4717,7 +5239,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    * never persisted, however plausible its text looks.
    */
   private assessFallbackCompressionResponse(response: unknown):
-    | { outcome: 'valid'; response: NormalizedResponse; text: string }
+    | { outcome: 'valid'; response: NormalizedResponse; text: string; onlyTextBlocks: boolean }
     | { outcome: 'refusal'; stopReason: 'refusal' }
     | { outcome: 'incomplete'; stopReason?: string }
     | { outcome: 'unusable_empty'; stopReason?: string }
@@ -4734,10 +5256,12 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       return { outcome: 'provider_error', stopReason, errorType: 'malformed_content' };
     }
     const textParts: string[] = [];
+    let onlyTextBlocks = true;
     for (const block of content) {
       const errorType = this.fallbackContentBlockError(block);
       if (errorType) return { outcome: 'provider_error', stopReason, errorType };
       const type = (block as { type: string }).type;
+      if (type !== 'text') onlyTextBlocks = false;
       if (type === 'text') {
         textParts.push((block as { text: string }).text);
       }
@@ -4751,7 +5275,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     // unknown finish reasons to 'end_turn', so this cannot reject a
     // healthy provider leg.
     if (stopReason !== 'end_turn') return { outcome: 'incomplete', stopReason };
-    return { outcome: 'valid', response: response as NormalizedResponse, text };
+    return { outcome: 'valid', response: response as NormalizedResponse, text, onlyTextBlocks };
   }
 
   /**
@@ -4851,21 +5375,27 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    * untouched. Children are ordered by raw source position, never by the
    * parent's sourceIds ordering, and their recursively expanded leaf set must
    * exactly equal the parent's set before the variant is eligible.
+   * The parent's pair is looked for only before `recallPairsEnd`, the custom
+   * opening's wire index when there is one.
    */
   private buildRecallCurveVariants(
     canonicalRequest: NormalizedRequest,
     keptSummaries: SummaryEntry[],
     allMessages: StoredMessage[],
+    recallPairsEnd = canonicalRequest.messages.length,
   ): RecallCurveVariant[] {
     // Alternate curves are allowed to use persisted authored nodes only. Do
     // not trust a merely in-memory node, even though production pushSummary()
     // normally appends synchronously before it enters the local mirror.
     const byId = this.persistedCanonicalSummariesById();
     const position = new Map(allMessages.map((message, index) => [message.id, index]));
+    const expanded = this.summaries.filter((summary) => summary.provenance?.expandedRecallId !== undefined && !carriesItsSource(summary)).at(-1);
+    const lastExpanded = expanded && unmergedForm(expanded.provenance!.expandedRecallId!, (id) => byId.get(id))?.id;
     const orderedParents = keptSummaries
       .map((summary) => byId.get(summary.id))
       .filter((summary): summary is SummaryEntry => !!summary && summary.level > 1)
       .sort((a, b) => {
+        if (a.id !== b.id && (a.id === lastExpanded || b.id === lastExpanded)) return a.id === lastExpanded ? -1 : 1;
         const aNewest = position.get(a.sourceRange.last) ?? -1;
         const bNewest = position.get(b.sourceRange.last) ?? -1;
         if (aNewest !== bNewest) return bNewest - aNewest;
@@ -4875,9 +5405,11 @@ export class AutobiographicalStrategy implements ResettableStrategy {
 
     const variants: RecallCurveVariant[] = [];
     for (const parent of orderedParents) {
-      const directChildren = parent.sourceIds.map((id) => byId.get(id));
+      let written = parent;
+      while (carriesItsSource(written) && byId.has(written.carriedFrom!)) written = byId.get(written.carriedFrom!)!;
+      const directChildren = written.sourceIds.map((id) => byId.get(id));
       if (directChildren.some((child) => !child || !child.content || !child.content.trim())) continue;
-      if (directChildren.some((child) => child!.level !== parent.sourceLevel)) continue;
+      if (directChildren.some((child) => child!.level !== written.sourceLevel)) continue;
       const children = (directChildren as SummaryEntry[]).sort((a, b) => {
         const aFirst = position.get(a.sourceRange.first) ?? Number.MAX_SAFE_INTEGER;
         const bFirst = position.get(b.sourceRange.first) ?? Number.MAX_SAFE_INTEGER;
@@ -4916,7 +5448,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       // JSON equality against that same construction.
       const expectedBody = JSON.stringify(this.summaryAnswerContent(parent));
       const pairIndexes: number[] = [];
-      for (let i = 0; i < canonicalRequest.messages.length - 1; i++) {
+      // A pair is read only before recallPairsEnd (the custom opening).
+      for (let i = 0; i < Math.min(recallPairsEnd, canonicalRequest.messages.length) - 1; i++) {
         const header = canonicalRequest.messages[i]!;
         const body = canonicalRequest.messages[i + 1]!;
         if (
@@ -4978,6 +5511,14 @@ export class AutobiographicalStrategy implements ResettableStrategy {
   private normalizedCompressionContextBudget(): number {
     const configured = this.config.compressionContextBudgetTokens ?? 200_000;
     return Number.isFinite(configured) && configured > 0 ? configured : 200_000;
+  }
+
+  private compressionAdmissionTrace(
+    admission: CompressionAdmission,
+    baseCurveLabel: CompressionAdmissionTrace['baseCurveLabel'],
+    baseProviderInputTokens: number | undefined,
+  ): CompressionAdmissionTrace {
+    return compressionAdmissionTrace(admission, baseCurveLabel, baseProviderInputTokens);
   }
 
   /**
@@ -5111,20 +5652,33 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    * nothing (projectCompressionQuarantineEvents): its cleared records would
    * come back. A stored null reads as no value at all.
    */
-  private readCompressionQuarantineProjection(): Map<string, ActiveCompressionQuarantine> {
+  private readCompressionQuarantineProjection(strict = false, classifyStoreReadErrors = false): Map<string, ActiveCompressionQuarantine> {
     if (!this.store) return new Map();
-    const ledger = this.store.getStateJson(this.compressionRefusalQuarantineLedgerStateId);
-    const legacy = this.store.getStateJson(this.compressionRefusalQuarantineStateId);
+    // Only keyed prewrite reads classify store exceptions for a public result.
+    // Native/mutation reads keep throwing the original failure as before.
+    const read = (id: string): unknown => {
+      try { return this.store!.getStateJson(id); } catch (error) {
+        if (classifyStoreReadErrors) throw new CompressionQuarantineStoreReadError(error);
+        throw error;
+      }
+    };
+    const ledger = read(this.compressionRefusalQuarantineLedgerStateId);
+    // A checkpoint completely replaces the legacy snapshot, including one
+    // left damaged by an older writer. Validate the checkpoint itself below.
+    const hasCheckpoint = Array.isArray(ledger) && ledger.some((event) => event?.kind === 'checkpoint');
+    const legacy = hasCheckpoint ? undefined : read(this.compressionRefusalQuarantineStateId);
     const dropped = new Set<string>();
     const unlisted = new Set<string>();
     const ledgerHoldsNoList = ledger != null && !Array.isArray(ledger);
     if (ledgerHoldsNoList) unlisted.add('the ledger');
     if (legacy != null && !Array.isArray(legacy)) unlisted.add('the legacy snapshot');
+    if (strict && unlisted.size > 0) throw new UnreadableCompressionQuarantineError('Unreadable quarantine lists');
     const active = projectCompressionQuarantineEvents(
       Array.isArray(ledger) ? ledger as CompressionQuarantineEvent[] : [],
       !ledgerHoldsNoList && Array.isArray(legacy) ? legacy as CompressionRefusalQuarantineRecord[] : [],
       dropped,
       unlisted,
+      strict,
     );
     if (dropped.size > 0) this.reportDroppedQuarantineEntries(dropped);
     if (unlisted.size > 0) this.reportUnlistedQuarantineState(unlisted);
@@ -5174,7 +5728,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       `[compression-quarantine] on branch '${this.store?.currentBranch().name ?? ''}', left out ledger ${one ? 'entry' : 'entries'} it can't use ` +
         `(keys=${fresh.map((key) => key.slice(0, 12)).join(',')}): ${one ? 'it no longer holds its chunk' : 'they no longer hold their chunks'} back, ` +
         `no clear reaches ${one ? 'it' : 'them'}, and ${one ? 'it stays' : 'they stay'} in the ledger until a checkpoint ` +
-        `rewrites the ledger, which needs ${COMPRESSION_QUARANTINE_CHECKPOINT_EVENTS} events in it`,
+        `rewrites the gate's tolerant projection on the next native hygiene pass with at least ${COMPRESSION_QUARANTINE_CHECKPOINT_EVENTS} events; hygiene failures or mid-pass loss of currency are logged once per load (already-stale work is skipped silently)`,
     );
   }
 
@@ -5201,28 +5755,11 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     // record, or of one by its key, which leaves the span's other shapes
     // counting toward the cap. A shape whose ledger entry is found unusable
     // is left out of the projection, and so stops counting too.
-    const sameHash = [...projection.values()].filter(
-      (active) => active.record.chunkSourceHash === record.chunkSourceHash &&
-        active.record.normalizedConfig?.accountingVersion === COMPRESSION_BUDGET_ACCOUNTING_VERSION,
-    );
-    // The shape cap is per request regime, not merely per source chunk. Enabling
-    // the final source-only rung is a genuine request-family change and must
-    // earn a fresh bounded family even when the old regime already filled its
-    // cap. Within the new regime the cap remains sticky.
-    const sameRegime = sameHash.filter((active) =>
-      active.record.normalizedConfig?.sourceOnlyFallbackEnabled ===
-        record.normalizedConfig.sourceOnlyFallbackEnabled &&
-      active.record.normalizedConfig?.sourceOnlyFallbackRequestHash ===
-        record.normalizedConfig.sourceOnlyFallbackRequestHash &&
-      // Same rule for the tool-prose rung: enabling or re-pointing it is a
-      // request-family change (no options and some options differ). The
-      // options are compared as canonicalJson gives them, since the options
-      // of a record chronicle before 0.5.1 stored or reads back can have their
-      // keys in another order than toolProseHoistOptions builds them in
-      // (0.5.1 and later keep the written order, chronicle #67).
-      canonicalJson(active.record.normalizedConfig?.toolProseFallback ?? null) ===
-        canonicalJson(record.normalizedConfig.toolProseFallback ?? null),
-    );
+    // Enabling/repointing a fallback (source-only, tool-prose or fallback-model
+    // rung) is a genuine request-family change.
+    // Canonical tool-prose options also survive Chronicle key-order changes.
+    const sameRegime = [...projection.values()].filter((active) =>
+      compressionQuarantineCountsTowardShapeCap(active.record, record.chunkSourceHash, record.normalizedConfig));
     return projection.get(record.key)
       ?? sameRegime.find((active) => active.record.familyKey === record.familyKey)
       ?? (sameRegime.length >= AutobiographicalStrategy.CHUNK_QUARANTINE_SHAPE_CAP ? sameRegime[0] : undefined);
@@ -5230,9 +5767,13 @@ export class AutobiographicalStrategy implements ResettableStrategy {
 
   private appendCompressionQuarantineEvent(
     event: NewCompressionQuarantineEvent,
+    source: CompressionOperationBranch,
   ): CompressionQuarantineEvent {
     if (!this.store) throw new Error('Compression quarantine store is not initialized');
-    this.requireBranchMutation('appendCompressionQuarantineEvent');
+    // Authorize only the branch/load the caller checked, never a reentrant initializer.
+    if (!this.isCompressionBranchCurrent(source)) {
+      throw new Error('Compression quarantine append refused stale branch-scoped mutation: authorized binding changed during operation');
+    }
     const stored = this.store.appendToStateJsonWithIdentity(
       this.compressionRefusalQuarantineLedgerStateId,
       event,
@@ -5244,11 +5785,12 @@ export class AutobiographicalStrategy implements ResettableStrategy {
 
   private captureCompressionBranch(): CompressionOperationBranch {
     if (!this.store) throw new Error('Compression store is not initialized');
+    const strategyGeneration = this.compressionBranchGeneration;
     const observed = observeStoreBranch(this.store);
     return {
       name: observed.name,
       generation: observed.generation,
-      strategyGeneration: this.compressionBranchGeneration,
+      strategyGeneration,
     };
   }
 
@@ -5257,10 +5799,11 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     // detached or reinitialized no check reads the store, which its manager
     // may have closed by then.
     if (!identity || !this.store || this.compressionBranchGeneration !== identity.strategyGeneration) return false;
-    const observed = observeStoreBranch(this.store);
-    return this.store === identity.store &&
+    const store = this.store;
+    const observed = observeStoreBranch(store);
+    return this.compressionBranchGeneration === identity.strategyGeneration &&
+      this.store === store && store === identity.store &&
       this.ns === identity.namespace &&
-      this.store.currentBranch().name === identity.name &&
       observed.name === identity.name &&
       observed.generation === identity.generation;
   }
@@ -5271,7 +5814,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
 
   /** Fail closed rather than using mirrors loaded from another generation. */
   private requireLoadedBranch(entrypoint: string): CompressionOperationBranch {
-    if (!this.isLoadedBranchCurrent()) {
+    const identity = this.loadedBranchIdentity;
+    if (!identity || !this.isBranchIdentityCurrent(identity)) {
       // An entrypoint racing a still-current initializer must not clear the
       // initializer's partial mirrors out from under it; it simply cannot use
       // them until the identity is committed.
@@ -5284,10 +5828,19 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         `AutobiographicalStrategy.${entrypoint} requires reinitialization for the current branch generation`,
       );
     }
-    return this.captureCompressionBranch();
+    return identity;
   }
 
   private requireBranchMutation(entrypoint: string): void {
+    // Work an operator runs only to read its request (externalWork with no
+    // `by`) changes nothing: it ends at the first change the strategy would
+    // make to its own state before the call.
+    if (this.externalWork && !this.externalWork.by) {
+      throw new Error(
+        `the strategy would send no request for this work as it stands: it would change its own state first (${entrypoint}); ` +
+          'its warnings say why',
+      );
+    }
     if (
       this.isBranchIdentityCurrent(this.loadedBranchIdentity) ||
       this.isBranchIdentityCurrent(this.initializingBranchIdentity)
@@ -5300,8 +5853,10 @@ export class AutobiographicalStrategy implements ResettableStrategy {
   private isCompressionBranchCurrent(source: CompressionOperationBranch): boolean {
     // Generation first, as in isBranchIdentityCurrent.
     if (!this.store || this.compressionBranchGeneration !== source.strategyGeneration) return false;
-    const observed = observeStoreBranch(this.store);
-    return this.store.currentBranch().name === source.name &&
+    const store = this.store;
+    const observed = observeStoreBranch(store);
+    return this.compressionBranchGeneration === source.strategyGeneration &&
+      this.store === store &&
       observed.name === source.name &&
       observed.generation === source.generation;
   }
@@ -5333,33 +5888,67 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     }, this.ns);
   }
 
+  private quarantineHygieneSkipLogged = false;
+
+  /** No store text/payloads; repeated failures or stale work must not spam a load. */
+  private reportSkippedQuarantineHygiene(): void {
+    if (this.quarantineHygieneSkipLogged) return;
+    this.quarantineHygieneSkipLogged = true;
+    this.diag.warn('[compression-quarantine] checkpoint hygiene skipped or incomplete; ledger replay may grow (further skips suppressed until next load)');
+  }
+
   private checkpointCompressionQuarantineIfNeeded(source: CompressionOperationBranch): void {
-    if (!this.store || !this.isCompressionBranchCurrent(source)) return;
-    const length = this.store.getStateLen(this.compressionRefusalQuarantineLedgerStateId) ?? 0;
-    if (length < COMPRESSION_QUARANTINE_CHECKPOINT_EVENTS) return;
-    const projection = this.readCompressionQuarantineProjection();
-    const retained = [...projection.values()]
-      .sort((a, b) => b.record.created - a.record.created)
-      .slice(0, COMPRESSION_QUARANTINE_MAX_ACTIVE);
-    const serialized: SerializedCompressionQuarantine[] = retained.map((item) => ({
-      generationId: item.generationId,
-      record: item.record,
-      outcomes: item.outcomes,
-      ...(item.pendingAlert ? { pendingAlert: item.pendingAlert } : {}),
-      sentAlertKeys: [...item.sentAlertKeys],
-    }));
-    this.appendCompressionQuarantineEvent({
-      kind: 'checkpoint',
-      key: '__checkpoint__',
-      active: serialized,
-      created: Date.now(),
-    });
-    if (!this.isCompressionBranchCurrent(source)) return;
-    // Append-first makes every crash point safe: before redaction both histories
-    // project identically; afterwards the checkpoint is the complete projection.
-    this.store.redactStateItems(this.compressionRefusalQuarantineLedgerStateId, 0, length);
-    if (!this.isCompressionBranchCurrent(source)) return;
-    this.store.compactState(this.compressionRefusalQuarantineLedgerStateId);
+    try {
+      // Obsolete work must not consume the current load's failure warning,
+      // especially when no checkpoint was due for the old invocation.
+      if (!this.store || !this.isCompressionBranchCurrent(source)) return;
+      const length = this.store.getStateLen(this.compressionRefusalQuarantineLedgerStateId) ?? 0;
+      if (length < COMPRESSION_QUARANTINE_CHECKPOINT_EVENTS) return;
+      let projection: Map<string, ActiveCompressionQuarantine>;
+      try { projection = this.readCompressionQuarantineProjection(true); } catch (error) {
+        if (!(error instanceof UnreadableCompressionQuarantineError)) throw error;
+        // This is exactly the set enforced by the gate. Damage already ignored
+        // there must not disable compaction; the tolerant read names dropped keys.
+        projection = this.readCompressionQuarantineProjection();
+      }
+      // Lossless even above 1,024 holds: bound replay events, never held records.
+      const retained = [...projection.values()]
+        .sort((a, b) => b.record.created - a.record.created);
+      const serialized: SerializedCompressionQuarantine[] = retained.map((item) => ({
+        generationId: item.generationId,
+        record: item.record,
+        outcomes: item.outcomes,
+        ...(item.pendingAlert ? { pendingAlert: item.pendingAlert } : {}),
+        sentAlertKeys: [...item.sentAlertKeys],
+      }));
+      // The projection read can reenter initialization on another branch;
+      // the generic append guard alone would accept that new initializer.
+      if (!this.isCompressionBranchCurrent(source)) {
+        this.reportSkippedQuarantineHygiene();
+        return;
+      }
+      this.appendCompressionQuarantineEvent({
+        kind: 'checkpoint',
+        key: '__checkpoint__',
+        active: serialized,
+        created: Date.now(),
+      }, source);
+      if (!this.isCompressionBranchCurrent(source)) {
+        this.reportSkippedQuarantineHygiene();
+        return;
+      }
+      // Append first: before redaction the gate projects the same holds;
+      // afterwards the checkpoint contains every hold the gate enforces.
+      this.store.redactStateItems(this.compressionRefusalQuarantineLedgerStateId, 0, length);
+      if (!this.isCompressionBranchCurrent(source)) {
+        this.reportSkippedQuarantineHygiene();
+        return;
+      }
+      this.store.compactState(this.compressionRefusalQuarantineLedgerStateId);
+    } catch (error) {
+      this.reportSkippedQuarantineHygiene();
+      throw error; // In particular, never acknowledge uncertain mutation hygiene.
+    }
   }
 
   /** How many quarantine records exist, for a health read that needs only the
@@ -5382,8 +5971,9 @@ export class AutobiographicalStrategy implements ResettableStrategy {
   }
 
   /**
-   * The status, and the error when the quarantine couldn't be read, which the
-   * alarm logs. Health reads must never throw, so a read that fails comes
+   * The status, and the error when the quarantine couldn't be read. The
+   * alarm logs a payload-free failure notice, not the error. Health reads
+   * must never throw, so a read that fails comes
    * back with `unreadable` set, which tells it from an empty quarantine.
    */
   private readCompressionQuarantineStatus(now: number): { status: CompressionQuarantineStatus; error?: unknown } {
@@ -5450,6 +6040,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
   private quarantineAlarmLastAt = 0;
   /** True while an alarm episode is open (alarmed and not yet all-cleared). */
   private quarantineAlarmActive = false;
+  private quarantineAlarmOperatorWaived = false;
   /**
    * The quarantine the open episode's alarm last sounded on, by namespace and
    * branch: its all-clear is said only when that quarantine reads empty. Not
@@ -5476,7 +6067,9 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    *
    * Called with `count > 0` for each repeating alarm, and ONCE with
    * `count === 0` when an alarm episode ends (the quarantine it spoke of is
-   * empty) — hosts should route the all-clear under a DISTINCT alert kind so a
+   * empty, NOT coverage or debt payment). Its optional `clearReason` reports
+   * only known episode intent; absent/unknown reasons remain neutral. Hosts
+   * should route this empty notification under a DISTINCT alert kind so a
    * same-kind cooldown cannot swallow it. The alarm speaks of the quarantine
    * the strategy is reading: an episode follows the namespace and branch its
    * alarm last sounded on, and only that quarantine reading empty ends it.
@@ -5639,7 +6232,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     // emitCompressionQuarantineAlert; the klaxon picks it up within one
     // interval and then sustains it.)
     if (!this.quarantineAlarmActive && now - this.quarantineAlarmLastAt < interval) return;
-    // Sweep BEFORE reading status: the klaxon must reflect real debt only.
+    // Best-effort stale-hold sweep before reading status; not proof of debt.
     const sweptIdentity = this.loadedBranchIdentity;
     await this.sweepPaidOffQuarantineRecords();
     // A strategy detached, or loaded again on another branch, during the
@@ -5653,8 +6246,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       if (now - this.quarantineUnreadableSaidAt < interval) return;
       this.quarantineUnreadableSaidAt = now;
       this.diag.error(
-        `[compression-quarantine] ⚠️ quarantine status unreadable; the alarm stays ${this.quarantineAlarmActive ? 'up' : 'down'} until a read succeeds:`,
-        error,
+        `[compression-quarantine] ⚠️ quarantine status unreadable; the alarm stays ${this.quarantineAlarmActive ? 'up' : 'down'} until a read succeeds (status check failed: ${quarantineFailureCategory(error)})`,
       );
       return;
     }
@@ -5684,10 +6276,12 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         this.quarantineAlarmActive = false;
         this.quarantineAlarmLastAt = 0;
         this.diag.error(
-          '[compression-quarantine] ✅ ALL CLEAR — quarantine empty, debt paid; alarm stands down',
+          this.quarantineAlarmOperatorWaived
+            ? '[compression-quarantine] quarantine empty after operator waiver request; coverage and debt payment not established; alarm stands down'
+            : '[compression-quarantine] quarantine empty; coverage and debt payment not established; alarm stands down',
         );
         try {
-          this.onQuarantineAlarm?.(status);
+          this.onQuarantineAlarm?.({ ...status, clearReason: this.quarantineAlarmOperatorWaived ? 'operator-waiver-requested' : 'quarantine-empty' });
         } catch (error) {
           this.diag.error('[compression-quarantine] all-clear handler failed:', error);
         }
@@ -5695,6 +6289,9 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       return;
     }
     if (this.quarantineAlarmActive && now - this.quarantineAlarmLastAt < interval) return;
+    if (!this.quarantineAlarmActive || this.quarantineAlarmScope?.ns !== scope.ns || this.quarantineAlarmScope.branch !== scope.branch) {
+      this.quarantineAlarmOperatorWaived = false;
+    }
     this.quarantineAlarmActive = true;
     this.quarantineAlarmLastAt = now;
     this.quarantineAlarmScope = scope;
@@ -5718,8 +6315,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     );
     this.diag.error(
       `[compression-quarantine] ⚠️ ${status.spans.length} span(s) in compression quarantine ` +
-        `(${status.count} record(s)) — their spans stay raw and WILL eventually exhaust the context budget. ` +
-        `Operator action required (inspect refusing content; branch, pin, or clear). ` +
+        `(${status.count} record(s)) — unresolved raw spans may exhaust the context budget; stale holds may remain after coverage. ` +
+        `Operator action required (inspect refusing content; branch, pin, or clear; clearing a record a policy block ended forgets that family's block). ` +
         `spans: ${spans.join('; ')}. keys=${status.keys.map(k => k.slice(0, 12)).join(',')}`,
     );
     try {
@@ -5730,8 +6327,9 @@ export class AutobiographicalStrategy implements ResettableStrategy {
   }
 
   /**
-   * Sweep quarantine records whose debt is already paid, so the klaxon only
-   * ever sounds on REAL debt. Two ways a record goes stale (both observed
+   * Best-effort sweep of quarantine records whose debt appears paid. Skipped
+   * or failed sweeps can leave stale holds sounding the alarm; it is not proof
+   * of outstanding debt. Two ways a record goes stale (both observed
    * live, mythos 2026-07-16 — three records klaxoning on spans compressed
    * hours earlier as L1-625):
    *  - chunk-boundary drift: rebuildChunks re-cut the compressible zone, the
@@ -5745,8 +6343,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    *    retried NOR success-cleared), clear.
    */
   private async sweepPaidOffQuarantineRecords(): Promise<void> {
-    if (!this.store) return;
     const identity = this.loadedBranchIdentity;
+    if (!this.store || !identity) return;
     let projection: Map<string, ActiveCompressionQuarantine>;
     try {
       projection = this.readCompressionQuarantineProjection();
@@ -5770,16 +6368,17 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         const reason = match
           ? `span already compressed (${match.summaryId ?? 'summary'})`
           : 'orphaned by chunk-boundary drift (no matching chunk record)';
-        await this.clearCompressionRefusalQuarantine(key);
+        const cleared = await this.clearObservedCompressionQuarantine(key, active.generationId, identity);
         // A strategy detached, loaded again on another branch, or whose
         // branch moved, while a clear waited stops sweeping here: that clear
         // may have written nothing, the chunk records read above are another
         // branch's, and the records stay for the next sweep.
         if (this.loadedBranchIdentity !== identity || !this.isLoadedBranchCurrent()) return;
+        if (!cleared) continue;
         this.diag.error(`[compression-quarantine] cleared ${key.slice(0, 12)}… — ${reason}`);
       }
     } catch (error) {
-      this.diag.warn('[compression-quarantine] paid-off sweep failed (records remain, klaxon persists):', error);
+      this.diag.warn(`[compression-quarantine] paid-off sweep incomplete; clear may have landed, inspect status to confirm holds (maintenance failed: ${quarantineFailureCategory(error)})`);
     }
   }
 
@@ -5789,11 +6388,11 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    * state (it can be off, and an active alarm would otherwise sweep on every
    * tick), and a slot with no progress costs one small read.
    */
-  private sweepCompressionProgressIfDue(ctx: StrategyContext): void {
+  private sweepCompressionProgressIfDue(ctx: StrategyContext, source: CompressionOperationBranch): void {
     const now = Date.now();
     if (now - this.compressionProgressSweptAt < AutobiographicalStrategy.COMPRESSION_PROGRESS_SWEEP_INTERVAL_MS) return;
     this.compressionProgressSweptAt = now;
-    this.sweepPaidOffCompressionProgress(ctx);
+    this.sweepPaidOffCompressionProgress(ctx, source);
   }
 
   /**
@@ -5811,7 +6410,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    *    live progress would pay its answered rungs again. An entry that
    *    doesn't carry its span's ids keeps the old rule: dropped.
    */
-  private sweepPaidOffCompressionProgress(ctx: StrategyContext): void {
+  private sweepPaidOffCompressionProgress(ctx: StrategyContext, source: CompressionOperationBranch): void {
     if (!this.store) return;
     try {
       const progress = this.readCompressionFamilyProgress();
@@ -5824,7 +6423,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       if (chunkRecords.length === 0) {
         // Nothing to judge spans by (no records yet, or chunk persistence
         // off): only age decides.
-        this.forgetCompressionFamilyProgress(aged);
+        this.forgetCompressionFamilyProgress(aged, undefined, source);
         return;
       }
       const byHash = new Map<string, ChunkRecord>();
@@ -5853,7 +6452,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         const match = byHash.get(entry.chunkSourceHash);
         if (match) return match.compressed === true;
         return Array.isArray(entry.sourceIds) ? paidOff(entry.sourceIds) : true;
-      });
+      }, undefined, source);
     } catch (error) {
       this.diag.warn(`[autobiographical] compression progress sweep failed (progress remains): ${describeCompressionFailure(error)}`);
     }
@@ -5868,33 +6467,34 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    * span are cleared. Failures are logged, never thrown: clearing is
    * hygiene, not a correctness dependency.
    */
-  private async clearQuarantineForCompressedChunk(chunk: Chunk): Promise<void> {
+  private async clearQuarantineForCompressedChunk(chunk: Chunk, source: CompressionOperationBranch): Promise<void> {
     if (!this.store) return;
-    const identity = this.loadedBranchIdentity;
     // The span is covered: no family of it needs ladder progress any more.
     const chunkHash = sha256Json(chunk.messages.map((message) => message.id));
     try {
-      this.forgetCompressionFamilyProgress((entry) => entry.chunkSourceHash === chunkHash);
+      this.forgetCompressionFamilyProgress((entry) => entry.chunkSourceHash === chunkHash, undefined, source);
     } catch (error) {
-      this.diag.warn(`[autobiographical] could not drop compression progress for a compressed chunk: ${describeCompressionFailure(error)}`);
+      this.diag.warn(`[autobiographical] could not drop compression progress for a compressed chunk (maintenance failed: ${quarantineFailureCategory(error)})`);
     }
     try {
-      const hash = chunkHash;
+      if (!this.isCompressionBranchCurrent(source)) return;
       const projection = this.readCompressionQuarantineProjection();
+      if (!this.isCompressionBranchCurrent(source)) return;
       for (const [key, active] of projection) {
-        if (active.record.chunkSourceHash !== hash) continue;
-        await this.clearCompressionRefusalQuarantine(key);
+        if (active.record.chunkSourceHash !== chunkHash) continue;
+        const cleared = await this.clearObservedCompressionQuarantine(key, active.generationId, source);
         // As in the paid-off sweep: a strategy detached, loaded again on
         // another branch, or whose branch moved while a clear waited stops
         // here, since that clear may have written nothing.
-        if (this.loadedBranchIdentity !== identity || !this.isLoadedBranchCurrent()) return;
+        if (!this.isCompressionBranchCurrent(source)) return;
+        if (!cleared) continue;
         this.diag.error(
           `[compression-quarantine] cleared ${key.slice(0, 12)}… — its chunk compressed ` +
             `successfully under a newer request shape`,
         );
       }
     } catch (error) {
-      this.diag.warn('[compression-quarantine] success-clear failed (records remain, klaxon persists):', error);
+      this.diag.warn(`[compression-quarantine] success-clear incomplete; clear may have landed, inspect status to confirm holds (maintenance failed: ${quarantineFailureCategory(error)})`);
     }
   }
   private emitCompressionQuarantineAlert(active: ActiveCompressionQuarantine): void {
@@ -5957,7 +6557,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
           alertKey: pending.alertKey,
           pendingEventId: pending.eventId,
           created: Date.now(),
-        });
+        }, source);
       }
       if (!this.isCompressionBranchCurrent(source)) return;
       this.compressionRefusalQuarantine = this.readCompressionQuarantineProjection();
@@ -6017,7 +6617,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       }
       const exhausted = this.appendCompressionQuarantineEvent({
         kind: 'exhausted', key: record.key, record, outcomes, created: Date.now(),
-      });
+      }, source);
       exhaustion = 'written';
       if (!this.isCompressionBranchCurrent(source)) return;
       this.appendCompressionQuarantineEvent({
@@ -6026,7 +6626,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         targetClaimId: exhausted.eventId!,
         alertKey: record.key,
         created: Date.now(),
-      });
+      }, source);
       this.compressionRefusalQuarantine = this.readCompressionQuarantineProjection();
       this.checkpointCompressionQuarantineIfNeeded(source);
     });
@@ -6214,7 +6814,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
           '(another instance sharing the store let go of a row of its span, or compressed it)',
       );
       this.takeUpStoreState();
-      this.rechunk(ctx.messageStore);
+      this.rebuildChunks(ctx.messageStore);
       return true;
     }
     const ids = chunk.messages.map((m) => m.id);
@@ -6253,7 +6853,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
   }
 
   /** The rows under `sources`: each L1's sources, and those of the L1s under a higher summary this instance holds. */
-  private leafRowsOf(sources: readonly SummaryEntry[]): MessageId[] {
+  private leafRowsOf(sources: readonly SummaryEntry[], order?: ReadonlyMap<string, string[]>): MessageId[] {
     const rows: MessageId[] = [];
     const seen = new Set<string>();
     const walk = (summary: SummaryEntry): void => {
@@ -6263,7 +6863,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         rows.push(...summary.sourceIds);
         return;
       }
-      for (const id of summary.sourceIds) {
+      for (const id of order?.get(summary.id) ?? summary.sourceIds) {
         const child = this.summaryById(id);
         if (child) walk(child);
       }
@@ -6303,6 +6903,21 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     return progress;
   }
 
+  private mergeRowsMovedInWindow(
+    sources: readonly SummaryEntry[], rows: readonly MessageId[], ctx: StrategyContext,
+    before?: ReadonlyMap<MessageId, number>,
+  ): MessageId[] {
+    const moved = this.rowsMovedInWindow(rows, ctx, before);
+    if (moved.length === 0 || !sources.some((source) => source.level > 1)) return moved;
+    // A historical permutation of proven child spans is not a row move.
+    // Recheck in lineage order; the ordinal delta remains decisive.
+    const order = new Map<string, string[]>();
+    const position = this.positionIndex(ctx.messageStore.getAll());
+    if (this.mergeTopologyProblem(sources[0]!.level + 1, sources, position, true) ||
+        this.mergeLeafProblem(sources, position, undefined, undefined, order)) return moved;
+    return this.rowsMovedInWindow(this.leafRowsOf(sources, order), ctx, before);
+  }
+
   /**
    * Durable before the next rung's call: written and synced, so a crash
    * after it never re-pays a request whose answer it records. Only work on
@@ -6322,10 +6937,12 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     canonicalProviderInputTokens: number | undefined,
     sourceOnlyProviderInputTokens: number | undefined,
     sourceIds: readonly string[],
+    blockedModels: readonly string[] = [],
   ): void {
     if (!this.store || !this.isCompressionBranchCurrent(source)) return;
     const progress = this.readCompressionFamilyProgress();
     const existing = progress.get(record.familyKey);
+    const blocked = [...new Set([...(Array.isArray(existing?.blockedModels) ? existing.blockedModels : []), ...blockedModels])];
     const answerKey = (outcome: CompressionRefusalOutcomeRecord): string => `${outcome.curveLabel}\u0000${outcome.requestHash}`;
     const merged = new Map<string, CompressionRefusalOutcomeRecord>();
     for (const outcome of existing?.outcomes ?? []) merged.set(answerKey(outcome), outcome);
@@ -6339,15 +6956,17 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       outcomes: [...merged.values()],
       ...(tokens !== undefined ? { canonicalProviderInputTokens: tokens } : {}),
       ...(sourceOnlyTokens !== undefined ? { sourceOnlyProviderInputTokens: sourceOnlyTokens } : {}),
+      ...(blocked.length > 0 ? { blockedModels: blocked } : {}),
       updated: Date.now(),
     });
-    this.writeCompressionFamilyProgress(progress);
+    this.writeCompressionFamilyProgress(progress, source);
   }
 
-  private writeCompressionFamilyProgress(progress: Map<string, CompressionFamilyProgress>): void {
-    if (!this.store) return;
-    this.store.setStateJson(this.compressionFamilyProgressStateId, [...progress.values()]);
-    this.store.sync();
+  private writeCompressionFamilyProgress(progress: Map<string, CompressionFamilyProgress>, source: CompressionOperationBranch): void {
+    if (!this.store || !this.isCompressionBranchCurrent(source)) return;
+    const store = this.store;
+    store.setStateJson(this.compressionFamilyProgressStateId, [...progress.values()]);
+    store.sync();
   }
 
   /**
@@ -6355,27 +6974,95 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    * clear, an age or paid-off sweep): read afresh, remove only the matching
    * families, keep every other writer's.
    */
-  private forgetCompressionFamilyProgress(matches: (entry: CompressionFamilyProgress) => boolean): void {
-    if (!this.store) return;
+  /**
+   * With `keepBlocked`, a matching entry that records models a provider
+   * blocked the chunk for (blockedModels) keeps that record alone: a
+   * family's quarantine doesn't end the block, so another family of the
+   * chunk (a changed config or recall) is not sent to the blocked model.
+   * A clear of the family's quarantine (an operator's, or the paid-off
+   * sweep's), a mint or the progress sweep drops it.
+   */
+  private forgetCompressionFamilyProgress(
+    matches: (entry: CompressionFamilyProgress) => boolean,
+    requireBinding: (() => void) | undefined,
+    source: CompressionOperationBranch,
+    keepBlocked = false,
+  ): void {
+    if (!this.store || !this.isCompressionBranchCurrent(source)) return;
+    requireBinding?.();
     const progress = this.readCompressionFamilyProgress();
+    // A synchronous store read can reenter and change the loaded branch.
+    // Reuse the caller's binding guard before the first progress write.
+    requireBinding?.();
     let changed = false;
     for (const [key, entry] of progress) {
       if (!matches(entry)) continue;
-      progress.delete(key);
+      if (keepBlocked && Array.isArray(entry.blockedModels) && entry.blockedModels.length > 0) {
+        progress.set(key, {
+          familyKey: entry.familyKey, chunkSourceHash: entry.chunkSourceHash,
+          ...(entry.sourceIds ? { sourceIds: entry.sourceIds } : {}),
+          outcomes: [], blockedModels: entry.blockedModels, updated: Date.now(),
+        });
+      } else {
+        progress.delete(key);
+      }
       changed = true;
     }
-    if (changed) this.writeCompressionFamilyProgress(progress);
+    if (changed) this.writeCompressionFamilyProgress(progress, source);
   }
 
   /**
-   * The compression lane's pause, if one binds this membrane and compression
-   * model now. A pause observed on another membrane instance or model says
-   * nothing about this one, so it is ignored and cleared.
+   * Whether `pause` is on a model the lane calls: the compression model, or
+   * the fallback-model rung's (`compressionFallbackModel`). A failed call to
+   * the fallback model paces the lane as the compression model's does, or
+   * each tick would send that rung's request again, inside the backoff and
+   * the provider's stated wait. Only a short wait gets this far: a long hold
+   * of the fallback model ends its rung and pauses nothing
+   * (fallbackModelHeldUntil).
+   */
+  private pauseOnLaneModel(pause: CompressionLanePause): boolean {
+    const fallbackModel = this.config.compressionFallbackModel;
+    return pause.model === this.config.compressionModel || (!!fallbackModel && pause.model === fallbackModel);
+  }
+
+  /**
+   * Until when a failed call to the fallback model says that model is held,
+   * where that is longer than its rung waits: the provider's stated wait, or
+   * the deadline of the caller's provider admission, when it ends after the
+   * lane's own backoff ceiling (COMPRESSION_PAUSE_MAX_BACKOFF_MS), and
+   * Infinity for one with no end (a wait that can't be held as an instant, or
+   * a deferral that gives no deadline). Undefined for a shorter wait or none
+   * stated, which pause the lane as the compression model's do, the ladder
+   * resuming at the rung.
+   *
+   * The rung is a last resort for one request, and every other chunk and
+   * merge needs only the compression model: a hold of hours or days on the
+   * fallback model must not stop them. So on such a hold the rung gives up
+   * for its request, decided as a rung its failures decided
+   * (`persistent-<class>`), with no pause, and the request goes on as after
+   * the fallback model's refusal. `error` is one that says nothing about the
+   * request (compressionFailureKind's 'transient').
+   */
+  private fallbackModelHeldUntil(error: unknown): number | undefined {
+    const stated = (error as { retryAfterMs?: unknown } | null)?.retryAfterMs;
+    const wait = typeof stated === 'number' && !Number.isNaN(stated) && stated >= 0
+      ? stated
+      : isAdmissionDeferral(error) ? Number.POSITIVE_INFINITY : undefined;
+    if (wait === undefined || wait <= AutobiographicalStrategy.COMPRESSION_PAUSE_MAX_BACKOFF_MS) return undefined;
+    const until = Date.now() + wait;
+    return until <= MAX_DATE_MS ? until : Number.POSITIVE_INFINITY;
+  }
+
+  /**
+   * The compression lane's pause, if one binds this membrane and a model the
+   * lane calls now (pauseOnLaneModel). A pause observed on another membrane
+   * instance or model says nothing about this one, so it is ignored and
+   * cleared.
    */
   private activeCompressionPause(ctx: StrategyContext): CompressionLanePause | null {
     const pause = this.compressionPause;
     if (!pause) return null;
-    if (pause.membrane !== ctx.membrane || pause.model !== this.config.compressionModel) {
+    if (pause.membrane !== ctx.membrane || !this.pauseOnLaneModel(pause)) {
       this.compressionPause = null;
       return null;
     }
@@ -6828,7 +7515,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         this.noteFloorFailure(`no cut meets the plan's constraints (${floor.certificate.reason}, ${conflicts} conflicting leaves)`);
         return null;
       }
-      this.floorFailure = undefined;
+      // Recovery clears only this lane's warning suppression.
+      (this._dryRunSelect ? this.dryFloorFailures : this.floorFailures).clear();
       return floor.floorTokens;
     } catch (error) {
       this.noteFloorFailure(describeCompressionFailure(error));
@@ -6836,14 +7524,20 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     }
   }
 
-  /** Says once, for a run of compiles whose floor is missing for the same
-   *  cause, why it is, since the report goes missing from each while it
-   *  lasts. Causes that differ only in their numbers or ids count as one. */
+  /** Deduplicates causes until recovery or FIFO eviction in this lane.
+   *  Dry selects (including leave probes) dedup independently and never
+   *  read or write live suppression. Normalize variable IDs and numbers before
+   *  hashing so the retained key has fixed size without changing the log text. */
   private noteFloorFailure(cause: string): void {
-    const kind = cause.replace(/[0-9a-f]{8,}|\d+/gi, '#');
-    if (kind === this.floorFailure) return;
-    this.floorFailure = kind;
-    this.diag.warn(`[autobiographical] floor not computed, so floor= is left off the plan line until it is: ${cause}`);
+    const kind = sha256Json(cause.replace(/[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}|[0-9a-f]{8,}|\d+/gi, '#'));
+    const failures = this._dryRunSelect ? this.dryFloorFailures : this.floorFailures;
+    if (failures.has(kind)) return;
+    if (failures.size >= FLOOR_FAILURE_KEY_LIMIT) {
+      const oldest = failures.values().next();
+      if (!oldest.done) failures.delete(oldest.value);
+    }
+    failures.add(kind);
+    this.diag.warn(`[autobiographical] floor not computed (${this._dryRunSelect ? 'dry' : 'live'}), so floor= is left off the plan line until it is: ${cause}`);
   }
 
   /** An estimate of what the queued work would take off the floor once it
@@ -7003,6 +7697,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       // Conditionally spread: with the rung off the record, its key and its
       // family stay byte-identical to what they were before the rung existed.
       ...(toolProseFallback ? { toolProseFallback } : {}),
+      ...(this.config.compressionFallbackModel ? { fallbackModel: this.config.compressionFallbackModel } : {}),
     };
     const familyKey = sha256Json({
       model,
@@ -7051,6 +7746,11 @@ export class AutobiographicalStrategy implements ResettableStrategy {
   protected setMergedInto(entry: SummaryEntry, mergedIntoId: string): void {
     this.requireBranchMutation('setMergedInto');
     entry.mergedInto = mergedIntoId;
+    this.writeStoredSummary(entry, 'setMergedInto', 'merge state');
+  }
+
+  /** Write a summary this instance changed in memory over every stored copy of it. */
+  private writeStoredSummary(entry: SummaryEntry, operation: string, what: string): void {
     if (!this.store) return;
     // Resolve the log position by ID against the PERSISTED array — never by
     // in-memory index. loadPersistedState now drops empty and unreadable
@@ -7079,7 +7779,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     if (!found) {
       this.heldAsStoredAt.delete(this.summariesStateId);
       this.diag.warn(
-        `[autobiographical] setMergedInto: ${entry.id} not found in persisted summary log — merge state not persisted`,
+        `[autobiographical] ${operation}: ${entry.id} not found in persisted summary log — ${what} not persisted`,
       );
     }
   }
@@ -7107,29 +7807,160 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    * record of its own (after a merge exhausts its bounded retry policy, it
    * must not be re-enqueued and retried forever) unless it is a valid merge
    * of present, unparented sources. A provider failure's record holds such a
-   * group, so only clearMergeQuarantine retries it. A topology refusal's
+   * group, so only clearMergeQuarantine retries it. An authorization refusal's
    * record holds nothing, so its group queues once it is valid again, its
    * sources adjacent once more (say after the messages between them were
    * deleted), when the next merge check or caller offers it: the refusal no
-   * longer applies, so the record goes, with a log line. The merge-quarantine
-   * klaxon owns visibility; the refusals stay silent.
+   * longer applies, so the record goes, with a log line.
    */
-  protected enqueueMerge(merge: { level: SummaryLevel; sourceIds: string[]; attempts?: number }): void {
+  protected enqueueMerge(merge: { level: SummaryLevel; sourceIds: string[]; attempts?: number }, exact?: MergeOfferView): void {
     this.requireBranchMutation('enqueueMerge');
+    const key = sha256Json(merge.sourceIds);
     const held = this.mergeHeldSourceIds();
     if (merge.sourceIds.some((id) => held.has(id))) return;
-    const key = sha256Json(merge.sourceIds);
     const record = this.mergeQuarantine.get(key);
+    if (record && (!isMergeAuthorizationRefusal(record.lastOutcome) ||
+        !mergeRecordStands(merge, (id) => this.summaryById(id)) ||
+        this.liveMergeProblem(merge.level, merge.sourceIds.map((id) => this.summaryById(id)!), undefined, true, exact))) return;
+
+    const durable = this.reconcileMergeQueue(exact);
+    const overlap = durable.find((item) => item.sourceIds.some((id) => merge.sourceIds.includes(id)));
+    if (!overlap) {
+      if (exact && this.store) {
+        const lineage = this.readMergeLineage(exact);
+        if (!lineage || merge.sourceIds.some((id) => {
+          const source = lineage.get(id);
+          return !source || getSummaryParentId(source) != null;
+        })) return;
+      }
+      const next = [...durable, merge];
+      this.writeMergeQueue(next);
+      if (exact) exact.queue = next;
+    } else if (!record || mergeFailureKey(overlap) !== mergeFailureKey(merge)) return;
+
     if (record) {
-      if (!mergeRecordStands(merge, (id) => this.summaryById(id))) return;
-      const sources = merge.sourceIds.map((id) => this.summaryById(id)!);
-      if (this.mergeTopologyProblem(merge.level, sources, this.mergePositionIndex()) !== null) return;
+      // Leave the record visible if the append fails. An authorization record
+      // does not veto execution of a queued group that is now valid.
+      this.refreshMergeQuarantine();
+      if (canonicalJson(this.mergeQuarantine.get(key) ?? null) !== canonicalJson(record)) return;
       this.mergeQuarantine.delete(key);
       this.persistMergeQuarantine();
-      this.diag.warn(`[merge-quarantine] cleared topology record key=${key.slice(0, 12)}: its group is a valid merge again`);
+      const kind = record.lastOutcome === 'topology_violation' ? 'topology' : 'lineage';
+      this.diag.warn(`[merge-quarantine] cleared ${kind} record key=${key.slice(0, 12)}: its group is a valid merge again`);
     }
-    this.mergeQueue.push(merge);
-    this.store?.setStateJson(this.mergeQueueStateId, this.mergeQueue);
+  }
+
+  private readableMergeQueue(entries: unknown[], summaryIds: { has(id: string): boolean }): typeof this.mergeQueue {
+    return (entries as typeof this.mergeQueue).filter((entry) =>
+      entry && Number.isInteger(entry.level) && entry.level >= 2 &&
+      isIdList(entry.sourceIds) && entry.sourceIds.every((id) => summaryIds.has(id)));
+  }
+
+  private adoptMergeRetry(item: (typeof this.mergeQueue)[number], saved: typeof item): void {
+    if (item === saved) return;
+    const sourceIds = item.sourceIds;
+    for (const key of Object.keys(item) as (keyof typeof item)[]) {
+      if (!(key in saved)) delete item[key];
+    }
+    Object.assign(item, saved, { sourceIds });
+  }
+
+  private refreshHeadMergeRetry(): void {
+    const head = this.mergeQueue[0];
+    if (!head || !this.store) return;
+    const stored = this.store.getStateJson(this.mergeQueueStateId);
+    const key = mergeFailureKey(head);
+    const saved = Array.isArray(stored) && stored.find((entry) =>
+      entry?.level === head.level && isIdList(entry.sourceIds) && mergeFailureKey(entry) === key);
+    // Match the chosen work without replacing the locally rotated queue.
+    if (saved) this.adoptMergeRetry(head, saved);
+    else if (head.refusedRun !== undefined) this.reconcileMergeQueue();
+  }
+
+  private installMergeQueue(durable: typeof this.mergeQueue): void {
+    // Keep in-flight items (and their sourceIds arrays) alive across retry
+    // updates. Membership and fields come from disk; only rotation is local.
+    const local = new Map(this.mergeQueue.map((item, index) => [mergeFailureKey(item), { item, index }]));
+    const entries = durable.map((saved, durableIndex) => {
+      const previous = local.get(mergeFailureKey(saved));
+      if (previous) this.adoptMergeRetry(previous.item, saved);
+      return { item: previous?.item ?? saved, liveIndex: previous?.index ?? local.size, durableIndex };
+    });
+    if (this.rotatedMergeQueues.has(this.mergeQueue)) entries.sort((a, b) => a.liveIndex - b.liveIndex);
+    this.mergeQueue = entries.map(({ item }) => item);
+    if (entries.some((entry, index) => entry.durableIndex !== index)) this.rotatedMergeQueues.add(this.mergeQueue);
+  }
+
+  private readMergeOfferQueue(view?: MergeOfferView): unknown[] {
+    if (view?.queue) return view.queue;
+    const stored = this.store?.getStateJson(this.mergeQueueStateId);
+    const queue = Array.isArray(stored) ? stored : [];
+    if (view) view.queue = queue;
+    return queue;
+  }
+
+  private readMergeLineage(view?: MergeOfferView): MergeOfferView['lineage'] {
+    if (!this.store) return undefined;
+    if (view?.lineage !== undefined) return view.lineage;
+    const stored = this.store.getStateJson(this.summariesStateId);
+    const byId = Array.isArray(stored) ? new Map<string, SummaryEntry | undefined>() : null;
+    if (byId) for (const entry of stored as SummaryEntry[]) {
+      // Do not authorize against one arbitrarily chosen copy.
+      if (entry && typeof entry.id === 'string') byId.set(entry.id, byId.has(entry.id) ? undefined : entry);
+    }
+    if (view) view.lineage = byId;
+    return byId;
+  }
+
+  private reconcileMergeQueue(view?: MergeOfferView): typeof this.mergeQueue {
+    if (!this.store) return this.mergeQueue;
+    // Queue writes still reconcile against the current slot, including
+    // demand enqueues that aren't exact and don't share the offer view.
+    const stored = this.readMergeOfferQueue();
+    if (view) view.queue = stored;
+    let durable: typeof this.mergeQueue = [];
+    if (stored.length > 0) {
+      durable = this.readableMergeQueue(stored, this.readMergeLineage(view) ?? this.summaryIndex());
+    }
+    this.installMergeQueue(durable);
+    return durable;
+  }
+
+  private writeMergeQueue(durable: typeof this.mergeQueue): void {
+    try {
+      this.store?.setStateJson(this.mergeQueueStateId, durable);
+    } catch (error) {
+      // A writer may throw after recording the snapshot. Adopt only a
+      // confirmed write; if the read fails too a later offer can retry it.
+      let landed = false;
+      try {
+        landed = canonicalJson(this.store?.getStateJson(this.mergeQueueStateId) ?? null) === storedCanonicalJson(durable);
+      } catch {
+        // Preserve the original write error.
+      }
+      if (landed) this.installMergeQueue(durable);
+      throw error;
+    }
+    this.installMergeQueue(durable);
+  }
+
+  private isMergeQuarantineRecord(record: MergeQuarantineRecord): boolean {
+    // An empty group may have been recorded at mergeThreshold 0 (#285).
+    return !!record && typeof record.key === 'string' && Array.isArray(record.sourceIds) &&
+      (record.sourceIds.length === 0 || isIdList(record.sourceIds));
+  }
+
+  /** Another manager on this branch/namespace may have quarantined or
+   * cleared a group since we loaded. Authorization reads the durable slot,
+   * without running load-time repairs, queue writes or threshold picks. */
+  private refreshMergeQuarantine(): void {
+    if (!this.store) return;
+    const stored = this.store.getStateJson(this.mergeQuarantineStateId);
+    const records = Array.isArray(stored) ? stored as MergeQuarantineRecord[] : [];
+    this.mergeQuarantine = new Map();
+    for (const record of records) {
+      if (this.isMergeQuarantineRecord(record)) this.mergeQuarantine.set(record.key, record);
+    }
   }
 
   /**
@@ -7144,14 +7975,19 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    * merge that would form after it at its level, and froze a resident's whole
    * pyramid for 16 days (322 L1s never attempted, zero merge calls).
    * `position` is the merge position index, when the caller has one.
+   * `exceptRecord` is the key of a merge-quarantine record left out: the one
+   * whose own group an operator runs by hand (externalWork). A record
+   * doesn't hold the sources of a queued try of its group (refusedRun).
    */
-  protected mergeHeldSourceIds(position?: ReadonlyMap<MessageId, number>): Set<string> {
+  protected mergeHeldSourceIds(position?: ReadonlyMap<MessageId, number>, exceptRecord?: string): Set<string> {
+    this.refreshMergeQuarantine();
     const ids = new Set<string>(this.config.mergeHoldSummaryIds ?? []);
     if (this.mergeQuarantine.size === 0) return ids;
     const order = position ?? this.mergePositionIndex();
+    const tried = new Set(this.mergeQueue.flatMap((merge) => merge.refusedRun === undefined ? [] : merge.sourceIds));
     for (const record of this.mergeQuarantine.values()) {
-      if (!this.mergeRecordHolds(record, order)) continue;
-      for (const id of record.sourceIds) ids.add(id);
+      if (record.key === exceptRecord || !this.mergeRecordHolds(record, order)) continue;
+      for (const id of record.sourceIds) if (!tried.has(id)) ids.add(id);
     }
     return ids;
   }
@@ -7159,29 +7995,57 @@ export class AutobiographicalStrategy implements ResettableStrategy {
   /**
    * Whether a merge-quarantine record holds its sources out of merges: its
    * merge failed at the provider (refused, answered unusably or kept failing;
-   * not a topology refusal), and its group could be retried as it stands,
+   * not an authorization refusal), and its group could be retried as it stands,
    * every source present and unparented and the group still a valid merge in
-   * store order (mergeTopologyProblem). A topology refusal made no model
-   * call, so its sources merge in valid groups. Neither does a group that
-   * can't be retried as it stands hold anything: a source gone or parented
+   * store order (mergeTopologyProblem). An authorization refusal is not a provider
+   * failure, so its sources can merge in valid groups. A group that can't
+   * be retried as it stands holds nothing either: a source gone or parented
    * (which the sweep, when it runs, deletes), its messages deleted, or a
    * summary landed between its sources. Its remaining sources then merge in
    * valid groups too.
    */
   protected mergeRecordHolds(record: MergeQuarantineRecord, position: ReadonlyMap<MessageId, number>): boolean {
     return mergeRecordHoldsIn(record, (id) => this.summaryById(id), getSummaryParentId, position,
-      (level, sources, at) => this.mergeTopologyProblem(level, sources, at));
+      (level, sources, at) => {
+        const problem = this.mergeTopologyProblem(level, sources, at);
+        if (problem || !this._storeOrderSource) return problem;
+        const [ordered] = this.contiguousSourceRuns(sources, this._storeOrder);
+        return !ordered || ordered.length !== sources.length
+          ? 'sources are not adjacent in the live listing'
+          : this.mergeLeafProblem(ordered, this._storeOrder);
+      });
   }
 
-  /**
-   * Pop from the merge queue and persist the new queue snapshot.
-   */
+  /** Remove the live head without writing stale queue state. */
   protected dequeueMerge(): { level: SummaryLevel; sourceIds: string[]; attempts?: number } | undefined {
     this.requireBranchMutation('dequeueMerge');
-    const merge = this.mergeQueue.shift();
-    if (merge && this.landsAsPlanned()) this.mergePicksDeferred = true;
-    this.store?.setStateJson(this.mergeQueueStateId, this.mergeQueue);
+    const merge = this.mergeQueue[0];
+    if (merge) this.removeMerge(merge);
     return merge;
+  }
+
+  private removeMerge(merge: (typeof this.mergeQueue)[number]): boolean {
+    const queue = this.reconcileMergeQueue();
+    const key = mergeFailureKey(merge);
+    const at = queue.findIndex((item) => mergeFailureKey(item) === key);
+    if (at >= 0) this.writeMergeQueue(queue.filter((_, i) => i !== at));
+    // Reconciliation won't adopt an item whose sources disappeared, but
+    // removal must still retire that item if the slot contains it.
+    const stored = at < 0 ? this.store?.getStateJson(this.mergeQueueStateId) : undefined;
+    const unreadable = Array.isArray(stored) && stored.some(item => item?.level === merge.level &&
+      isIdList(item.sourceIds) && mergeFailureKey(item) === key);
+    if (unreadable) this.writeMergeQueue(queue);
+    if (this.landsAsPlanned()) this.mergePicksDeferred = true;
+    return at >= 0 || unreadable;
+  }
+
+  /** Drop our stale entry, not a sibling's newer queue snapshot. Returns
+   * false if a sibling removed it, or undefined for work not on our queue. */
+  private discardQueuedMerge(level: SummaryLevel, sourceIds: string[]): boolean | undefined {
+    const item = this.mergeQueue.find((entry) => entry.level === level && entry.sourceIds === sourceIds);
+    if (!item) return;
+    this.requireBranchMutation('discardQueuedMerge');
+    return this.removeMerge(item);
   }
 
   // ===========================================================================
@@ -7213,12 +8077,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
 
   /** Store position per message id, refreshed from every listing we see. */
   private _storeOrder = new Map<MessageId, number>();
-  /** The listing `_storeOrder` was built from (append-only refreshes extend
-   *  it), or NO_LISTING until one is seen. */
-  private _storeOrderSource: ReadonlyArray<{ id: MessageId }> = NO_LISTING;
-  /** Calls of refreshStoreOrder so far, so rechunk can tell whether a
-   *  rebuild refreshed the order itself. */
-  private _storeOrderRefreshes = 0;
+  /** The listing `_storeOrder` was built from; undefined means none supplied. */
+  private _storeOrderSource: ReadonlyArray<{ id: MessageId }> | undefined;
   /** Load-time audit result (see assertStoreTopology). */
   private topologyViolations: TopologyViolation[] = [];
 
@@ -7250,13 +8110,17 @@ export class AutobiographicalStrategy implements ResettableStrategy {
   }
 
   protected refreshStoreOrder(messages: ReadonlyArray<{ id: MessageId }>): void {
-    this._storeOrderRefreshes++;
     const prev = this._storeOrderSource;
     if (messages === prev) return;
     // A listing that keeps every earlier element (same object, so same id
     // and position: the store reuses message objects until an edit) only
     // grew at the end — add the tail instead of rehashing the whole store.
-    const from = prev.length > 0 && extendsListing(prev, messages) ? prev.length : 0;
+    let from = 0;
+    if (prev && prev.length > 0 && messages.length >= prev.length) {
+      let i = 0;
+      while (i < prev.length && messages[i] === prev[i]) i++;
+      if (i === prev.length) from = prev.length;
+    }
     // A dry select puts back the order it found, by reference (select()), so
     // it extends a copy instead of writing into that one.
     const order = from === 0
@@ -7273,28 +8137,17 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    * member that listing did not contain (appended since) after it, in record
    * order. Two summaries are adjacent exactly when no listed message stands
    * between their sources. Without any listing (hosts that drive the
-   * grouping without a store view) this degrades to record order. A summary's
-   * range ends that the listing doesn't hold are placed at its first and last
-   * messages it does (placeRangeEnds).
+   * grouping without a store view) this degrades to record order, as
+   * ownershipPositionIndex does.
    */
   protected mergePositionIndex(): Map<MessageId, number> {
+    const listing = this._storeOrderSource;
+    if (listing?.length === 0) return new Map();
     const { members, chunkMember } = this.ownedMembers();
-    const order = this._storeOrder;
-    if (this._storeOrderSource === NO_LISTING) return new Map(members.map((id, i) => [id, i] as const));
-    const index = new Map(order);
-    let position = this._storeOrderSource.length;
+    if (!listing) return new Map(members.map((id, i) => [id, i] as const));
+    const index = new Map(this._storeOrder);
+    let position = listing.length;
     for (const id of members) if (!index.has(id) && chunkMember.has(id)) index.set(id, position++);
-    const byId = this.summaryIndex();
-    const live: SummaryEntry[] = [];
-    for (const id of this.liveL1Ids()) {
-      const s = byId.get(id);
-      if (s) live.push(s);
-    }
-    placeRangeEnds(index, order, live, byId, getSummaryParentId, (s) => {
-      const leaves = new Set<MessageId>();
-      this.expandSummaryToLeafMessageIds(s, byId, leaves);
-      return leaves;
-    });
     return index;
   }
 
@@ -7307,13 +8160,12 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    * were kept apart at one, still has whole ownership (no owned message
    * between its sources is missing), so the audit leaves it as it stands,
    * though kv-unified's forest finds its live leaves non-contiguous.
-   * Its callers set the listing first: auditStoreTopology itself, and
-   * demoteSplitSummaries right after its own auditStoreTopology call.
    */
   protected ownershipPositionIndex(): Map<MessageId, number> {
+    if (this._storeOrderSource?.length === 0) return new Map();
     const { members, chunkMember } = this.ownedMembers();
     const order = this._storeOrder;
-    if (this._storeOrderSource === NO_LISTING) return new Map(members.map((id, i) => [id, i] as const));
+    if (!this._storeOrderSource) return new Map(members.map((id, i) => [id, i] as const));
     const known = members.filter((id) => order.has(id)).sort((a, b) => order.get(a)! - order.get(b)!);
     const index = new Map<MessageId, number>();
     let position = 0;
@@ -7381,11 +8233,21 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    */
   protected liveL1Ids(): Set<string> {
     const linked = new Set<string>();
+    // A sibling take-up refreshes the records before it refreshes the
+    // chunks built from them. Use the new ownership for that merge check.
+    for (const record of this.chunkRecords) if (record.summaryId) linked.add(record.summaryId);
+    if (linked.size > 0) return linked;
     for (const ch of this.chunks) if (ch.summaryId) linked.add(ch.summaryId);
     if (linked.size > 0) return linked;
     const all = new Set<string>();
     for (const s of this.summaries) if (s.level === 1) all.add(s.id);
     return all;
+  }
+
+  /** Which L1 generations may authorize a merge. A semantic chunker can use
+   * the lineage snapshot instead of chunk links that disappear on a recut. */
+  protected mergeLiveL1Ids(_stored?: ReadonlyMap<string, SummaryEntry | undefined>): ReadonlySet<string> | undefined {
+    return this.chunkPersistenceEnabled ? this.liveL1Ids() : undefined;
   }
 
   /** Split same-level sources into strictly adjacent runs (store order). Sources
@@ -7397,48 +8259,159 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     return adjacentRuns(sources, position);
   }
 
-  /** Why this group must not be merged into an L{targetLevel}, or null when it may. */
+  /** Why this group must not be merged into an L{targetLevel}, or null when it may.
+   * Execution validates the recorded order as well as adjacency. Quarantine
+   * hold detection tests the set: clearing a reversed legacy record can
+   * still queue its group in store order. */
   protected mergeTopologyProblem(
     targetLevel: number,
     sources: readonly SummaryEntry[],
     position: ReadonlyMap<MessageId, number>,
+    ordered = false,
+    checkLeaves = false,
+    stored?: ReadonlyMap<string, SummaryEntry | undefined>,
+    payloads?: Map<string, string>,
+    offending?: Set<string>,
   ): string | null {
-    return mergeGroupProblem(targetLevel, sources, position, (group, at) => this.contiguousSourceRuns(group, at));
+    const problem = mergeGroupProblem(targetLevel, sources, position, (group, at) => this.contiguousSourceRuns(group, at));
+    if (problem || !ordered) return problem;
+    for (let i = 1; i < sources.length; i++) {
+      if (position.get(sources[i - 1]!.sourceRange.last)! >= position.get(sources[i]!.sourceRange.first)!) {
+        return 'sources are not in store order';
+      }
+    }
+    return checkLeaves ? this.mergeLeafProblem(sources, position, stored, payloads, undefined, offending) : null;
   }
 
-  /** The merge is never executed: no model call, the group stays unmerged,
-   *  the entry moves into the durable merge quarantine, health goes critical.
+  private mergeLeafProblem(
+    sources: readonly SummaryEntry[],
+    position: ReadonlyMap<MessageId, number>,
+    stored?: ReadonlyMap<string, SummaryEntry | undefined>,
+    payloads?: Map<string, string>,
+    childOrder?: Map<string, string[]>,
+    offending?: Set<string>,
+    liveL1 = this.mergeLiveL1Ids(stored),
+  ): string | null {
+    const payload = ({ parentId: _parent, mergedInto: _alias, ...entry }: SummaryEntry): string =>
+      storedCanonicalJson(entry);
+    return mergeLeafLineageProblem(sources, position, (id) => this.summaryById(id), liveL1, {
+      childOrder,
+      offending,
+      validate: (summary) => {
+        if (summary.sourceLevel === undefined) return false;
+        if (!stored && !payloads) return true;
+        const prior = payloads?.get(summary.id);
+        const current = payload(summary);
+        if (prior !== undefined && prior !== current) return false;
+        const saved = stored?.get(summary.id);
+        if (stored && (!saved || (saved.parentId != null && saved.mergedInto != null && saved.parentId !== saved.mergedInto) ||
+            (getSummaryParentId(saved) ?? null) !== (getSummaryParentId(summary) ?? null) ||
+            payload(saved) !== current)) return false;
+        payloads?.set(summary.id, current);
+        return true;
+      },
+    });
+  }
+
+  /** Use the actual listing, not inferred chunk positions. Execution and
+   * clearing an authorization record also confirm the durable lineage. */
+  private liveMergeProblem(
+    targetLevel: number, sources: readonly SummaryEntry[], payloads?: Map<string, string>,
+    checkDurable = true, offerView?: MergeOfferView, offending?: Set<string>,
+  ): { outcome: MergeAuthorizationOutcome; reason: string } | null {
+    const hasListing = this._storeOrderSource !== undefined;
+    const position = hasListing ? this._storeOrder : this.mergePositionIndex();
+    const stored = checkDurable ? this.readMergeLineage(offerView) : undefined;
+    if (stored === null) return { outcome: 'lineage_unverifiable', reason: 'durable summary lineage is unavailable' };
+    if (this._storeOrderSource?.length === 0) {
+      return { outcome: 'lineage_unverifiable', reason: 'the live listing is empty' };
+    }
+    const reason = this.mergeTopologyProblem(targetLevel, sources, position, true, hasListing, stored, payloads, offending);
+    if (!reason) return null;
+    // Keep the protected guard in charge of the proof. Only on refusal, ask
+    // whether the outer geometry alone was sufficient to reject the group.
+    const topology = this.mergeTopologyProblem(targetLevel, sources, position, true);
+    if (topology && offending) {
+      for (const source of sources) {
+        const { first, last } = source.sourceRange ?? {};
+        if (source.level !== targetLevel - 1 || first === undefined || last === undefined || !position.has(first) || !position.has(last) ||
+            position.get(first)! > position.get(last)!) offending.add(source.id);
+      }
+      if (offending.size === 0) {
+        for (let i = 1; i < sources.length; i++) {
+          const left = sources[i - 1]!, right = sources[i]!;
+          if (position.get(left.sourceRange.last)! + 1 !== position.get(right.sourceRange.first)) {
+            offending.add(left.id);
+            offending.add(right.id);
+          }
+        }
+      }
+    }
+    return { outcome: topology ? 'topology_violation' : 'lineage_unverifiable', reason };
+  }
+
+  private mergeOfferBlocked(
+    level: number, sources: readonly SummaryEntry[], view: MergeOfferView,
+    regroup?: { offending: Set<string>; reason?: string; checkDurable: boolean },
+  ): boolean {
+    const record = this.mergeQuarantine.size > 0
+      ? this.mergeQuarantine.get(sha256Json(sources.map((s) => s.id))) : undefined;
+    if (record && !isMergeAuthorizationRefusal(record.lastOutcome)) return true;
+    // Independent roots can still claim the same absent leaf. Check the
+    // assembled group too, and confirm durable lineage before clearing debt.
+    const checkDurable = record !== undefined || !!regroup?.checkDurable;
+    const problem = this.liveMergeProblem(level, sources, undefined, checkDurable, view, regroup?.offending);
+    if (problem && regroup) {
+      regroup.reason = problem.reason;
+      regroup.checkDurable = checkDurable;
+    }
+    return problem !== null;
+  }
+
+  /** The merge never lands: the group stays unmerged, the entry moves
+   *  into the durable merge quarantine. A geometry refusal is critical;
+   *  an unverifiable lineage alone is not.
    *  The record holds nothing (mergeRecordHolds), so its sources can merge in
    *  valid groups, and it goes once its own group queues as a valid merge
-   *  (enqueueMerge), the sweep finds a source parented or gone, or an
+   *  (enqueueMerge), the sweep finds a source merged or gone, or an
    *  operator clears it. */
-  protected refuseCrossedMerge(targetLevel: SummaryLevel, sourceIds: string[], reason: string): void {
+  protected refuseCrossedMerge(
+    targetLevel: SummaryLevel, sourceIds: string[], reason: string, outcome: MergeAuthorizationOutcome = 'topology_violation',
+  ): void {
     this.requireBranchMutation('refuseCrossedMerge');
-    const head = this.mergeQueue[0];
-    const entry = head && head.sourceIds === sourceIds ? head : { level: targetLevel, sourceIds, attempts: 0 };
-    if (entry === head) this.dequeueMerge();
+    const entry = this.mergeQueue.find((item) => item.level === targetLevel && item.sourceIds === sourceIds);
+    if (entry) this.discardQueuedMerge(targetLevel, sourceIds);
     const record: MergeQuarantineRecord = {
       key: sha256Json(sourceIds),
       level: targetLevel,
       sourceIds: [...sourceIds],
-      attempts: entry.attempts ?? 0,
-      lastOutcome: 'topology_violation',
+      attempts: entry?.attempts ?? 0,
+      lastOutcome: outcome,
       lastErrorType: reason,
+      ...refusedMark(entry),
       quarantinedAt: Date.now(),
     };
-    this.mergeQuarantine.set(record.key, record);
-    this.persistMergeQuarantine();
+    // A provider record may temporarily stop holding when a filtered view
+    // makes its group invalid. Do not replace it with an authorization refusal.
+    this.refreshMergeQuarantine();
+    const previous = this.mergeQuarantine.get(record.key);
+    const keepProviderRecord = previous && !isMergeAuthorizationRefusal(previous.lastOutcome);
+    if (!keepProviderRecord) {
+      this.mergeQuarantine.set(record.key, record);
+      this.persistMergeQuarantine();
+    }
     this.diag.error(
-      `[merge-topology] ⛔ refused L${targetLevel} merge over ${sourceIds.length} source(s) ` +
-        `(${sourceIds.join(', ')}): ${reason}. The node was NOT minted; entry quarantined ` +
+      `[merge-topology] ⛔ refused L${targetLevel} merge over ${sourceIds.length} source(s) (${outcome}) ` +
+        `(${sourceIds.join(', ')}): ${reason}. The node was NOT minted; ` +
+        (keepProviderRecord ? 'provider quarantine retained ' : 'entry quarantined ') +
         `(key=${record.key.slice(0, 12)}). Inspect the store, then clearMergeQuarantine.`,
     );
     logCompressionCall({
-      event: 'merge:topology-refused',
+      event: outcome === 'topology_violation' ? 'merge:topology-refused' : 'merge:lineage-unverifiable',
       operation: `merge_l${targetLevel}`,
       metadata: { ...record },
     }, this.ns);
-    // A topology refusal holds no source out of merges (mergeRecordHolds):
+    // An authorization refusal holds no source out of merges (mergeRecordHolds):
     // offer its sources in valid groups without waiting for another L1.
     this.checkMergeThreshold();
   }
@@ -7642,16 +8615,14 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         .filter((summary) => summary.level === 1 && live.has(summary.id) && !named.has(summary.id) &&
           (outOfOrder(summary.sourceIds) || windowRuns(summary.sourceIds, position).length > windowRuns(summary.sourceIds, owned).length))
         .map((summary) => summary.id);
-      // A summary above L1 whose L1s are each in order, and whose leaves
-      // stand together, can still hold them out of order: one L1's row
-      // presented again after a later L1's rows. The audit asks only for
-      // holes, and the test above reads each L1 alone, so its leaves are read
-      // through its L1s, in the order it holds them (leafRowsOf). It goes on
-      // its own, with every summary above it, and its L1s, which the window
-      // holds whole, stay and render on their own: no record changes. One
-      // over a summary that goes anyway goes with it (unfold), unnamed.
+      // The audit asks only for holes. A higher summary may also be out of
+      // order after a row was presented again. Keep a legacy permutation
+      // only if its child spans still prove the original ownership.
+      // Otherwise demote the summary and its ancestors, keeping the L1s
+      // that the window still holds whole.
       const above = this.summaries.filter(
-        (summary) => summary.level > 1 && !named.has(summary.id) && outOfOrder(this.leafRowsOf([summary])),
+        (summary) => summary.level > 1 && !named.has(summary.id) &&
+          outOfOrder(this.leafRowsOf([summary])) && this.mergeLeafProblem([summary], position) !== null,
       );
       const going = new Set([...named, ...reordered, ...above.map((summary) => summary.id)]);
       const goesWith = (summary: SummaryEntry, seen = new Set<string>()): boolean => summary.sourceIds.some((id) => {
@@ -7703,7 +8674,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
             `to their longest run in the window, releasing [${releasedUncompressed.join(', ')}] to be chunked where the window holds them`,
         );
       }
-      this.rechunk(ctx.messageStore);
+      this.rebuildChunks(ctx.messageStore);
     }
   }
 
@@ -7760,43 +8731,184 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    * never silent loss.
    */
   protected recordMergeRejection(
-    merge: { level: SummaryLevel; sourceIds: string[]; attempts?: number; lastStopReason?: string; lastOutcome?: string; hadRefusal?: boolean },
+    merge: { level: SummaryLevel; sourceIds: string[]; attempts?: number; lastStopReason?: string; lastOutcome?: string; hadRefusal?: boolean; hadNonRefusal?: boolean; hadSafety?: boolean; refusedAlone?: boolean; triedAlone?: MergeAsk[]; fallbackModel?: boolean; blockedModel?: string; refusedRun?: string; again?: MergeAsk },
     rejection: MergeDispositionRejection,
   ): void {
     this.requireBranchMutation('recordMergeRejection');
     // An answer, or a run decided, ends the entry's run of failures, wherever
     // the entry stands in the queue now.
     this.mergeFailureRuns.delete(mergeFailureKey(merge));
-    if (this.mergeQueue[0] !== merge) return; // queue mutated mid-await; nothing to account
-    merge.attempts = (merge.attempts ?? 0) + 1;
-    if (rejection.stopReason !== undefined) merge.lastStopReason = rejection.stopReason;
-    merge.lastOutcome = rejection.outcome;
+    if (!this.mergeQueue.includes(merge)) return; // queue replaced mid-await; nothing to account
+    const asked = this.mergesAskedAlone.get(merge);
+    const lastTry = this.refusedMergeAsksAlone(merge);
+    const refusedAlone = asked !== undefined && (rejection.outcome === 'refusal' || rejection.errorType === 'safety');
+    const queue = this.reconcileMergeQueue();
+    if (!this.mergeQueue.includes(merge)) { // a sibling already removed it
+      if (refusedAlone) this.markRefusedAlone(merge.sourceIds, [asked]);
+      return;
+    }
+    const at = queue.findIndex((item) => mergeFailureKey(item) === mergeFailureKey(merge));
+    const updated = { ...merge };
+    // A block met before any send (rejection.notSent) is no attempt.
+    updated.attempts = (updated.attempts ?? 0) + (rejection.notSent ? 0 : 1);
+    if (rejection.stopReason !== undefined) updated.lastStopReason = rejection.stopReason;
+    updated.lastOutcome = rejection.outcome;
     // Sticky across the entry's lifetime: once any attempt was classifier-
     // refused, later retries keep the source-level fallback payload even if
     // an intervening rejection had a different stop reason (prevents the
     // raw→refusal→fallback→tool_use→raw oscillation).
-    if (rejection.stopReason === 'refusal') merge.hadRefusal = true;
+    if (rejection.stopReason === 'refusal') updated.hadRefusal = true;
+    if (rejection.errorType === 'safety') updated.hadSafety = true;
+    if (rejection.outcome !== 'refusal' && !lastTry) updated.hadNonRefusal = true;
+    if (updated.again) updated.again = asked ?? updated.again;
+    else if (refusedAlone) {
+      updated.refusedAlone = true;
+      updated.triedAlone = withAsks(updated.triedAlone, [asked]);
+    }
     const limit = Math.max(1, this.config.mergeAttemptLimit ?? 5);
-    // Synced, like the transient path's run write: a crash must not undo the
-    // attempt the policy counts, the run's end, or a quarantine.
-    if (merge.attempts >= limit) {
-      this.dequeueMerge();
-      this.quarantineMerge(merge, rejection, limit);
+    // A provider's policy block ends the blocked model's attempts at once.
+    const blocked = rejection.refusalCategory === 'cyber';
+    const spent = AutobiographicalStrategy.CHUNK_QUARANTINE_SHAPE_CAP;
+    if (updated.again && (updated.attempts >= limit || blocked || refusedAlone)) {
+      this.writeMergeQueue(queue.filter((_, i) => i !== at));
+      if (this.landsAsPlanned()) this.mergePicksDeferred = true;
+      this.markRefusedAlone(updated.sourceIds, [{ ...updated.again, ...(blocked ? { tries: spent } : {}) }]);
       this.store?.sync();
       return;
     }
-    this.store?.setStateJson(this.mergeQueueStateId, this.mergeQueue);
+    if (blocked) {
+      const model = (updated.fallbackModel ? this.config.compressionFallbackModel : undefined) ?? this.config.compressionModel ?? '';
+      updated.triedAlone = withAsks(updated.triedAlone, [{ model, parts: '', tries: spent }]);
+    }
+    // Synced, like the transient path's run write: a crash must not undo the
+    // attempt the policy counts, the run's end, or a quarantine.
+    // A long hold of the fallback model ends its attempts too, whether the
+    // entry reached it by the refusal rung or a block (which reset attempts).
+    if (updated.attempts >= limit || blocked || rejection.fallbackHeld === true) {
+      const fallback = this.config.compressionFallbackModel;
+      // The compression model was blocked and the fallback model is another:
+      // the entry starts its attempts again on the fallback model, and the
+      // compression model is not sent it again. A block of the fallback model,
+      // or with none to go to, quarantines the group.
+      if (blocked && fallback && !updated.fallbackModel && fallback !== this.config.compressionModel) {
+        updated.fallbackModel = true;
+        updated.blockedModel = this.config.compressionModel;
+        updated.attempts = 0;
+        this.writeMergeQueue(queue.map((item, i) => i === at ? updated : item));
+        this.store?.sync();
+        this.diag.warn(
+          `[autobiographical] L${updated.level} merge blocked by provider policy (cyber_policy) for ${this.config.compressionModel}: ` +
+            `its attempts go to compressionFallbackModel ${fallback}`,
+        );
+        return;
+      }
+      // Fallback-model rung (compressionFallbackModel): every attempt the
+      // compression model made was refused, so the entry gets one more, which
+      // executeMerge sends as the first attempt's request with only the model
+      // changed. Whatever rejects that one quarantines the group. The last
+      // attempt, sent for the sources alone, may have failed otherwise.
+      if (!blocked && fallback && !updated.fallbackModel && !updated.hadNonRefusal) {
+        updated.fallbackModel = true;
+        this.writeMergeQueue(queue.map((item, i) => i === at ? updated : item));
+        this.store?.sync();
+        return;
+      }
+      this.writeMergeQueue(queue.filter((_, i) => i !== at));
+      if (this.landsAsPlanned()) this.mergePicksDeferred = true;
+      // The blocked model, as executeMerge chose it for the entry.
+      if (blocked) this.diag.warn(`[autobiographical] L${updated.level} merge blocked by provider policy (cyber_policy) for ${updated.fallbackModel ? fallback ?? this.config.compressionModel : this.config.compressionModel}`);
+      this.quarantineMerge(updated, rejection, limit);
+      this.store?.sync();
+      return;
+    }
+    this.writeMergeQueue(queue.map((item, i) => i === at ? updated : item));
     this.store?.sync();
     this.diag.warn(
-      `[autobiographical] L${merge.level} merge attempt ${merge.attempts}/${limit} rejected ` +
+      `[autobiographical] L${updated.level} merge attempt ${updated.attempts}/${limit} rejected ` +
         `(${rejection.outcome}${rejection.stopReason ? `, stop=${rejection.stopReason}` : ''}) — ` +
-        `entry retained for retry`,
+        `entry retained for retry${this.refusedMergeAsksAlone(updated) ? ', its sources alone' : ''}`,
     );
+  }
+
+  // docs/compression-recall-curve-fallback-spec.md#asking-for-a-refused-merge-alone
+  private refusedMergeAsksAlone(merge: (typeof this.mergeQueue)[number]): boolean {
+    return (merge.hadRefusal === true || merge.hadSafety === true) && merge.refusedAlone !== true
+      && (!merge.fallbackModel || merge.blockedModel !== undefined)
+      && (merge.attempts ?? 0) >= Math.max(1, this.config.mergeAttemptLimit ?? 5) - 1;
+  }
+
+  private markRefusedAlone(sourceIds: readonly string[], asks: readonly MergeAsk[] = []): void {
+    this.refreshMergeQuarantine();
+    const record = this.mergeQuarantine.get(sha256Json(sourceIds));
+    if (!record) return;
+    const marked = { ...record, refusedAlone: true, triedAlone: withAsks(record.triedAlone, asks) };
+    if (canonicalJson(marked) === canonicalJson(record)) return;
+    this.mergeQuarantine.set(record.key, marked);
+    this.persistMergeQuarantine();
+    this.diag.warn(
+      `[merge-quarantine] L${record.level} merge over ${sourceIds.length} sources, tried without history, didn't land: ` +
+        `later compression requests ${record.refusedAlone ? 'still ' : ''}leave them out (key=${record.key.slice(0, 12)})`,
+    );
+    logCompressionCall({ event: 'merge:refused-alone', operation: `merge_l${record.level}`, metadata: { ...marked } }, this.ns);
+  }
+
+  private mergeAsk(model: string, ctx: StrategyContext, again?: MergeAsk): MergeAsk {
+    const { merge, witnessedMerge } = this.config.compressionInstructions?.templates ?? {};
+    const { identityReminder, witnessedIdentityReminder } = this.config;
+    const parts = sha256Json([ctx.systemPrompt, ctx.tools, merge, witnessedMerge, identityReminder, witnessedIdentityReminder]);
+    return { model, parts, tries: again?.tries ?? 0, ...(again?.landed && again.model === model ? { landed: true } : {}) };
+  }
+
+  // docs/compression-recall-curve-fallback-spec.md#trying-a-refused-group-again
+  private refusedRetryDue(record: MergeQuarantineRecord | undefined, ask: MergeAsk, landed = false): boolean {
+    if (!record?.refusedAlone) return false;
+    const last = record.triedAlone?.find((tried) => tried.model === ask.model);
+    if (!last) return true;
+    if (last.tries >= AutobiographicalStrategy.CHUNK_QUARANTINE_SHAPE_CAP) return false;
+    const same = last.parts === ask.parts;
+    return landed ? !(same && last.landed) : last.tries === 0 && !same;
+  }
+
+  // docs/compression-recall-curve-fallback-spec.md#trying-a-refused-group-again
+  private queueRefusedRetry(ctx: StrategyContext, landed: boolean): void {
+    const model = this.config.compressionModel;
+    if (!model || !this.config.hierarchical || ![...this.mergeQuarantine.values()].some((record) => record.refusedAlone)) return;
+    this.refreshMergeQuarantine();
+    const ask = this.mergeAsk(model, ctx, { model, parts: '', tries: 1, landed });
+    const tries = ({ triedAlone = [] }: MergeQuarantineRecord): number => triedAlone.reduce((sum, tried) => sum + tried.tries, 0);
+    const due = [...this.mergeQuarantine.values()].filter((record) => this.refusedRetryDue(record, ask, landed)).sort((a, b) => tries(a) - tries(b));
+    const look = canonicalJson([ask, due.map((record) => record.key)]);
+    if (due.length === 0 || look === this.noRetryFor || this.reconcileMergeQueue().some((merge) => merge.refusedRun !== undefined)) return;
+    this.refreshStoreOrder(ctx.messageStore.getAll());
+    const position = this.mergePositionIndex();
+    const record = due.find((record) => {
+      if (!this.mergeRecordHolds(record, position)) return false;
+      const held = this.mergeHeldSourceIds(position, record.key);
+      return !record.sourceIds.some((id) => held.has(id)) && !this.mergeBlockedByHold(record.sourceIds, ctx.messageStore)
+        && !this.liveMergeProblem(record.level, record.sourceIds.map((id) => this.summaryById(id)!));
+    });
+    this.noRetryFor = record || landed ? undefined : look;
+    if (!record) return;
+    this.writeMergeQueue([...this.reconcileMergeQueue(), {
+      level: record.level, sourceIds: record.sourceIds, refusedAlone: true, refusedRun: record.key, again: ask,
+    }]);
+  }
+
+  // docs/compression-recall-curve-fallback-spec.md#trying-a-refused-group-again
+  private dropRetryNotDue(merge: (typeof this.mergeQueue)[number], ctx: StrategyContext): boolean {
+    const model = this.config.compressionModel;
+    if (!merge.again || !model) return false;
+    this.refreshMergeQuarantine();
+    if (this.refusedRetryDue(this.mergeQuarantine.get(merge.refusedRun ?? ''), this.mergeAsk(model, ctx), merge.again.landed)) return false;
+    this.removeMerge(merge);
+    if (merge.attempts) this.markRefusedAlone(merge.sourceIds, [merge.again]);
+    this._drainProgress++;
+    return true;
   }
 
   /** Move an exhausted merge into the durable quarantine and receipt it. */
   protected quarantineMerge(
-    merge: { level: SummaryLevel; sourceIds: string[]; attempts?: number },
+    merge: { level: SummaryLevel; sourceIds: string[]; attempts?: number; refusedAlone?: boolean; triedAlone?: MergeAsk[] },
     rejection: MergeDispositionRejection,
     limit: number,
   ): void {
@@ -7808,16 +8920,30 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       lastOutcome: rejection.outcome,
       ...(rejection.stopReason !== undefined ? { lastStopReason: rejection.stopReason } : {}),
       ...(rejection.errorType !== undefined ? { lastErrorType: rejection.errorType } : {}),
-      lastRequestHash: rejection.requestHash,
+      ...(rejection.refusalCategory !== undefined ? { lastRefusalCategory: rejection.refusalCategory } : {}),
+      ...(rejection.notSent ? {} : { lastRequestHash: rejection.requestHash }),
+      ...refusedMark(merge),
       quarantinedAt: Date.now(),
     };
+    this.refreshMergeQuarantine();
+    const previous = this.mergeQuarantine.get(record.key);
+    if (previous && !isMergeAuthorizationRefusal(previous.lastOutcome)) {
+      if (record.refusedAlone) this.markRefusedAlone(record.sourceIds, record.triedAlone);
+      return;
+    }
     this.mergeQuarantine.set(record.key, record);
     this.persistMergeQuarantine();
     this.diag.error(
       `[merge-quarantine] ⚠️ L${merge.level} merge over ${merge.sourceIds.length} sources ` +
         `quarantined after ${record.attempts} rejected attempt(s) ` +
-        `(last: ${record.lastOutcome}${record.lastStopReason ? `, stop=${record.lastStopReason}` : ''}). ` +
-        `Sources stay unmerged; operator action required (inspect, then clearMergeQuarantine). ` +
+        `(last: ${record.lastOutcome}${record.lastStopReason ? `, stop=${record.lastStopReason}` : ''}` +
+        `${record.lastRefusalCategory ? `, category=${record.lastRefusalCategory}` : ''}). ` +
+        `Sources stay unmerged${record.refusedAlone ? ', and later compression requests leave them out' : ''}; ` +
+        `operator action required (inspect, then clearMergeQuarantine). ` +
+        // A block is kept on the queue entry alone, which the quarantine ended.
+        (record.lastRefusalCategory === 'cyber'
+          ? `A provider's policy block ended it: clearing forgets the block, and the group is sent to the configured models again. `
+          : '') +
         `key=${record.key.slice(0, 12)}`,
     );
     logCompressionCall({
@@ -7838,6 +8964,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    * Merge-quarantine status for observers/operators.
    */
   getMergeQuarantineStatus(): { count: number; records: MergeQuarantineRecord[] } {
+    this.refreshMergeQuarantine();
     return { count: this.mergeQuarantine.size, records: [...this.mergeQuarantine.values()] };
   }
 
@@ -7856,12 +8983,17 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    */
   clearMergeQuarantine(key?: string): void {
     this.requireLoadedBranch('clearMergeQuarantine');
+    this.refreshMergeQuarantine();
     const cleared = key !== undefined
       ? [this.mergeQuarantine.get(key)].filter((r): r is MergeQuarantineRecord => r !== undefined)
       : [...this.mergeQuarantine.values()];
     if (cleared.length === 0) return;
     const position = this.mergePositionIndex();
     const retry = cleared.filter((record) => this.mergeRecordHolds(record, position));
+    const keys = new Set(cleared.map((record) => record.key));
+    const queue = this.reconcileMergeQueue();
+    const kept = queue.filter((merge) => !keys.has(merge.refusedRun ?? ''));
+    if (kept.length < queue.length) this.writeMergeQueue(kept);
     for (const record of cleared) this.mergeQuarantine.delete(record.key);
     this.persistMergeQuarantine();
     this.diag.warn(`[merge-quarantine] cleared ${key ? `key=${key.slice(0, 12)}` : 'ALL records'} — merges eligible for re-enqueue`);
@@ -7869,14 +9001,10 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     // wrote over overlapping groups can, would be skipped as stale once that
     // one merges, with no merge check for its other sources then: the merge
     // check below offers them instead.
-    const queued = new Set(this.mergeQueue.flatMap((m) => m.sourceIds));
     for (const record of retry) {
-      if (record.sourceIds.some((id) => queued.has(id))) continue;
       // A record that holds is one run in store order (mergeTopologyProblem).
       const [run] = this.contiguousSourceRuns(record.sourceIds.map((id) => this.summaryById(id)!), position);
-      const before = this.mergeQueue.length;
       this.enqueueMerge({ level: record.level, sourceIds: run!.map((s) => s.id) });
-      if (this.mergeQueue.length > before) for (const id of record.sourceIds) queued.add(id);
     }
     this.checkMergeThreshold();
   }
@@ -7884,26 +9012,28 @@ export class AutobiographicalStrategy implements ResettableStrategy {
   /**
    * Sweep merge-quarantine records whose debt no longer exists, so the
    * klaxon only sounds on real debt:
-   *  - every source now has a parent (covered by a later successful merge
-   *    or repair) → paid, clear;
-   *  - only some sources now have parents → the exact quarantined group is
-   *    stale and can never be retried without reparenting; clear it so the
-   *    remaining orphans can be regrouped;
-   *  - no source summary exists anymore (surgery/repair removed them) →
-   *    unretryable orphan, clear;
-   *  - every source still present and unparented → keep: debt while the
-   *    record holds its group (mergeRecordHolds), and otherwise, as for a
-   *    topology refusal, kept for the operator to inspect until a source is
-   *    parented, the record is cleared, or a topology refusal's group queues
-   *    as a valid merge (enqueueMerge).
+   *  - a source is now covered by a later merge or repair → paid or stale;
+   *    clear the record so remaining orphans can be regrouped;
+   *  - a source summary no longer exists → unretryable orphan, clear;
+   *  - either, but the sources were refused alone (refusedAlone) and another
+   *    source is still present and unmerged → keep: later requests leave that
+   *    one out (requestExclusions), and the record holds nothing out of merges;
+   *  - every source still present and unpaid → keep: a carry alone doesn't
+   *    pay an authorization refusal (mergeRecordStands). Keep those refusals
+   *    for inspection or until the original group queues as a valid merge.
    */
   protected sweepPaidOffMergeQuarantine(): void {
+    this.refreshMergeQuarantine();
     if (this.mergeQuarantine.size === 0) return;
-    const byId = new Map<string, SummaryEntry>();
-    for (const s of this.summaries) byId.set(s.id, s);
+    // The local archive can predate a sibling's new summaries or parents.
+    const stored = this.store?.getStateJson(this.summariesStateId);
+    if (this.store && !Array.isArray(stored) && this.summaries.length > 0) return;
+    const summaries = Array.isArray(stored) ? stored as SummaryEntry[] : this.summaries;
+    const byId = new Map(summaries.filter((s) => s && typeof s.id === 'string').map((s) => [s.id, s]));
     let swept = 0;
     for (const [key, record] of [...this.mergeQuarantine]) {
-      if (!mergeRecordStands(record, (id) => byId.get(id))) {
+      const leavesOut = record.refusedAlone === true && record.sourceIds.some((id) => unmergedForm(id, (at) => byId.get(at)));
+      if (!leavesOut && !mergeRecordStands(record, (id) => byId.get(id))) {
         this.mergeQuarantine.delete(key);
         swept++;
       }
@@ -7927,7 +9057,9 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     const interval = this.config.quarantineAlarmIntervalMs ?? 15 * 60_000;
     if (interval <= 0) return;
     const now = Date.now();
-    if (!this.mergeQuarantineAlarmActive && now - this.mergeQuarantineAlarmLastAt < interval) return;
+    if (now - this.mergeQuarantineAlarmLastAt < interval) return;
+    // Sweeping reads and indexes the durable archive if debt stands. Only
+    // do that on the alarm interval (explicit mutation paths sweep too).
     this.sweepPaidOffMergeQuarantine();
     if (this.mergeQuarantine.size === 0) {
       if (this.mergeQuarantineAlarmActive) {
@@ -7937,15 +9069,16 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       }
       return;
     }
-    if (this.mergeQuarantineAlarmActive && now - this.mergeQuarantineAlarmLastAt < interval) return;
     this.mergeQuarantineAlarmActive = true;
     this.mergeQuarantineAlarmLastAt = now;
     const keys = [...this.mergeQuarantine.keys()].map((k) => k.slice(0, 12)).join(',');
     const position = this.mergePositionIndex();
     const holding = [...this.mergeQuarantine.values()].filter((record) => this.mergeRecordHolds(record, position)).length;
+    const refused = [...this.mergeQuarantine.values()].filter((record) => record.refusedAlone === true).length;
     this.diag.error(
       `[merge-quarantine] ⚠️ ${this.mergeQuarantine.size} merge(s) quarantined; ${holding} of them ` +
-        `hold their sources out of merges, and no summary above spans those. Operator action ` +
+        `hold their sources out of merges, and no summary above spans those` +
+        `${refused > 0 ? `; later compression requests leave out the sources of ${refused}, refused for their content` : ''}. Operator action ` +
         `required (inspect llm-calls receipts; clearMergeQuarantine retries a held group). keys=${keys}`,
     );
   }
@@ -7962,8 +9095,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    *    it up.
    *
    *  - `level >= 2`: the picker has asked for an L_n covering a contiguous
-   *    range, which `enqueueMergeForRange` queues. The merge fires on the
-   *    next `tick()`.
+   *    range (or an exact group when pressure relief was measured for it).
+   *    The merge enters the ordinary queue for `tick()`.
    *
    * The handler is conservative: it never enqueues a singleton or empty
    * merge, and it never re-enqueues an id that's already pending. That
@@ -7973,12 +9106,16 @@ export class AutobiographicalStrategy implements ResettableStrategy {
   protected handleProducedOps(
     ops: readonly ProduceRequest[],
     opts?: { speculative?: boolean },
+    mergeView: MergeOfferView = {},
   ): void {
     this.requireBranchMutation('handleProducedOps');
     for (const op of ops) {
       if (op.level === 1) {
         this.enqueueL1ForRange(op.range.firstChunkId, op.range.lastChunkId, opts);
+      } else if (op.level >= 2 && op.sourceIds) {
+        this.enqueueExactMerge(op.level, op.sourceIds, mergeView);
       } else if (op.level >= 2) {
+        mergeView.queue = undefined;
         this.enqueueMergeForRange(
           op.level,
           op.range.firstChunkId,
@@ -8063,6 +9200,66 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     if (pushed) this.orderCompressionQueue();
   }
 
+  /** Read the demand grammar without mutating the queue. An existing group
+   * can still offer relief while it waits; its sources cannot be regrouped. */
+  private *pressureMergeGroups(store: MessageStoreView, view: MergeOfferView = {}): Iterable<readonly string[]> {
+    const threshold = this.config.mergeThreshold ?? 6;
+    if (threshold < 2 || !this.config.hierarchical || !this.config.compressionModel ||
+        this.familyWaitsForTools(this.hostContext?.tools)) return;
+    const roots = this.summaries.filter((s) => !getSummaryParentId(s));
+    const input = this.holdUnprovenMergeSources(this.mergeRunsInput(), roots);
+    const byId = this.summaryIndex();
+    const blocked = this.holdBlockedIds(store);
+    const available = (ids: readonly string[]): boolean => !ids.some((id) => {
+      const source = byId.get(id)!;
+      return blocked?.has(source.sourceRange.first) || blocked?.has(source.sourceRange.last);
+    });
+    for (const merge of this.mergeQueue) {
+      if (queuedMergeRuns(merge, byId, getSummaryParentId, input.position, input.held) &&
+          available(merge.sourceIds) && !this.mergeOfferBlocked(merge.level, merge.sourceIds.map((id) => byId.get(id)!), view)) {
+        yield merge.sourceIds;
+      }
+    }
+    const levels = new Map<number, SummaryEntry[]>();
+    for (const root of roots) {
+      if (input.queued.has(root.id)) continue;
+      const candidates = levels.get(root.level);
+      if (candidates) candidates.push(root);
+      else levels.set(root.level, [root]);
+    }
+    for (const [level, candidates] of levels) {
+      for (const run of this.offeredMergeRuns(input, level, candidates)) {
+        for (const group of this.provenMergeGroups(input, level, run, threshold, view, true)) {
+          const ids = group.map((s) => s.id);
+          if (available(ids)) yield ids;
+        }
+      }
+    }
+  }
+
+  private enqueueExactMerge(level: number, sourceIds: readonly string[], view: MergeOfferView): void {
+    const matches = (entry: (typeof this.mergeQueue)[number]): boolean =>
+      entry?.level === level && Array.isArray(entry.sourceIds) && entry.sourceIds.length === sourceIds.length &&
+      sourceIds.every((id, i) => entry.sourceIds[i] === id);
+    // An in-memory match may have been retired by a sibling. Confirm against
+    // the small queue slot without materializing the summaries archive.
+    const live = this.mergeQueue.find(matches);
+    if (live && (this.mergeQuarantine.size === 0 || !this.mergeQuarantine.has(sha256Json(sourceIds)))) {
+      if (!this.store) return;
+      const saved = (this.readMergeOfferQueue(view) as typeof this.mergeQueue).find(matches);
+      if (saved) {
+        this.adoptMergeRetry(live, saved);
+        return;
+      }
+    }
+    const position = this._storeOrderSource ? this._storeOrder : this.mergePositionIndex();
+    const merge = { level: level as SummaryLevel, sourceIds: [...sourceIds] };
+    if (!queuedMergeRuns(merge, (id) => this.summaryById(id), getSummaryParentId, position)) return;
+    if (this.liveMergeProblem(level, sourceIds.map((id) => this.summaryById(id)!), undefined, false)) return;
+    // The enqueue gate checks holds, quarantine, overlap and durable parents.
+    this.enqueueMerge(merge, view);
+  }
+
   protected enqueueMergeForRange(
     targetLevel: number,
     firstMsgId: MessageId,
@@ -8095,25 +9292,17 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     };
     const reaches = (s: SummaryEntry): boolean => inRange(s.sourceRange.first) || inRange(s.sourceRange.last);
 
-    const held = this.mergeHeldSourceIds(messageOrder);
-    const sources: SummaryEntry[] = [];
-    for (const s of this.summaries) {
-      if (s.level !== sourceLevel) continue;
-      if (getSummaryParentId(s)) continue;
-      if (queuedAtLevel.has(s.id)) continue;
-      if (held.has(s.id)) continue;
-      if (!reaches(s)) continue;
-      sources.push(s);
-    }
+    const unmerged = this.summaries.filter((s) => s.level === sourceLevel && !getSummaryParentId(s) && !queuedAtLevel.has(s.id));
+    const input = this.holdUnprovenMergeSources(this.mergeRunsInput(messageOrder), unmerged);
+    const sources = unmerged.filter((s) => !input.held.has(s.id) && reaches(s));
     if (sources.length < 2 && N < 2) return;
 
     if (N >= 2) {
-      const unmerged = this.summaries.filter((s) => s.level === sourceLevel && !getSummaryParentId(s) && !queuedAtLevel.has(s.id));
-      const { runs } = runsAtLevel(this.mergeRunsInput(messageOrder), sourceLevel, unmerged);
+      const view: MergeOfferView = {};
       let best: SummaryEntry[] | undefined;
-      for (const run of runs) {
-        for (const group of runGroups(run, N, true)) {
-          if (group.length >= 2 && group.length > (best?.length ?? 1) && group.some(reaches)) best = group;
+      for (const run of this.offeredMergeRuns(input, sourceLevel, unmerged)) {
+        for (const group of this.provenMergeGroups(input, sourceLevel, run, N, view, true)) {
+          if (group.length > (best?.length ?? 1) && group.some(reaches)) best = group;
         }
       }
       if (best) {
@@ -8214,11 +9403,11 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       // The pause binds the membrane instance and model of the call that
       // failed. Readiness has no context to name the membrane, so a pause
       // bound to another instance shows until the next tick drops it; one
-      // bound to another model doesn't show. It names what failed last and
-      // its class: how long compression has been behind is
-      // getCompressionDebt's oldest pending age.
+      // bound to a model the lane doesn't call (pauseOnLaneModel) doesn't
+      // show. It names what failed last and its class: how long compression
+      // has been behind is getCompressionDebt's oldest pending age.
       const pause = this.compressionPause &&
-        this.compressionPause.model === this.config.compressionModel &&
+        this.pauseOnLaneModel(this.compressionPause) &&
         Date.now() < pauseUntil(this.compressionPause)
         ? this.compressionPause
         : null;
@@ -8527,7 +9716,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       // those chunks again, as after a load.
       this._overlapBlocked.clear();
     } finally {
-      this.rechunk(ctx.messageStore);
+      this.rebuildChunks(ctx.messageStore);
     }
     if (this.config.hierarchical && !this.chunkRecordsOrphaned && !this.config.auditOnly) {
       // A merge-quarantine record naming a dropped summary no longer stands.
@@ -8568,7 +9757,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         `[${unfolded.dropped.join(', ')}] and cleared the parent of [${unfolded.orphaned.join(', ')}]; chunk records to be ` +
         `compressed again over the rows they keep [${unfolded.refolded.join(', ')}], removed, keeping none [${unfolded.emptied.join(', ')}]`,
     );
-    this.rechunk(ctx.messageStore);
+    this.rebuildChunks(ctx.messageStore);
   }
 
   /**
@@ -8759,7 +9948,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
   private windowGrew(operation: string, ctx: StrategyContext): void {
     this.requireLoadedBranch(operation);
     this.letGoOfRowsLeftUnheard(ctx, operation);
-    this.rechunk(ctx.messageStore);
+    this.rebuildChunks(ctx.messageStore);
 
     // Auto-tick: fire speculative compression in the background. After
     // each tick completes, if the queue still has work AND preflight
@@ -8900,6 +10089,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    * L1s that can't merge count toward the cap: a pruned source, the wide-span
    * quarantine, a lone interior summary, or a held one (mergeHeldSourceIds: an
    * operator hold, or a group a merge-quarantine record holds out of merges).
+   * One that `carryStrandedSummaries` carried no longer counts, as one a
+   * merge took doesn't: it has a parent, and waits for no L1 merge.
    * And under `hierarchical: false` tick runs no merge, though
    * checkMergeThreshold can still queue one.
    */
@@ -8931,7 +10122,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     await this.soundQuarantineAlarmIfNeeded();
     // Detached, or the branch moved, during the sweep: nothing more to do.
     if (!this.isCompressionBranchCurrent(sourceBranch)) return;
-    this.sweepCompressionProgressIfDue(ctx);
+    this.sweepCompressionProgressIfDue(ctx, sourceBranch);
     this.soundMergeQuarantineAlarmIfNeeded();
     if (this.pendingCompression) return;
 
@@ -8943,6 +10134,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     // A transient provider failure paused the lane: no compression call and
     // no queue item consumed until the pause ends (see pauseCompressionLane).
     if (this.activeCompressionPause(ctx)) return;
+    this.queueRefusedRetry(ctx, false);
 
     // Priority 1: Compress raw chunks → L1. Skipped while the speculative cap
     // (maxSpeculativeL1s) holds production, so we don't pile up more unmerged
@@ -9012,27 +10204,11 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       // the fact) waits; the rebuild after release re-queues it. As on main,
       // a held chunk ends this tick's scan.
       if (this.chunkHasHeldMessage(chunk, this.holdBlockedIds(ctx.messageStore))) return;
-      // A message of the chunk left the store or the view: it isn't
-      // compressed, and the chunks are rebuilt without it. Where another
-      // instance sharing the store let go of a row of the span, which this
-      // one didn't hear, that is taken up first, as compressChunkHierarchical
-      // does as it begins, so the rebuild starts from the store's records
-      // rather than from this instance's (takeUpSpanLetGoElsewhere, which
-      // rebuilds them itself).
-      if (chunk.messages.some((m) => this.hasLeftView(m.id, ctx.messageStore))) {
-        const sources = chunk.recordId === undefined ? undefined : this.chunkRecords.find((record) => record.id === chunk.recordId)?.sourceIds;
-        const ordinals = this.windowOrdinalsOf(chunk.messages.map((m) => m.id), ctx);
-        if (!this.takeUpSpanLetGoElsewhere(chunk, sources, ctx, ordinals, `not compressing chunk ${chunk.recordId ?? `#${chunk.index}`}`, 'before its compression began')) {
-          this.rechunk(ctx.messageStore);
-        }
-        return;
-      }
 
       let quarantineSkipped = false;
       let requestStopped = false;
       let joinedWorkDiscarded = false;
       let toolsDeferred = false;
-      let carriedMessageLeft = false;
       const work: { chunk: Chunk; skipped?: true } = { chunk };
       this.pendingCompressionWork = work;
       const compression = this.compressChunkHierarchical(chunk, ctx, () => {
@@ -9046,8 +10222,6 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         joinedWorkDiscarded = true;
       }, () => {
         toolsDeferred = true;
-      }, () => {
-        carriedMessageLeft = true;
       }).then(async () => {
         // Quarantine checks build compression contexts too. As in the
         // speculative drain, a macrotask hop keeps those builds from starving
@@ -9177,9 +10351,6 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         }
         this.checkMergeThreshold();
       }
-      if (!chunk.compressed && (carriedMessageLeft || chunk.messages.some((m) => this.hasLeftView(m.id, ctx.messageStore)))) {
-        this.rechunk(ctx.messageStore);
-      }
       // Attempts, including fresh refusals, still consume the tick. Existing
       // overrides that omit the optional notification keep that behavior.
       if (!quarantineSkipped) {
@@ -9203,7 +10374,9 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     // only after the merge succeeds; on failure, the queue keeps its entry
     // and the next tick() retries it.
     if (this.config.hierarchical && this.mergeQueue.length > 0) {
-      const merge = this.mergeQueue[0]!;
+      this.refreshHeadMergeRetry();
+      const merge = this.mergeQueue[0];
+      if (!merge || this.dropRetryNotDue(merge, ctx)) return;
       // A late hold (placed on a message some L1 already covers) pauses
       // merges reaching it: the merge prompt replays raw sources. No progress
       // is recorded, so the drain stops; release resumes it.
@@ -9212,8 +10385,9 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       // entry wrote nothing.
       let merged = false;
       // executeMerge builds its request before its first await, so this is
-      // the model the call names.
-      const mergeModel = this.config.compressionModel;
+      // the model the call names: the fallback model on that rung.
+      const mergeFallbackModel = merge.fallbackModel === true ? this.config.compressionFallbackModel : undefined;
+      const mergeModel = mergeFallbackModel ?? this.config.compressionModel;
       const mergeMembrane = ctx.membrane;
       this.pendingCompressionWork = { sourceIds: [...merge.sourceIds] };
       let mergeToolsDeferred = false;
@@ -9236,16 +10410,10 @@ export class AutobiographicalStrategy implements ResettableStrategy {
           if (this.mergeQueue[0] === merge) this.toolsDeferredMerge = mergeFailureKey(merge);
           return;
         }
-        // Success, or a skipped entry: drop from head and persist the
-        // shorter queue, if the head is still our merge. executeMerge drops
-        // the head itself when it refuses a crossed merge, skips an entry
-        // holding a held source or drops one with a source that had messages
-        // and has none left in the view, and a merge that took up another
-        // instance's state (parentedMergeSources) has replaced the queue with
-        // the store's while it ran: dequeuing again would drop the next entry.
-        if (this.mergeQueue[0] === merge) {
-          this.dequeueMerge();
-        }
+        // The entry may have moved during reconciliation, or executeMerge
+        // may already have discarded it or reloaded the whole branch mirror.
+        if (this.mergeQueue[0] === merge) this.dequeueMerge();
+        else if (this.mergeQueue.includes(merge)) this.removeMerge(merge);
         this.mergeFailureOrder.delete(mergeFailureKey(merge));
         // Only a written merge is a landing. A skip before the call (a stale
         // entry, a missing source, a crossed merge refused) made no call, so
@@ -9262,8 +10430,11 @@ export class AutobiographicalStrategy implements ResettableStrategy {
           // before the queued L1s, where it did (#415).
           this.diag.warn(
             `[autobiographical] L${merge.level} merge landed over ${merge.sourceIds.length} summaries` +
+              (mergeFallbackModel ? `, written by the fallback model ${mergeFallbackModel}` : '') +
               (mergeTurn ? `, ahead of queued L1 work (${mergeTurn})` : ''),
           );
+          if (merge.refusedRun !== undefined) this.sweepPaidOffMergeQuarantine();
+          if (mergeModel === this.config.compressionModel) this.queueRefusedRetry(ctx, true);
         }
       } catch (error) {
         // Withdrawn by the host, or its call cancelled by the host: no
@@ -9275,13 +10446,10 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         // not a crash. Anything else (429, network, timeout) keeps the
         // pre-existing semantics: rethrow, entry stays queued, next tick
         // retries with no attempt accounting.
-        if (error instanceof MergeDiscard) {
-          // A hold placed on the span during the call keeps its answer out,
-          // and a removal of a message the request carries keeps the request,
-          // or its retry without reasoning, from going out: no pause, nothing
-          // counted. The entry stays queued (the next tick waits on the hold,
-          // or builds the request again without the message), and its run
-          // ends, since that request won't be sent again.
+        if (error instanceof MergeHoldDiscard) {
+          // A new hold keeps the result or the retry out. No pause or
+          // attempt is recorded, and the entry waits at the head for
+          // release. End any failure run on the now-held request.
           if (!this.isCompressionBranchCurrent(sourceBranch)) return;
           this.mergeFailureOrder.delete(mergeFailureKey(merge));
           this.mergeFailureRuns.delete(mergeFailureKey(merge));
@@ -9306,6 +10474,24 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         // errorType, not on the membrane's retryable flag: everything else
         // (429, network, timeout, credentials, quota) pauses the lane.
         const membraneType = (error as { type?: unknown; retryable?: unknown }) ?? {};
+        // A provider's policy block of the model the merge was sent to: a
+        // refusal of category cyber, which moves the entry to the fallback
+        // model or quarantines it (recordMergeRejection).
+        if (isCompressionPolicyBlock(error)) {
+          if (!this.isCompressionBranchCurrent(sourceBranch)) return;
+          this.mergeFailureOrder.delete(mergeFailureKey(merge));
+          const rejection = new MergeDispositionRejection(
+            merge.level,
+            'refusal',
+            sha256Json({ level: merge.level, sourceIds: merge.sourceIds, transport: 'cyber_policy', model: mergeModel ?? null }),
+            undefined,
+            'cyber_policy',
+          );
+          rejection.refusalCategory = 'cyber';
+          if ((error as { notSent?: unknown }).notSent === true) rejection.notSent = true;
+          this.recordMergeRejection(merge, rejection);
+          return;
+        }
         const failureKind = compressionFailureKind(error);
         // Only a request-attributable rejection is evidence about this merge
         // request. A non-retryable failure that is not (spent quota,
@@ -9342,6 +10528,31 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         // interrupt, the run is decided before any pause: the failure that
         // decides it is the merge's own, not the lane's, so it pauses nothing.
         if (failureKind === 'transient') {
+          // The fallback-model rung doesn't wait out a long hold of its model
+          // (fallbackModelHeldUntil): its attempt is rejected as one its
+          // failures decided, which quarantines the group as the fallback
+          // model's refusal does. Nothing is thrown and the lane isn't paused.
+          const heldUntil = mergeFallbackModel !== undefined && this.isCompressionBranchCurrent(sourceBranch)
+            ? this.fallbackModelHeldUntil(error)
+            : undefined;
+          if (heldUntil !== undefined) {
+            const failureClass = compressionFailureClass(error);
+            this.diag.warn(
+              `[autobiographical] fallback model ${mergeFallbackModel} is held ${heldUntilText(heldUntil)}: its rung is skipped for ` +
+                `the L${merge.level} merge of ${merge.sourceIds.length} summaries, which goes on as after its refusal (no pause)`,
+            );
+            this.mergeFailureOrder.delete(mergeFailureKey(merge));
+            const rejection = new MergeDispositionRejection(
+              merge.level,
+              'provider_error',
+              sha256Json({ level: merge.level, sourceIds: merge.sourceIds, transport: `persistent-${failureClass}` }),
+              undefined,
+              `persistent-${failureClass}`,
+            );
+            rejection.fallbackHeld = true;
+            this.recordMergeRejection(merge, rejection);
+            return;
+          }
           if (!isAdmissionDeferral(error) && this.isCompressionBranchCurrent(sourceBranch)) {
             const failureClass = compressionFailureClass(error);
             const dispatched = (error !== null && typeof error === 'object' ? dispatchedCompressionModel.get(error) : undefined) ?? mergeModel;
@@ -9370,6 +10581,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
             if (this.mergeQueue[0] === merge && this.mergeQueue.length > 1) {
               this.mergeQueue.shift();
               this.mergeQueue.push(merge);
+              this.rotatedMergeQueues.add(this.mergeQueue);
             }
           }
           this.pauseCompressionLane(
@@ -9442,12 +10654,12 @@ export class AutobiographicalStrategy implements ResettableStrategy {
           `${tookUpStore ? ' of another instance sharing the store' : ''} ` +
           `(${droppedSince.map((source) => source.id).join(', ')}); ${outcome}`,
       );
-      if (tookUpStore) this.rechunk(ctx.messageStore);
+      if (tookUpStore) this.rebuildChunks(ctx.messageStore);
       return true;
     }
     const leafRowsSince = this.leafRowsOf(sources);
     const outSince = this.rowsOutOfWindow(leafRowsSince, ctx);
-    const movedSince = this.rowsMovedInWindow(leafRowsSince, ctx, leafOrdinals).filter((id) => !outSince.includes(id));
+    const movedSince = this.mergeRowsMovedInWindow(sources, leafRowsSince, ctx, leafOrdinals).filter((id) => !outSince.includes(id));
     if (outSince.length > 0 || movedSince.length > 0) {
       this.diag.warn(
         `executeMerge: row(s) [${[...outSince, ...movedSince].join(', ')}] under its sources left the window while the L${targetLevel} ` +
@@ -9542,7 +10754,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     const _t0 = _diag ? Date.now() : 0;
     if (opts?.dryRun !== true) {
       this.letGoOfRowsLeftUnheard(this.hostContext, 'select');
-      this.rechunk(store);
+      this.rebuildChunks(store);
       if (_diag) this.diag.error(`[cm-cache] select: rebuildChunks ${Date.now() - _t0}ms`);
       // The cache-marker baseline is the last request this strategy returned.
       // A select refused after it placed its markers (assertMiddleCoverage,
@@ -9574,8 +10786,9 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       this.reportCeilingHits();
       return entries;
     }
-    // A dry run commits nothing, and that includes what a select leaves for
-    // the next one and for observers: the cache-marker baseline the next
+    // A dry run does not commit layout or compression work. Dry floor warning
+    // keys persist in their own lane (noteFloorFailure). What we restore for
+    // subsequent selects and observers includes the cache-marker baseline the next
     // compile measures its stable prefix against, the transition status
     // (getHotContextSettings), the render stats (getRenderStats, with its
     // plan-vs-actual), calibration's estimate, arming, store view, load and
@@ -9601,15 +10814,16 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     // queue's generation: a call in flight must not read the dry rebuild as
     // one that re-queued its chunk (requeuePendingChunk).
     const restore = this.saveDryRunState(store);
+    const dryBefore = this._dryRunSelect;
     this._dryRunSelect = true;
     this.thinkingBound = opts?.thinkingBinding?.binds === true;
     this.selectPricing = pricing;
     try {
-      this.rechunk(store);
+      this.rebuildChunks(store);
       if (_diag) this.diag.error(`[cm-cache] select: rebuildChunks ${Date.now() - _t0}ms`);
       return this.withToolPruning(store, () => this.selectPath(store, budget, opts));
     } finally {
-      this._dryRunSelect = false;
+      this._dryRunSelect = dryBefore;
       if (this._lastRenderStats !== lastRenderStats) this._lastSelectStats = this._lastRenderStats;
       restore();
       this.thinkingBound = false;
@@ -9620,7 +10834,45 @@ export class AutobiographicalStrategy implements ResettableStrategy {
   private selectPricing: SelectPricing | null = null;
 
   private selectPricingOf(opts: SelectOptions | undefined): SelectPricing | null {
-    return opts?.requestOverhead ? { overhead: requestOverheadContent(opts.requestOverhead), injections: opts.messageInjections } : null;
+    if (!opts?.requestOverhead) return null;
+    return {
+      overhead: requestOverheadContent(opts.requestOverhead),
+      injections: opts.messageInjections,
+      ...(opts.requestLimitTokens !== undefined ? { limitTokens: opts.requestLimitTokens } : {}),
+    };
+  }
+
+  /** Call it once the select path has loaded its multiplier. */
+  private boundsUnderRequestLimit(
+    budget: TokenBudget,
+    target: number,
+    bound: number,
+    adaptive: boolean,
+  ): { maxTokens: number; rejectionBudget: number } {
+    const pricing = this.selectPricing;
+    const limit = pricing?.limitTokens;
+    if (pricing === null || limit === undefined) return { maxTokens: target, rejectionBudget: bound };
+    const overhead = this.priceContent(pricing.overhead);
+    const injected = this.priceMessageInjections(pricing.injections);
+    const atCeiling = adaptive && this._calibrationProvisional !== null;
+    const scale = atCeiling ? this._calibration / CALIBRATION_CEILING : 1;
+    const allowance = Math.floor((limit - budget.reserveForResponse) * scale - overhead - injected);
+    if (allowance <= 0) {
+      pricing.limitBound = true;
+      throw noRoomUnderRequestLimit({
+        limit,
+        reserve: budget.reserveForResponse,
+        overhead: Math.ceil(overhead / scale),
+        injected: Math.ceil(injected / scale),
+        allowance,
+        ...(atCeiling ? { ceiling: CALIBRATION_CEILING } : {}),
+      });
+    }
+    pricing.allowance = allowance;
+    const room = allowance - (pricing.stubReserve ?? 0);
+    if (room < target || room < bound) pricing.allowanceTokens = room;
+    if (room < bound) pricing.limitBound = true;
+    return { maxTokens: Math.min(target, room), rejectionBudget: Math.min(bound, room) };
   }
 
   private selectPath(store: MessageStoreView, budget: TokenBudget, opts?: SelectOptions): ContextEntry[] {
@@ -9629,25 +10881,59 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     // applyImageStripping.
     const dryRun = opts?.dryRun === true;
     if (this.config.adaptiveResolution) {
-      const adaptive = (dry: boolean): ContextEntry[] => this.selectAdaptive(store, budget, dry === dryRun ? opts : { ...opts, dryRun: dry });
+      const mergeView: MergeOfferView = {};
+      const adaptive = (dry: boolean): ContextEntry[] =>
+        this.selectAdaptive(store, budget, dry === dryRun ? opts : { ...opts, dryRun: dry }, mergeView);
       try {
-        return this.selectByWindowRule(store, adaptive, dryRun);
+        return this.withRoomForStubs(() => this.selectByWindowRule(store, adaptive, dryRun));
       } catch (err) {
         // A provisional multiplier above 1 that puts the compile over budget
         // is dropped to 1 and the select runs again: with the refusal
         // standing, no inference would run, so no sample could ever correct
-        // it (#179, the startup wedge). Any other refusal stands.
+        // it (#179, the startup wedge). Any other refusal stands, and so does
+        // one the request limit made (dropProvisionalCalibration).
         if (!(err instanceof OverBudgetError) || !this.dropProvisionalCalibration(err, dryRun)) throw err;
         // The retry answers for the select: a preview the discarded attempt
         // recorded mustn't stand in for a retry that refuses before recording
         // its own (previewContext reads _lastPreview).
         this._lastPreview = undefined;
-        return this.selectByWindowRule(store, adaptive, dryRun);
+        return this.withRoomForStubs(() => this.selectByWindowRule(store, adaptive, dryRun));
+      } finally {
+        // The last solver is retained for timings, not its durable offer view.
+        mergeView.lineage = undefined;
+        mergeView.queue = undefined;
       }
     }
     // selectHierarchical persists and enqueues nothing; what it leaves for
     // observers (render stats) select() restores for a dry run.
-    return this.selectByWindowRule(store, () => this.selectHierarchical(store, budget), dryRun);
+    return this.withRoomForStubs(() => this.selectByWindowRule(store, () => this.selectHierarchical(store, budget), dryRun));
+  }
+
+  private withRoomForStubs(select: () => ContextEntry[]): ContextEntry[] {
+    const pricing = this.selectPricing;
+    if (pricing) {
+      pricing.stubReserve = undefined;
+      pricing.stubTokens = undefined;
+    }
+    try {
+      return select();
+    } catch (err) {
+      const stubs = pricing?.stubTokens;
+      if (!(err instanceof OverBudgetError) || !this.stubRefusals.has(err) || pricing?.allowance === undefined
+        || stubs === undefined || stubs >= pricing.allowance) throw err;
+      const refusedPreview = this._lastPreview;
+      pricing.stubReserve = stubs;
+      pricing.stubTokens = undefined;
+      this._lastPreview = undefined;
+      try {
+        return select();
+      } catch (retryErr) {
+        if (!(retryErr instanceof OverBudgetError || retryErr instanceof UncoveredDropError)
+          || (retryErr instanceof OverBudgetError && this.stubRefusals.has(retryErr))) throw retryErr;
+        this._lastPreview = refusedPreview;
+        throw err;
+      }
+    }
   }
 
   private acrossMode: 'ask' | 'leave' | 'take' = 'take';
@@ -9677,7 +10963,6 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     let failed: string | undefined;
     try {
       probe = run('leave', true);
-      if ((this._lastPreview as PreviewResult | undefined)?.fits === false) failed = 'its plan is over the budget';
     } catch (err) {
       failed = describeFailure(err);
     } finally {
@@ -9776,11 +11061,61 @@ export class AutobiographicalStrategy implements ResettableStrategy {
   }
 
   private summariesNotAcross(across: ReadonlySet<SummaryId>): SummaryEntry[] {
-    if (across.size === 0) return this.summaries;
-    return this.summaries.flatMap((s) => {
+    if (across.size === 0) return this.pastCarries(this.summaries);
+    return this.pastCarries(this.summaries.flatMap((s) => {
       if (across.has(s.id)) return [];
       const parentId = getSummaryParentId(s);
       return [parentId !== undefined && across.has(parentId as SummaryId) ? { ...s, parentId: undefined, mergedInto: undefined } : s];
+    }));
+  }
+
+  /**
+   * The summaries as a select reads them: without the entries that carry a
+   * summary up a level unchanged (`carriedFrom`, see
+   * `carryStrandedSummaries`). Such an entry holds the text of the summary
+   * it carries, so it is no deeper fold of those messages, and a solver that
+   * read it as one would be wrong about it: kv-stable takes a level above a
+   * chunk as proof the chunk can still fold, and lowers every younger,
+   * deeper chunk to re-fold them in order (kv-control.ts, the seeded cut),
+   * and the solvers' cache models key a rendered unit by its summary's id,
+   * so a move between the entry and the summary it carries would count as a
+   * change where no byte changes. So the summary carried stands in the
+   * entry's place: under the entry's own parent (none, until a merge takes
+   * the entry), which lists it where it listed the entry. Until that merge
+   * lands, a select reads the store as it read it before the carry. Once it
+   * has, the summary's lineage skips the levels it was carried through,
+   * which every solver reads past (SummaryTree.ancestorAt). The lists a
+   * host shows an agent read them the same way (searchSummaries,
+   * listSummariesInRange), so no memory is listed twice.
+   *
+   * An entry is read as a carry only while the summary it carries is its one
+   * source (carriesItsSource). One a repair gave a second source keeps its
+   * `carriedFrom` and stands here as a summary of its level over both: left
+   * out, it would take the source the repair gave it out of every summary
+   * above it.
+   */
+  private pastCarries(summaries: SummaryEntry[]): SummaryEntry[] {
+    if (!summaries.some(carriesItsSource)) return summaries;
+    const byId = new Map(summaries.map((s) => [s.id, s] as const));
+    const carrying = (id: string | undefined): SummaryEntry | undefined => {
+      const entry = id === undefined ? undefined : byId.get(id);
+      return entry && carriesItsSource(entry) ? entry : undefined;
+    };
+    return summaries.flatMap((s) => {
+      if (carriesItsSource(s)) return [];
+      // A parent sits above its summary, and a source below the summary that
+      // lists it (the load repair keeps no other), so both walks end.
+      let parent = getSummaryParentId(s);
+      for (let above = carrying(parent); above; above = carrying(parent)) parent = getSummaryParentId(above);
+      let sourceIds = s.sourceIds;
+      if (s.level > 1 && sourceIds.some((id) => carrying(id))) {
+        sourceIds = sourceIds.map((id) => {
+          for (let entry = carrying(id); entry; entry = carrying(id)) id = entry.sourceIds[0]!;
+          return id;
+        });
+      }
+      if (parent === getSummaryParentId(s) && sourceIds === s.sourceIds) return [s];
+      return [{ ...s, parentId: undefined, mergedInto: parent, sourceIds }];
     });
   }
 
@@ -9830,7 +11165,10 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    * their ages decide the state above.
    * - `critical` — the oldest pending chunk has waited > 6h AND there is a
    *                quarantine or a 5+ chunk backlog: the organ is not
-   *                recovering on its own; an operator is needed. Also while
+   *                recovering on its own; an operator is needed. A merge
+   *                record doesn't count for this where its lineage couldn't
+   *                be verified, or where it holds nothing out of merges and
+   *                stays only for what requests leave out. Also while
    *                the load-time audit found crossed ownership, or a merge
    *                group stands in the merge quarantine because merging it
    *                would have minted a crossed node (`topologyRefusals`).
@@ -9903,9 +11241,9 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     /** Summaries with crossed ownership found by the load-time audit (topologyPolicy 'report'). */
     topologyViolations: number | null;
     /** Merge groups standing in the merge quarantine because merging them would have minted
-     *  a crossed node: records whose every source is still present and unparented. Each holds
-     *  `critical` until an operator clears it, its group queues as a valid merge, or a source
-     *  is parented or gone, which the sweep then removes. */
+     *  a crossed node: records whose every source is still present and unmerged.
+     *  A carry is not a merge. Each holds `critical` until an operator clears it,
+     *  its group queues as a valid merge, or a source is merged or gone. */
     topologyRefusals: number | null;
   } {
     const DEGRADED_AFTER_MS = 60 * 60 * 1000;
@@ -9935,6 +11273,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         const age = now - closedAt;
         if (oldestPendingAgeMs === null || age > oldestPendingAgeMs) oldestPendingAgeMs = age;
       }
+      this.refreshMergeQuarantine();
       const mergeQuarantineCount = this.mergeQuarantine.size;
       const ledger = this.compressionQuarantineRecordCount();
       // A refusal counts while its group stands as it was refused, by the
@@ -9943,8 +11282,13 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       // in an audit, which never ticks, and between ticks. Its record still counts as a
       // quarantine until the sweep removes it, as every record does.
       let topologyRefusals = 0;
+      let mergeQuarantinesForEscalation = 0;
+      let position: ReadonlyMap<MessageId, number> | undefined;
       for (const record of this.mergeQuarantine.values()) {
         if (record.lastOutcome === 'topology_violation' && mergeRecordStands(record, (id) => this.summaryById(id))) topologyRefusals++;
+        const leftover = record.refusedAlone === true && !(isMergeAuthorizationRefusal(record.lastOutcome)
+          ? mergeRecordStands(record, (id) => this.summaryById(id)) : this.mergeRecordHolds(record, position ??= this.mergePositionIndex()));
+        if (record.lastOutcome !== 'lineage_unverifiable' && !leftover) mergeQuarantinesForEscalation++;
       }
       const mints = this.summaries
         .map((s) => s.created)
@@ -9961,7 +11305,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         if (
           oldestPendingAgeMs !== null &&
           oldestPendingAgeMs > CRITICAL_AFTER_MS &&
-          (quarantines > 0 || pending.length >= 5)
+          (mergeQuarantinesForEscalation + compressionQuarantines > 0 || pending.length >= 5)
         ) {
           return 'critical';
         }
@@ -10030,21 +11374,29 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    * a run that is neither the newest nor waiting (merge-runs.ts), so the
    * grouping never offers it. Each names the holes beside it (StrandedSummary).
    * A summary no run holds, because its source positions are unresolved or its
-   * span is too wide for its level, is frontier debt, which the merge check
-   * warns about once, and isn't listed. A stray beside a hole may merge once
+   * span is too wide for its level or its lineage is unprovable, is frontier
+   * debt, which the merge check warns about once, and isn't listed. A stray beside a hole may merge once
    * the hole fills: at its own level with what lands there, as an interior
    * pair if nothing else does, or, for a hole below its level, only if what
    * lands there merges up beside it. One that stays, or that has no hole
    * beside it, needs
-   * `repair-topology --mode rebuild` to give it partners. It reads the
+   * `repair-topology --mode rebuild` to give it partners, unless
+   * `carryStrandedSummaries` is set and a higher summary stands beside it:
+   * the next merge check carries that one up a level, so it isn't listed
+   * (`previewCarries` lists it). That is read from the store as it stands,
+   * one pass: a stray the check reaches only after it has carried another
+   * (one beside a lower stray that is carried up to it, or beside a wide
+   * summary) is still listed until that check has run, and `previewCarries`
+   * follows every step. It reads the
    * compression quarantine ledger afresh to name the quarantined chunks a
    * stray stands beside.
    *
    * Its cost grows with the store, since it places every message, where
-   * getCompressionDebt places none: read it when the list is wanted, such as
-   * in an audit, rather than on every request. When the ledger can't be
-   * read, or no store is open, or the list itself fails, `summaries` and
-   * `tokens` are null and `error` says why. Never throws.
+   * getCompressionDebt places none unless a merge refused alone is on
+   * record: read it when the list is wanted, such as in an audit, rather
+   * than on every request. When the ledger can't be read, or no store is
+   * open, or the list itself fails, `summaries` and `tokens` are null and
+   * `error` says why. Never throws.
    */
   getStrandedSummaries(): { summaries: StrandedSummary[]; tokens: number } | { summaries: null; tokens: null; error: string } {
     let quarantined: ReadonlyMap<string, ActiveCompressionQuarantine>;
@@ -10065,17 +11417,61 @@ export class AutobiographicalStrategy implements ResettableStrategy {
   private strandedSummaries(quarantined: ReadonlyMap<string, ActiveCompressionQuarantine>): StrandedSummary[] {
     const order = this.mergePositionIndex();
     const byId = new Map(this.summaries.map((s) => [s.id, s] as const));
-    const held = this.mergeHeldSourceIds(order);
+    const view: MergeOfferView = {};
+    const input = this.holdUnprovenMergeSources(
+      this.mergeRunsInput(order), this.summaries.filter((s) => !getSummaryParentId(s)),
+      { stored: this.readMergeLineage(view) },
+    );
     const queued = new Set<string>();
-    for (const m of this.mergeQueue) if (queuedMergeRuns(m, byId, getSummaryParentId, order, held)) for (const id of m.sourceIds) queued.add(id);
-    const input = { ...this.mergeRunsInput(order), queued, planning: false };
+    for (const m of this.mergeQueue) {
+      if (queuedMergeRuns(m, byId, getSummaryParentId, order, input.held) &&
+          !this.liveMergeProblem(m.level, m.sourceIds.map((id) => byId.get(id)!), undefined, true, view)) {
+        for (const id of m.sourceIds) queued.add(id);
+      }
+    }
+    input.queued = queued;
+    input.planning = false;
     let top = 2;
     if (this.config.speculativeProduction) for (const s of this.summaries) top = Math.max(top, s.level ?? 1);
+    const byLevel = mergeRunsByLevel(input, top);
     const strays: Array<{ s: SummaryEntry; first: number; last: number }> = [];
-    for (const { runs } of mergeRunsByLevel(input, top).values()) strays.push(...strandedIn(runs));
+    for (const { runs } of byLevel.values()) strays.push(...strandedIn(runs));
     if (strays.length === 0) return [];
 
-    const holes: Array<{ first: number; last: number; level: number; beside: Pick<StrandedSummary['beside'][number], 'kind' | 'id'> }> = [];
+    const holes = this.mergeHoles(order, input.held, quarantined);
+    // A stray the carry rule takes at the next merge check is not stranded:
+    // at the levels that check carries from, below the highest it reads.
+    const carried = new Set<string>();
+    if (this.config.carryStrandedSummaries) {
+      for (const [level, found] of byLevel) {
+        if (level >= top) continue;
+        for (const { s } of carriesAtLevel(input, level, holes, (x) => this.ownedLeafRows(x), found)) carried.add(s.id);
+      }
+    }
+    const ends = frontierEnds(input);
+    const out: StrandedSummary[] = [];
+    for (const { s, first, last } of strays) {
+      if (carried.has(s.id)) continue;
+      const level = s.level ?? 1;
+      const beside = holesBeside(ends, holes, level, first, last).map(({ hole, side }) => ({ ...hole.beside, side, level: hole.level }));
+      out.push({ id: s.id, level, tokens: s.tokens ?? 0, beside });
+    }
+    return out;
+  }
+
+  /**
+   * The holes in the frontier that held-up work could still fill, each with
+   * what holds it up (StrandedSummary's `beside`): the messages of a chunk
+   * the compression quarantine holds (level 0), and each unparented summary
+   * held out of merges, as an operator hold and as the source of each
+   * quarantined merge that holds it.
+   */
+  private mergeHoles(
+    order: ReadonlyMap<MessageId, number>,
+    heldIds: ReadonlySet<string>,
+    quarantined: ReadonlyMap<string, ActiveCompressionQuarantine>,
+  ): Array<RunHole & { beside: Pick<StrandedSummary['beside'][number], 'kind' | 'id'> }> {
+    const holes: Array<RunHole & { beside: Pick<StrandedSummary['beside'][number], 'kind' | 'id'> }> = [];
     if (quarantined.size > 0) {
       const byHash = new Map(this.chunks.filter((chunk) => !chunk.compressed)
         .map((chunk) => [sha256Json(chunk.messages.map((message) => message.id)), chunk] as const));
@@ -10095,7 +11491,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     }
     const operatorHeld = new Set(this.config.mergeHoldSummaryIds ?? []);
     const holding = [...this.mergeQuarantine.values()].filter((record) => this.mergeRecordHolds(record, order));
-    for (const id of input.held) {
+    for (const id of heldIds) {
       const held = this.summaryById(id);
       if (!held || getSummaryParentId(held) || typeof held.level !== 'number') continue;
       const at = placeOf(held, order);
@@ -10105,33 +11501,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         if (record.sourceIds.includes(id)) holes.push({ first: at[0], last: at[1], level: held.level, beside: { kind: 'merge-quarantine', id: record.key } });
       }
     }
-    const from = new Map<number, { to: number; level: number }>();
-    const to = new Map<number, { from: number; level: number }>();
-    for (const s of this.summaries) {
-      if (getSummaryParentId(s)) continue;
-      const at = placeOf(s, order);
-      if (!at) continue;
-      const level = typeof s.level === 'number' ? s.level : Number.POSITIVE_INFINITY;
-      from.set(at[0], { to: at[1], level });
-      to.set(at[1], { from: at[0], level });
-    }
-    const out: StrandedSummary[] = [];
-    for (const { s, first, last } of strays) {
-      const level = s.level ?? 1;
-      const walk = (start: number, step: 1 | -1): StrandedSummary['beside'] => {
-        let at = start;
-        for (;;) {
-          const here = holes.filter((h) => h.level <= level && h.first <= at && at <= h.last);
-          if (here.length > 0) return here.map((h) => ({ ...h.beside, side: step === 1 ? 'after' : 'before', level: h.level }));
-          const lower = step === 1 ? from.get(at) : to.get(at);
-          if (!lower || lower.level >= level) return [];
-          at = (step === 1 ? (lower as { to: number }).to : (lower as { from: number }).from) + step;
-        }
-      };
-      const beside = [...walk(first - 1, -1), ...walk(last + 1, 1)];
-      out.push({ id: s.id, level, tokens: s.tokens ?? 0, beside });
-    }
-    return out;
+    return holes;
   }
 
   /** Logs a debt report that couldn't read something, once: when one first fails,
@@ -10545,8 +11915,10 @@ export class AutobiographicalStrategy implements ResettableStrategy {
   private _plannedMeta: { budgetMet: boolean; exhausted: boolean; moves: number; solver: string } | null = null;
   /** This select's floor and the budget its plan check refuses above (#415). */
   private _plannedFloor: { floorTokens: number; hardBudget: number } | null = null;
-  /** The cause of the last floor computation that failed, while it keeps failing (floorTokens). */
-  private floorFailure: string | undefined;
+  /** Bounded, insertion-ordered keys for live floor warnings. Cleared by recovery. */
+  private floorFailures = new Set<string>();
+  /** Independent keys for dry floor warnings, with the same bound and reset policy. */
+  private dryFloorFailures = new Set<string>();
   /** `performance.now()` at the top of the current `select()`; rsEnd() stamps
    *  the base `select()`'s elapsed time on the plan-vs-actual line from it. */
   private _selectStartedAt = 0;
@@ -10614,6 +11986,11 @@ export class AutobiographicalStrategy implements ResettableStrategy {
 
   /** Commit the accumulated stats as the last-render snapshot, and return
    *  it; null when this pass recorded none. */
+  private rsTokens(r: RenderStats): number {
+    const s = r.summaries;
+    return r.head.tokens + r.tail.tokens + r.middleRaw.tokens + s.l1.tokens + s.l2.tokens + s.l3.tokens;
+  }
+
   protected rsEnd(): RenderStats | null {
     const r = this._rs;
     if (!r) return null;
@@ -10625,9 +12002,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     const summaryMsgs = (s.l1.count + s.l2.count + s.l3.count) * 2; // Q/A pair each
     r.total = {
       messages: r.head.messages + r.tail.messages + r.middleRaw.messages + summaryMsgs,
-      tokens:
-        r.head.tokens + r.tail.tokens + r.middleRaw.tokens +
-        s.l1.tokens + s.l2.tokens + s.l3.tokens,
+      tokens: this.rsTokens(r),
     };
     // Planner vs emitter reconciliation. `planned` is what the picker
     // projected after folding; `actual` is what the emitter committed. They
@@ -10655,6 +12030,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       const solveMs = kt ? Math.round(kt.forestMs + kt.baseSolveMs + kt.demandMs) : undefined;
       // What the label ceiling stopped in that solve (#252).
       const ceiling = ceilingMark(kt?.ceiling);
+      // What a change of layout was priced at in dropped thinking (kv-unified's thinkingLambda).
+      const changePenalty = m?.solver === 'kv-unified' ? Math.round(this.kvUnifiedChangePenalty) : 0;
       const messages = this._selectMessages;
       // Dry runs and previews log the line too, and skip work a live compile
       // does, so a journal reader must be able to drop them.
@@ -10671,6 +12048,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         compileMs,
         ...(solveMs !== undefined ? { solveMs } : {}),
         ...(ceiling ? { ceiling } : {}),
+        ...(changePenalty > 0 ? { changePenalty } : {}),
         ...(dryRun ? { dryRun: true as const } : {}),
         ...(this._lastFoldDiff ? { foldDiff: this._lastFoldDiff } : {}),
         ...(floor ? { floorTokens: floor.floorTokens, hardBudget: floor.hardBudget, queuedReliefTokens: queuedRelief } : {}),
@@ -10684,6 +12062,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         ` moves=${m?.moves} solver=${m?.solver} messages=${messages} compileMs=${compileMs}` +
         (solveMs !== undefined ? ` solveMs=${solveMs}` : '') +
         (ceiling ? ` ceiling=${ceiling}` : '') +
+        (changePenalty > 0 ? ` changePenalty=${changePenalty}` : '') +
         (floor ? ` floor=${floor.floorTokens} hardBudget=${floor.hardBudget} queuedRelief=${queuedRelief}` : '') +
         (dryRun ? ' dryRun=true' : '');
       if (loud) this.diag.warn(`${line} — emitter overran the plan; the overrun is paid by the recent window`);
@@ -10701,6 +12080,9 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       r.request = {
         overheadTokens: this.priceContent(pricing.overhead),
         injectedTokens: this.priceMessageInjections(pricing.injections),
+        ...(pricing.limitTokens !== undefined ? { limitTokens: pricing.limitTokens } : {}),
+        ...(pricing.allowanceTokens !== undefined ? { allowanceTokens: pricing.allowanceTokens } : {}),
+        ...(pricing.stubTokens !== undefined ? { stubTokens: pricing.stubTokens } : {}),
       };
     }
     this._lastRenderStats = r;
@@ -10930,10 +12312,69 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     // The chunk's request needs the host's tool definitions, which it hasn't
     // declared: no call was made.
     onToolsDeferred?: () => void,
-    // A message one of its requests carries left the store or the view, and
-    // the work was discarded before that request went. tick rebuilds the
-    // chunks.
-    onCarriedMessageLeft?: () => void,
+  ): Promise<void> {
+    const callbacks = [onQuarantineSkip, onRequestStopped, onJoinedWorkDiscarded, onToolsDeferred] as const;
+    try {
+      await this.compressChunkOnce(chunk, ctx, ...callbacks);
+    } catch (error) {
+      if (!(error instanceof CompressionModelBlocked)) throw error;
+      // A provider blocked the chunk for the compression model, and the
+      // block is recorded: this run takes the chunk to compressionFallbackModel,
+      // on the whole ladder. A block there is no reason to run again. A
+      // waiter that joined the blocked call is settled by this run: with its
+      // failure, or, where it returns, as work discarded, so a waiter that
+      // finds no L1 hands its chunk back to its tick (the run's family, on
+      // the fallback model, is not the one the waiter would find quarantined).
+      try {
+        // A branch switch or reinitialization since the block discards the
+        // chunk's work, as it does the blocked run's: no rerun. The check
+        // reads the store, and can throw: inside this try, so a waiter is
+        // settled with that failure too.
+        if (!this.isCompressionBranchCurrent(error.sourceBranch)) {
+          this.logCompressionBranchDiscard(error.sourceBranch, 'before_fallback_rerun', error.record);
+          error.settleJoined?.({ discarded: true });
+          return;
+        }
+        await this.compressChunkOnce(chunk, ctx, ...callbacks);
+      } catch (rerunError) {
+        const failed = { error: rerunError, membrane: ctx.membrane };
+        error.settleJoined?.(failed);
+        // A second block (its record not kept) runs no third time: its waiters settle too.
+        if (rerunError instanceof CompressionModelBlocked) rerunError.settleJoined?.(failed);
+        throw rerunError;
+      }
+      error.settleJoined?.({ discarded: true });
+    }
+  }
+
+  /**
+   * The model an L1 of a chunk is asked of: the compression model, or
+   * compressionFallbackModel where a provider blocked the chunk for the
+   * compression model (isCompressionPolicyBlock) and not for the fallback.
+   */
+  private chunkCompressionModel(blockedModels: ReadonlySet<string>): string {
+    const own = this.requireCompressionModel();
+    const fallback = this.config.compressionFallbackModel;
+    return blockedModels.has(own) && fallback && fallback !== own && !blockedModels.has(fallback) ? fallback : own;
+  }
+
+  /** The models a provider blocked the chunk for, as its families' progress remembers them. */
+  private blockedChunkModels(chunkSourceHash: string): Set<string> {
+    const blocked = new Set<string>();
+    for (const entry of this.readCompressionFamilyProgress().values()) {
+      if (entry.chunkSourceHash !== chunkSourceHash || !Array.isArray(entry.blockedModels)) continue;
+      for (const model of entry.blockedModels) if (typeof model === 'string') blocked.add(model);
+    }
+    return blocked;
+  }
+
+  private async compressChunkOnce(
+    chunk: Chunk,
+    ctx: StrategyContext,
+    onQuarantineSkip?: () => void,
+    onRequestStopped?: () => void,
+    onJoinedWorkDiscarded?: () => void,
+    onToolsDeferred?: () => void,
   ): Promise<void> {
     const sourceBranch = this.requireLoadedBranch('compressChunkHierarchical');
     phaseChannel.report('compress-chunk'); // liveness-watchdog phase
@@ -10962,6 +12403,12 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     // written, no call is made, and the instance takes it up
     // (takeUpSpanLetGoElsewhere).
     if (this.takeUpSpanLetGoElsewhere(chunk, recordSources, ctx, spanOrdinals, `not compressing chunk ${chunk.recordId ?? `#${chunk.index}`}`, 'before its compression began')) return;
+    // In legacy mode the strategy isn't told of a removal, so a chunk can still
+    // hold the message: chunk again over what the store holds.
+    if (chunk.messages.some((m) => ctx.messageStore.get(m.id) === null)) {
+      this.rebuildChunks(ctx.messageStore);
+      return;
+    }
 
     // ---- Duplicate-formation guards (layered) ----
     // Merged from two independent fixes for the same disease:
@@ -10981,7 +12428,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       // The span is covered: its ladder progress and quarantine debt are paid
       // off, as at a mint (the paid-off sweep judges by the persisted mark,
       // which a store without chunk persistence doesn't keep).
-      await this.clearQuarantineForCompressedChunk(chunk);
+      await this.clearQuarantineForCompressedChunk(chunk, sourceBranch);
       return;
     }
 
@@ -11012,7 +12459,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         `is fully covered by existing L1s under different boundaries — dropped, not re-compressed.`,
       );
       chunk.compressed = true;
-      await this.clearQuarantineForCompressedChunk(chunk);
+      await this.clearQuarantineForCompressedChunk(chunk, sourceBranch);
       return;
     }
 
@@ -11080,7 +12527,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       this._compressionCount++;
       // The span is covered, so its progress and quarantine debt are paid
       // off. A stub made no call, so it is no landing (noteCompressionLanded).
-      await this.clearQuarantineForCompressedChunk(chunk);
+      await this.clearQuarantineForCompressedChunk(chunk, sourceBranch);
       logCompressionCall({
         operation: 'compress_l1',
         system: null,
@@ -11137,9 +12584,10 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     //   2. Prior summaries — narrativized as CM-asks / agent-recalls
     //      pairs, in source order. The unmerged frontier of the
     //      summary forest: any summary that has not yet been merged
-    //      into a higher level. After merges run, the L_{k+1} replaces
-    //      its L_k children — using the children plus their parent
-    //      doubles the prompt size unboundedly.
+    //      into a higher level or left out (requestExclusions). After
+    //      merges run, the L_{k+1} replaces its L_k children — using
+    //      the children plus their parent doubles the prompt size
+    //      unboundedly.
     //   3. Raw middle — messages between head and chunk not covered by
     //      any summary or held by the compression quarantine (usually
     //      empty).
@@ -11162,8 +12610,11 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       allMessages.map((message, index) => [message.id, index]),
     );
     const chunkFirstId = chunk.messages[0]?.id;
-    // A chunk holding a message that has left is rebuilt before its request (#321).
-    const chunkStartIdx = chunkFirstId === undefined ? -1 : (messageOrder.get(chunkFirstId) ?? -1);
+    // The chunk's start is its first message still in the store: a host can
+    // remove a stored message (agent-framework's Discord module does, on a
+    // delete) while the chunk holding it waits in the queue. -1 only when
+    // none of its messages is left (startInStore).
+    const chunkStartIdx = this.startInStore(chunk.messages.map((m) => m.id), messageOrder);
     // The head as of the chunk (headAsOf): after a head-window reset, history
     // from before it is given the head it followed, not the new topic's, which
     // came after it. Clipped at a hold there, as before.
@@ -11217,7 +12668,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     // stay declared (reasoning_extraction guard). L1 only; merge/transition
     // paths do not consult this flag.
     const sourceOnly = this.config.compressionSourceOnly === true;
-    const quarantinedIds = this.quarantinedMessageIds(this.quarantinedChunkSources());
+    const { messageIds: quarantinedIds, summaryIds: heldSummaryIds } = this.requestExclusions(this.quarantinedChunkSources());
 
     // History before the chunk, laid out for the messages that pins keep raw.
     const layoutHistory = (forceRawMessageIds: ReadonlySet<MessageId>) => {
@@ -11244,30 +12695,31 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       // summary starts is summaryStartInStore's rule, the one
       // a merge's prior recall set uses: a summary whose first message a host
       // removed starts at its first message still there, and one with none
-      // left isn't recalled. A chunk whose first message has left
-      // (chunkStartIdx -1) recalls none.
+      // left isn't recalled. A chunk with no message left (chunkStartIdx -1)
+      // recalls none.
       const summariesById = new Map<string, SummaryEntry>();
       for (const s of this.summaries) summariesById.set(s.id, s);
       const startOf = new Map<string, number>();
       for (const s of frontier) startOf.set(s.id, this.summaryStartInStore(s, messageOrder, summariesById));
-      const priorSummaries = frontier
+      const summariesBefore = frontier
         .filter((s) => { const at = startOf.get(s.id)!; return at >= 0 && at < chunkStartIdx; })
         .sort((a, b) => startOf.get(a.id)! - startOf.get(b.id)! || a.sourceRange.first.localeCompare(b.sourceRange.first));
+      const priorSummaries = summariesBefore.filter((s) => !heldSummaryIds.has(s.id));
 
       // Raw messages before the chunk outside the head window, by position.
       // From the head window's end on, any message no summary represents yet
       // and the compression quarantine doesn't hold (the raw middle: usually
       // empty in adaptive-resolution mode, since chunking proceeds
       // contiguously and summaries cover everything up to the chunk being
-      // processed). Before it, only what pins keep raw and the quarantine
-      // doesn't hold: the chunks a pin opened, and pinned messages no recall
-      // pair represents.
+      // processed). Before it, only what pins keep raw and neither quarantine
+      // holds (requestExclusions): the chunks a pin opened, and pinned
+      // messages no recall pair represents.
       // Same one-to-one rule as the head: coverage is judged against
       // `priorSummaryMessageIds`.
       //
       // The raw that pins add to this prompt (`pinnedRaw`) is what recalling
-      // their summaries would take out: the messages of opened chunks the
-      // quarantine doesn't hold, wherever they render, and pinned messages
+      // their summaries would take out: the messages of opened chunks
+      // neither quarantine holds, wherever they render, and pinned messages
       // before the head window, which no prompt showed before. It's spent
       // from the recall budget before any recall pair. A pinned message from
       // the head window on that no summary covers was never chunked, since
@@ -11298,7 +12750,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
           rawMiddle.push({ position: i, message: m });
         }
       }
-      return { priorSummaries, startOf, priorSummaryMessageIds, rawMiddle, pinnedRaw, pinnedRawTokens };
+      const excludedSummaryIds = summariesBefore.filter((s) => heldSummaryIds.has(s.id)).map((s) => s.id);
+      return { priorSummaries, excludedSummaryIds, startOf, priorSummaryMessageIds, rawMiddle, pinnedRaw, pinnedRawTokens };
     };
 
     // When the chunk is a portion of a substantially larger sharded message
@@ -11373,13 +12826,13 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       for (let i = headStartIdx; !sourceOnly && i < headEndIdx && i < allMessages.length; i++) {
         const m = allMessages[i];
         if (priorSummaryMessageIds.has(m.id)) {
-          headCoveredSkipped++;
+          if (!quarantinedIds.has(m.id)) headCoveredSkipped++;
           continue;
         }
         if (quarantinedIds.has(m.id)) continue;
         const content = compressionInputContent(m.content);
-        llmMessages.push({ participant: m.participant, content });
         offered.push({ id: m.id, content });
+        llmMessages.push({ participant: m.participant, content });
       }
 
       // ---- 2. Prior recall pairs (budget-capped, above) and the raw middle ----
@@ -11403,8 +12856,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       for (const { summary: s, message: m } of middle) {
         if (m) {
           const content = compressionInputContent(m.content);
-          llmMessages.push({ participant: m.participant, content });
           offered.push({ id: m.id, content });
+          llmMessages.push({ participant: m.participant, content });
           continue;
         }
         llmMessages.push({
@@ -11430,16 +12883,22 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       // Structural start of the exact source-only shape. Never recover this by
       // searching text: the target itself may quote the marker.
       const sourceOnlyStartIndex = llmMessages.length;
+      const opening = this.getCompressionOpening();
+      // Custom: an explicitly configured opening slot, whatever its text (even
+      // the built-in marker's), as the surgery script judges it, or a
+      // getCompressionOpening override returning other text.
+      const customOpening = opening !== COMPRESSION_MARKER
+        || hasCompressionTemplate(this.config.compressionInstructions, 'opening');
       llmMessages.push({
         participant: 'Context Manager',
-        content: [{ type: 'text', text: COMPRESSION_MARKER }],
+        content: [{ type: 'text', text: opening }],
       });
 
       // ---- 5. Chunk messages raw ----
       for (const m of chunk.messages) {
         const content = compressionInputContent(m.content);
-        llmMessages.push({ participant: m.participant, content });
         offered.push({ id: m.id, content });
+        llmMessages.push({ participant: m.participant, content });
       }
 
       // ---- 6. Instruction (reading-mode aware; worked out above) ----
@@ -11455,7 +12914,16 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       // already-warmed sessions hit this path. See `normalize-tool-messages.ts`.
       // First each recall answer is kept apart from the agent's own raw turn
       // after it (RECALL_RESUME_TEXT), so the collapse below can't join them.
-      const split = splitMixedToolMessages(this.separateRecallAnswers(llmMessages));
+      // Recall pairs are built only before the opening. A custom opening
+      // may itself look like a header, or follow a raw header-shaped turn as
+      // if it were its answer, so with a custom opening a pair counts only
+      // when its answer lies before the opening. The built-in opening is
+      // read as it always was, and without the bound its requests keep
+      // their bytes.
+      const split = splitMixedToolMessages(this.separateRecallAnswers(
+        llmMessages,
+        customOpening ? sourceOnlyStartIndex : llmMessages.length,
+      ));
 
       // Collapse consecutive same-participant messages for API compliance
       const collapsed = this.collapseConsecutiveMessages(split);
@@ -11466,7 +12934,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       // by its tool_result, and any tool_result that doesn't follow a use.
       const cleaned = stripUnpairedToolBlocks(collapsed);
 
-      return { llmMessages, sourceOnlyStartIndex, cleaned, headCoveredSkipped, carried: sentMessageIds(offered, llmMessages) };
+      return { llmMessages, carried: sentMessageIds(offered, llmMessages), sourceOnlyStartIndex, customOpening, cleaned, headCoveredSkipped };
     };
 
     // The store's price of a built request as it is sent: each message with
@@ -11526,11 +12994,15 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         built = assemble(history, recall.kept);
       }
     }
-    const { priorSummaries, pinnedRawTokens } = history;
+    const { priorSummaries, excludedSummaryIds, pinnedRawTokens } = history;
     const { kept: keptSummaries, keptTokens: recallTokens } = recall;
-    const { llmMessages, sourceOnlyStartIndex, cleaned, headCoveredSkipped, carried } = built;
-    const chunkOffered = chunk.messages.map((m) => ({ id: m.id, content: compressionInputContent(m.content) }));
-    const chunkIds = sentMessageIds(chunkOffered, chunkOffered);
+    const { llmMessages, carried, sourceOnlyStartIndex, customOpening, cleaned, headCoveredSkipped } = built;
+    const carriedOf = (messages: readonly StoredMessage[]): MessageId[] => {
+      const offered = messages.map((m) => ({ id: m.id, content: compressionInputContent(m.content) }));
+      return sentMessageIds(offered, offered);
+    };
+    /** What the requests over the chunk alone carry. */
+    const chunkCarried = carriedOf(chunk.messages);
 
     const sourceOnlyFallbackMessages = this.config.compressionSourceOnlyFallback === true && !sourceOnly
       ? structuredClone(llmMessages.slice(sourceOnlyStartIndex))
@@ -11577,12 +13049,35 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     const mintMessages = cleaned
       .map(m => ({ participant: m.participant, content: stripEmptyTextBlocks(m.content) }))
       .filter(m => m.content.length > 0);
+    // Where the recall pairs end on the wire, for the seams and the
+    // recall-curve variants, which find pairs by their text. With a custom
+    // opening that is the first message holding a block from the opening on:
+    // splitting, collapsing and stripping pass blocks through as the same
+    // objects, so this finds the opening wherever normalization put it, and
+    // neither a header-shaped opening nor a source turn quoting a recall pair
+    // is read as one. If no such block is left, no pair is read. With the
+    // built-in opening the whole request is read, as before. Custom is
+    // judged as for the separator above (slot presence or an override).
+    const fromOpening = new Set(llmMessages.slice(sourceOnlyStartIndex).flatMap((m) => m.content));
+    const recallPairsEnd = !customOpening
+      ? mintMessages.length
+      : Math.max(0, mintMessages.findIndex((m) => m.content.some((b) => fromOpening.has(b))));
     const mintSeamed = this.applyMintCacheSeams(
       mintMessages,
       keptSummaries,
       keptSummaries.length < priorSummaries.length,
+      recallPairsEnd,
     );
 
+    // A model a provider blocked the chunk for is not sent it again, as far
+    // as the progress remembers (best-effort): the chunk goes to
+    // compressionFallbackModel, unless that is blocked too. Work an operator
+    // runs (externalWork) sends nothing to a provider, so it reads no block
+    // and runs as it would with none.
+    const blockedModels = this.externalWork
+      ? new Set<string>()
+      : this.blockedChunkModels(sha256Json(chunk.messages.map((message) => message.id)));
+    const model = this.chunkCompressionModel(blockedModels);
     const authoredRequest: NormalizedRequest = {
       // Served FIRST, ahead of the head — the live activation's own layout
       // (system prompt -> head -> middle). Conditionally spread rather than
@@ -11608,7 +13103,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       // must keep its pre-seam shape (canonical hash, quarantine identity).
       ...(mintSeamed ? { cacheTtl: this.config.compressionCacheTtl } : {}),
       config: {
-        model: this.requireCompressionModel(),
+        model,
         maxTokens: outputReserveTokens, // generous, never truncating (above)
       },
       // Declare the agent's live tools. A summarizer request that replays
@@ -11664,9 +13159,9 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       authoredRequest,
       keptSummaries,
       allMessages,
+      recallPairsEnd,
     );
     let fallbackPlan = this.compressionRefusalPlan(request, variants);
-    const model = this.requireCompressionModel();
     let quarantineRecord = this.compressionRefusalQuarantineRecord(
       chunk,
       model,
@@ -11693,7 +13188,9 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     } catch (error) {
       throw new CompressionQuarantineUnreadableError(error);
     }
-    const durableActive = this.durableQuarantineFor(durableQuarantine, quarantineRecord);
+    // Work an operator runs by hand (externalWork) passes a quarantine of its
+    // own family: the text comes from outside, or the request isn't sent.
+    const durableActive = this.externalWork ? undefined : this.durableQuarantineFor(durableQuarantine, quarantineRecord);
     if (durableActive) {
       this.compressionRefusalQuarantine = durableQuarantine;
       if (!this.warnedQuarantineSkips.has(quarantineRecord.chunkSourceHash)) {
@@ -11897,11 +13394,20 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     let logError: string | undefined;
     let logWithdrawn = false;
     let logSummaryId: string | undefined;
+    // Log-only traces: durable outcomes/progress copy named fields, never admission.
     const attemptTraces: CompressionAttemptTrace[] = [];
     let successfulTrace: CompressionAttemptTrace | undefined;
+    // Log-only metadata for the most recent failed runAttempt. A stripped
+    // retry replaces the final request here, without changing rung identity
+    // in durable progress. Reused decisions never consume this snapshot.
+    let failedAttempt: { request: NormalizedRequest; plannedTrace?: Pick<CompressionAttemptTrace, 'requestHash' | 'messageCount' | 'estimatedTokens'>; latencyMs: number;
+      metadata: Pick<CompressionAttemptTrace, 'curveLabel' | 'recallIds' | 'recallLevels' | 'leafCoverageHash' | 'expandedParentId' | 'expandedChildIds'> } | undefined;
+    // Rungs within this chunk are sequential; never attribute through a shared error.
+    let attemptStripped = false;
     let splitMeta: Record<string, unknown> | undefined;
     let inFlightError: unknown;
-    let carriedMessageLeft = false;
+    /** The ladder stopped for a policy block, to run again on the fallback model, which settles the in-flight call. */
+    let blockedRerun: CompressionModelBlocked | undefined;
     /**
      * Accepted attempt requests by their `requestHash`, so the one that
      * authored the summary can be persisted as a preimage once the
@@ -11921,17 +13427,30 @@ export class AutobiographicalStrategy implements ResettableStrategy {
      *  a composite over the parts, not a request). */
     let stitchedFoldRequestHashes: string[] | undefined;
 
+    let carriedLeft = false;
+    /** The request holds messages as they were when it was built: one removed since keeps its next call from going out. */
+    const discardIfRemoved = (carries: readonly MessageId[], phase: string, sentNothing: boolean): void => {
+      const gone = carries.find((id) => ctx.messageStore.get(id) === null);
+      if (gone === undefined) return;
+      carriedLeft = true;
+      this.diag.warn(`[autobiographical] discarding the compression of the chunk from ${chunk.messages[0]?.id ?? '?'}: message ${gone}, which its request carries, left the store or the view (${phase})`);
+      logCompressionCall({ event: 'compression:removed-message-discarded', operation: 'compress_l1', metadata: { phase, message_id: gone } }, this.ns);
+      throw Object.assign(new Error('A message the compression request carries left the store or the view'), { name: 'CompressionBranchDiscard', sentNothing });
+    };
+
     try {
       const runAttempt = async (
         attemptRequest: NormalizedRequest,
-        carries: readonly MessageId[],
         curveLabel: string,
         recallIds: string[],
         recallLevels: number[],
         leafCoverageHash: string,
         expandedParentId?: string,
         expandedChildIds?: string[],
+        carries: readonly MessageId[] = carried,
       ): Promise<unknown> => {
+        failedAttempt = undefined;
+        attemptStripped = false;
         attemptRequest = this.prepareCompressionCandidate(attemptRequest, curveLabel);
         // Each attempt, a ladder's next rung included, checks before it calls
         // the provider: a strategy let go of between two attempts starts no
@@ -11943,23 +13462,18 @@ export class AutobiographicalStrategy implements ResettableStrategy {
             sentNothing: true,
           });
         }
-        const discardIfRemoved = (call: string, sentNothing: boolean): void => {
-          const gone = carries.find((id) => this.hasLeftView(id, ctx.messageStore));
-          if (gone === undefined) return;
-          carriedMessageLeft = true;
-          this.diag.warn(`[autobiographical] discarding the compression of the chunk from ${chunk.messages[0]?.id ?? '?'}: message ${gone}, which its request carries, left the store or the view (${call})`);
-          logCompressionCall({
-            event: 'compression:removed-message-discarded',
-            operation: 'compress_l1',
-            metadata: { phase: call, message_id: gone, quarantine_key: quarantineRecord.key, canonical_request_hash: quarantineRecord.canonicalRequestHash },
-          }, this.ns);
-          throw Object.assign(new Error('A message the compression request carries left the store or the view'), {
-            name: 'CompressionBranchDiscard',
-            sentNothing,
+        discardIfRemoved(carries, `${curveLabel}:before_call`, true);
+        // Not sent: a provider blocked the chunk for this model. The rung is
+        // answered as the block was (ladderStep, the split rung's pieces).
+        const attemptModel = this.compressionRequestModel(attemptRequest);
+        if (attemptModel !== undefined && blockedModels.has(attemptModel)) {
+          const skipped = Object.assign(new Error(`compression model ${attemptModel} is blocked for this chunk (cyber_policy); not sent`), {
+            type: 'safety', providerErrorCode: 'cyber_policy',
           });
-        };
-        discardIfRemoved(`${curveLabel}:before_call`, true);
-        const started = Date.now();
+          noteDispatchedModel(skipped, attemptRequest);
+          throw skipped;
+        }
+        const started = performance.now();
         let response: unknown;
         // The request the transport ACCEPTED, which is the one that authored
         // whatever comes back. It is `attemptRequest` unless the carrier
@@ -11969,6 +13483,29 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         // preimage — keys off this, so a summary's provenance never names a
         // request the model never saw (sol review, 2026-08-24).
         let acceptedRequest = attemptRequest;
+        let attemptHash: string;
+        let plannedTrace: Pick<CompressionAttemptTrace, 'requestHash' | 'messageCount' | 'estimatedTokens'> | undefined;
+        {
+          // Reuse the required carrier-identity serialization for the log-only
+          // snapshot, before hooks can mutate the plan. Retain only scalars.
+          const attemptJson = JSON.stringify(attemptRequest);
+          attemptHash = createHash('sha256').update(attemptJson, 'utf8').digest('hex');
+          if (process.env.CONTEXT_MANAGER_COMPRESSION_LOG) withCompressionLog(() => {
+            plannedTrace = {
+              requestHash: attemptHash,
+              messageCount: attemptRequest.messages.length,
+              estimatedTokens: Math.ceil(attemptJson.length / 4),
+            };
+          }, this.ns, `compression planned-attempt diagnostic failed: rung=${curveLabel} chunk=${quarantineRecord.chunkSourceHash}`);
+        }
+        const noteFailedAttempt = (failedRequest: NormalizedRequest): void => {
+          // Retain the final request reference and the pre-dispatch plan's
+          // scalar snapshot. Never serialize in the provider catch.
+          if (process.env.CONTEXT_MANAGER_COMPRESSION_LOG) withCompressionLog(() => {
+            failedAttempt = { request: failedRequest, plannedTrace, latencyMs: performance.now() - started,
+              metadata: { curveLabel, recallIds, recallLevels, leafCoverageHash, expandedParentId, expandedChildIds } };
+          }, this.ns, `compression attempt diagnostic failed: rung=${curveLabel} chunk=${quarantineRecord.chunkSourceHash}`);
+        };
         // A call's error, when its work lost its branch or strategy
         // generation while the call was out (a detach, a branch move), is
         // discarded as the call's result would be: no rung counts it, a split
@@ -11987,21 +13524,23 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         // is a deterministic answer like any rung's, kept under its own
         // identity: a resumed ladder goes straight to the stripped request.
         const carrierLabel = `${curveLabel}:carrier-rejected`;
-        const attemptHash = sha256Json(attemptRequest);
         const carrierKnownRejected = knownOutcomes.has(`${carrierLabel}\u0000${attemptHash}`) &&
           requestCarriesReasoning(attemptRequest);
+        let providerAnswered = false;
         try {
           if (carrierKnownRejected) {
             throw Object.assign(new Error('carrier rejection known from progress'), { name: 'CompressionKnownCarrierRejection' });
           }
           response = await this.callProvider(ctx.membrane!, attemptRequest);
-          // An answer ends its route's pause, on whatever branch.
+          providerAnswered = true;
+          // Keep main's local resume boundary, including carrier retry and
+          // error-model attribution, without tracing it as a provider failure.
           this.resumeCompressionLane(ctx.membrane!, this.compressionRequestModel(attemptRequest));
         } catch (error) {
           const known = error instanceof Error && error.name === 'CompressionKnownCarrierRejection';
           if (!known) {
+            if (!providerAnswered) noteFailedAttempt(attemptRequest);
             noteDispatchedModel(error, attemptRequest);
-            if (error !== null && typeof error === 'object') dispatchedRequestHash.set(error, attemptHash);
           }
           discardIfStale(error);
           // Degraded mode: the transport rejected the carrier blocks
@@ -12010,13 +13549,19 @@ export class AutobiographicalStrategy implements ResettableStrategy {
           // failure classified as a request-attributable rejection qualifies,
           // which a host's withdrawal never is, whatever it carries: a
           // transient one that merely mentions thinking interrupts the ladder.
+          // A provider's policy block is no carrier rejection, whatever its
+          // message says: the blocked model is not sent the stripped copy.
           if (!known && (
+            isCompressionPolicyBlock(error) ||
             compressionFailureKind(error) !== 'rejection' ||
             !isCarrierTransportRejection(error) ||
             !requestCarriesReasoning(attemptRequest)
           )) {
             throw error;
           }
+          // The carrier call has been classified. Fallback setup/progress
+          // failures are local, not failures of that dispatched request.
+          failedAttempt = undefined;
           if (!known) {
             noteOutcome({
               curveLabel: carrierLabel,
@@ -12025,11 +13570,10 @@ export class AutobiographicalStrategy implements ResettableStrategy {
               errorType: compressionErrorType(error) ?? 'invalid_request',
             });
           }
-          // The rejection answers the request with its carriers, whose
-          // failures ran under the rung's own label: it ends that run, whether
-          // it came now or is reused from progress.
+          // Preserve main's reset boundary: the carrier progress write above
+          // must succeed before this shared local/provider run is ended.
           this.endCompressionFailureRun(runSubject, chunkRunKey(runSubject, curveLabel, false));
-          discardIfRemoved(`${carrierLabel}:before_call`, false);
+          discardIfRemoved(carries, `${carrierLabel}:before_call`, false);
           this.diag.error(
             `[autobiographical] transport rejected reasoning carriers on '${curveLabel}' ` +
               `(${String(error).slice(0, 200)}) — retrying ONCE with text-only recall pairs (degraded mode)`,
@@ -12038,23 +13582,27 @@ export class AutobiographicalStrategy implements ResettableStrategy {
             event: 'compression:carrier-transport-fallback',
             operation: 'compress_l1',
             metadata: { curveLabel, error: String(error).slice(0, 300) },
-          }, this.ns);
+          }, this.ns, quarantineRecord.chunkSourceHash);
           // Stripping removes only blocks and the messages it empties, so the
           // prepared request stays prepared.
+          failedAttempt = undefined;
           acceptedRequest = stripReasoningFromRequest(attemptRequest);
+          attemptStripped = true;
           try {
             response = await this.callProvider(ctx.membrane!, acceptedRequest);
+            // Later local errors are not failures of this settled provider call.
+            attemptStripped = false;
           } catch (retryError) {
+            noteFailedAttempt(acceptedRequest);
             noteDispatchedModel(retryError, acceptedRequest);
-            if (retryError !== null && typeof retryError === 'object') {
-              dispatchedRequestHash.set(retryError, sha256Json(acceptedRequest));
-            }
             throw retryError;
           }
           if (response && typeof response === 'object') countedStripped.add(response);
           this.resumeCompressionLane(ctx.membrane!, this.compressionRequestModel(acceptedRequest));
         }
-        // An answer ends the run of failures of the rung that gave it.
+        failedAttempt = undefined;
+        // As on main, a local resume failure precedes the shared run reset.
+        // Split parts end only their own key, not the enclosing stitch rung.
         this.endCompressionFailureRun(runSubject, chunkRunKey(runSubject, curveLabel, acceptedRequest !== attemptRequest));
         if (!this.isCompressionBranchCurrent(sourceBranch)) {
           this.logCompressionBranchDiscard(sourceBranch, curveLabel, quarantineRecord);
@@ -12078,9 +13626,14 @@ export class AutobiographicalStrategy implements ResettableStrategy {
           refusalCategory: response && typeof response === 'object'
             ? this.refusalCategory(response as NormalizedResponse)
             : undefined,
-          latencyMs: Date.now() - started,
+          latencyMs: performance.now() - started,
           persisted: false,
         };
+        // Nonterminal answers are classified now; end_turn is not success
+        // until extraction below has actually produced usable text.
+        if (CANONICAL_STAGE_LABELS.has(curveLabel) || curveLabel === 'canonical-plain-prose') {
+          if (stopReason !== 'end_turn') trace.outcome = stopReason === 'refusal' ? 'refusal' : 'incomplete';
+        }
         attemptTraces.push(trace);
         attemptRequestsByHash.set(trace.requestHash, acceptedRequest);
         return response;
@@ -12173,7 +13726,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
           plan: quarantineRecord.plan,
           outcomes: familyRecord,
         },
-      }, this.ns);
+      }, this.ns, quarantineRecord.chunkSourceHash);
       /**
        * What either exhaustion exit does once the family's exhaustion is
        * decided: a span a row left while the ledger's lock was awaited is
@@ -12196,7 +13749,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
           this.logCompressionFamilyDropped(chunk, quarantineRecord);
           return;
         }
-        this.forgetCompressionFamilyProgress((entry) => entry.familyKey === quarantineRecord.familyKey);
+        this.forgetCompressionFamilyProgress((entry) => entry.familyKey === quarantineRecord.familyKey, undefined, sourceBranch, true);
         if (exhaustion === 'written') logExhausted();
         onRequestStopped?.();
       };
@@ -12205,9 +13758,39 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         if (!familyOpen()) return;
         this.recordCompressionFamilyProgress(
           sourceBranch, quarantineRecord, progressOutcomes, progressCanonicalInputTokens, progressSourceOnlyInputTokens,
-          chunk.messages.map((message) => message.id),
+          chunk.messages.map((message) => message.id), [...blockedModels],
         );
         progressSeen = true;
+      };
+      /** A provider's policy block was met (or a rung skipped for one): the family's quarantine is of category cyber. */
+      let policyBlocked = blockedModels.has(model);
+      /**
+       * A provider's policy block (isCompressionPolicyBlock) of the model the
+       * request named: kept in the family's progress, so no later attempt
+       * sends the chunk to that model (runAttempt). Where it was this
+       * ladder's model and the fallback model is still open to the chunk,
+       * the ladder stops here and the chunk runs again on the fallback
+       * (CompressionModelBlocked); otherwise the rung is answered as a
+       * refusal, and the ladder goes on without that model.
+       */
+      const noteModelBlocked = (error: unknown): void => {
+        policyBlocked = true;
+        const blockedModel = (error !== null && typeof error === 'object' ? dispatchedCompressionModel.get(error) : undefined) ?? model;
+        if (blockedModels.has(blockedModel)) return;
+        blockedModels.add(blockedModel);
+        // Written whatever the family's state: the block outlasts this ladder.
+        this.recordCompressionFamilyProgress(
+          sourceBranch, quarantineRecord, progressOutcomes, progressCanonicalInputTokens, progressSourceOnlyInputTokens,
+          chunk.messages.map((message) => message.id), [...blockedModels],
+        );
+        progressSeen = true;
+        const next = this.chunkCompressionModel(blockedModels);
+        const rerun = next !== model && !blockedModels.has(next);
+        this.diag.warn(
+          `[autobiographical] L1 compression of chunk ${chunk.index} blocked by provider policy (cyber_policy) for ${blockedModel}: ` +
+            (rerun ? `the chunk goes to compressionFallbackModel ${next}` : 'that model is not sent it again while a family of the chunk records the block (best-effort)'),
+        );
+        if (rerun) throw new CompressionModelBlocked(`chunk ${chunk.index} blocked for ${blockedModel}`, sourceBranch, quarantineRecord);
       };
       /**
        * An answer ends its rung's runs of failures, on both request shapes,
@@ -12230,6 +13813,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         endRungRuns(outcome.curveLabel);
         persistProgress();
       };
+      /** Until when the fallback model is held, where its rung gave up on that hold (Infinity: no end stated). */
+      let fallbackModelHeld: number | undefined;
       /**
        * A failure that is not a rejection says nothing about the request by its
        * kind: keep what the ladder has learned and rethrow (the outer catch
@@ -12248,16 +13833,37 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         error: unknown,
         curveLabel: string,
         requestHash: string,
-        streakHash: string = requestHash,
+        stripped: boolean = false,
       ): CompressionRefusalOutcomeRecord => {
+        // The fallback-model rung doesn't wait out a long hold of its model
+        // (fallbackModelHeldUntil): it ends here with a decided outcome, so
+        // nothing is thrown, the lane isn't paused, and the ladder goes on as
+        // after the fallback model's refusal. ladderStep, the rung's only
+        // caller, has checked that the branch is current.
+        // A ladder a policy block moved to the fallback model (model is not
+        // the compression model) is the fallback's on every rung, so each
+        // rung takes the same check.
+        const onFallback = model !== this.requireCompressionModel();
+        if (curveLabel === 'fallback-model' || (onFallback && this.isCompressionBranchCurrent(sourceBranch))) {
+          fallbackModelHeld = this.fallbackModelHeldUntil(error);
+          if (fallbackModelHeld !== undefined) {
+            if (onFallback) {
+              this.diag.warn(
+                `[autobiographical] fallback model ${model} is held ${heldUntilText(fallbackModelHeld)}: its ${curveLabel} rung is decided for ` +
+                  `chunk ${chunk.index}, which goes on as after its refusal (no pause)`,
+              );
+            }
+            return { curveLabel, requestHash, outcome: 'provider_error', errorType: `persistent-${compressionFailureClass(error)}` };
+          }
+        }
         if (!isNoCallDeferral(error) && this.isCompressionBranchCurrent(sourceBranch)) {
-          // Counted against the request actually dispatched (the stripped one
-          // after a carrier rejection is its own run); the outcome at the
-          // bound is the rung's.
+          // Unsettled stripped provider failures have their own run. Once
+          // the provider answers, later local failures use the unstripped
+          // rung key; the outcome at the bound is always the rung's.
           const failureClass = compressionFailureClass(error);
           const dispatched = (error !== null && typeof error === 'object' ? dispatchedCompressionModel.get(error) : undefined) ?? model;
           const run = nextFailureStreak(
-            this.compressionFailureRuns.get(runSubject)?.run, chunkRunKey(runSubject, curveLabel, streakHash !== requestHash),
+            this.compressionFailureRuns.get(runSubject)?.run, chunkRunKey(runSubject, curveLabel, stripped),
             compressionDomain(ctx.membrane!, dispatched), domainLanded(ctx.membrane!, dispatched),
           );
           // The decision is the rung's outcome, which ends its run (noteOutcome).
@@ -12269,9 +13875,35 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         persistProgress();
         throw error;
       };
+      const traceFailedAttempt = (
+        errorType: string | undefined,
+        annotation: Pick<CompressionRefusalOutcomeRecord, 'admittedTokens' | 'budgetTokens'> = {},
+      ): CompressionAttemptTrace | undefined => {
+        let trace: CompressionAttemptTrace | undefined;
+        try {
+          if (failedAttempt && process.env.CONTEXT_MANAGER_COMPRESSION_LOG) withCompressionLog(() => {
+            trace = { ...failedAttempt!.metadata, ...this.compressionFailedAttemptTrace(failedAttempt!),
+              persisted: false, outcome: 'provider_error', errorType, ...annotation };
+            attemptTraces.push(trace);
+          }, this.ns, `compression attempt diagnostic failed: rung=${failedAttempt?.metadata.curveLabel} chunk=${quarantineRecord.chunkSourceHash}`);
+          // A hook/transport may mutate any final request into an unserializable
+          // object. Keep the decided rung visible using the pre-dispatch
+          // scalar snapshot, never a retained mutable plan.
+          if (!trace && failedAttempt?.plannedTrace &&
+              process.env.CONTEXT_MANAGER_COMPRESSION_LOG) withCompressionLog(() => {
+            trace = { ...failedAttempt!.metadata,
+              ...failedAttempt!.plannedTrace!, latencyMs: failedAttempt!.latencyMs,
+              requestIdentity: 'planned-fallback', persisted: false, outcome: 'provider_error', errorType, ...annotation };
+            attemptTraces.push(trace);
+          }, this.ns, `compression planned-fallback diagnostic failed: rung=${failedAttempt.metadata.curveLabel} chunk=${quarantineRecord.chunkSourceHash}`);
+          return trace;
+        } finally {
+          failedAttempt = undefined;
+        }
+      };
       type LadderStep =
         | { kind: 'answered'; response: unknown }
-        | { kind: 'decided'; outcome: CompressionRefusalOutcomeRecord; reused: boolean };
+        | { kind: 'decided'; outcome: CompressionRefusalOutcomeRecord; reused: boolean; trace?: CompressionAttemptTrace };
       /**
        * One rung's request: reuse its known answer, or call it. A thrown
        * request-attributable rejection becomes the rung's outcome; a transient
@@ -12291,7 +13923,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
             event: 'compression:curve-attempt-reused',
             operation: 'compress_l1',
             metadata: { quarantine_key: quarantineRecord.key, curveLabel, requestHash, outcome: known.outcome },
-          }, this.ns);
+          }, this.ns, quarantineRecord.chunkSourceHash);
           // Another ladder's answer, perhaps another process's, decided the
           // rung: a run this process opened on it before then ends here.
           endRungRuns(curveLabel);
@@ -12313,7 +13945,11 @@ export class AutobiographicalStrategy implements ResettableStrategy {
           }
           const kind = compressionFailureKind(error);
           if (kind === 'abort') throw error;
-          const decided: CompressionRefusalOutcomeRecord = kind === 'rejection'
+          const stripped = attemptStripped;
+          if (isCompressionPolicyBlock(error)) noteModelBlocked(error);
+          const decided: CompressionRefusalOutcomeRecord = isCompressionPolicyBlock(error)
+            ? { curveLabel, requestHash, outcome: 'refusal', stopReason: 'refusal', errorType: 'cyber_policy' }
+            : kind === 'rejection'
             ? {
                 curveLabel,
                 requestHash,
@@ -12324,11 +13960,50 @@ export class AutobiographicalStrategy implements ResettableStrategy {
                 error,
                 curveLabel,
                 requestHash,
-                (error !== null && typeof error === 'object' ? dispatchedRequestHash.get(error) : undefined) ?? requestHash,
+                stripped,
               );
           const outcome: CompressionRefusalOutcomeRecord = { ...decided, ...annotation };
           noteOutcome(outcome);
-          return { kind: 'decided', outcome, reused: false };
+          const trace = traceFailedAttempt(outcome.errorType, annotation);
+          return { kind: 'decided', outcome, reused: false, trace };
+        } finally {
+          failedAttempt = undefined;
+        }
+      };
+
+      // Classification uses the assessment's existing text snapshot, never
+      // another read of a live response. Disabled logging does no extra work.
+      const classifyFallbackTrace = (
+        assessment: { text: string; onlyTextBlocks: boolean }, trace: CompressionAttemptTrace,
+      ): void => {
+        withCompressionLog(() => {
+          const extracted = extractCompressionSummaryText(assessment.text,
+            this.config.recoverLiteralThinkingWrappedCompression === true && assessment.onlyTextBlocks);
+          trace.outcome = extracted.text.trim() ? 'success' : 'unusable_empty';
+        }, this.ns, `compression outcome diagnostic failed: rung=${trace.curveLabel} chunk=${quarantineRecord.chunkSourceHash}`);
+      };
+
+      const extractSummaryText = (r: NormalizedResponse, trace?: CompressionAttemptTrace): { text: string; recoveredWholeWrapper: boolean } => {
+        try {
+          const rawText = r.content
+            .filter((b): b is { type: 'text'; text: string } => b.type === 'text')
+            .map(b => b.text)
+            .join('\n');
+          // An operator's text (externalWork) is stored as given: only a
+          // model's answer is read for a thinking wrapper, so no text of
+          // theirs strips to an empty answer the ladder would record.
+          if (this.externalWork?.by) return { text: rawText, recoveredWholeWrapper: false };
+          // The opt-in reads an answer of text blocks alone; one with native
+          // reasoning beside its text is read as before.
+          const onlyTextBlocks = r.content.every((block) => block.type === 'text');
+          const recoveryEnabled = this.config.recoverLiteralThinkingWrappedCompression === true;
+          return extractCompressionSummaryText(rawText, recoveryEnabled && onlyTextBlocks);
+        } catch (error) {
+          if (trace) {
+            trace.outcome = 'provider_error';
+            trace.errorType = 'malformed_content';
+          }
+          throw error;
         }
       };
 
@@ -12343,6 +14018,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
        * source-only-final, and exhausts if that fails.
        */
       let canonicalRejection: CompressionRefusalOutcomeRecord | undefined;
+      let canonicalRejectionTrace: CompressionAttemptTrace | undefined;
       /**
        * The canonical-stage rung (canonical, no-tools or tools-less) whose
        * end_turn answer the summary is extracted from, or whose answer is known
@@ -12353,7 +14029,6 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       let answeredRung: { curveLabel: string; requestHash: string } | undefined;
       const canonicalStep = await ladderStep('canonical', canonicalRequestHash, () => runAttempt(
         request,
-        carried,
         'canonical',
         canonicalRecallIds,
         canonicalRecallLevels,
@@ -12375,6 +14050,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         }
       } else if (canonicalStep.outcome.outcome === 'provider_error') {
         canonicalRejection = canonicalStep.outcome;
+        canonicalRejectionTrace = canonicalStep.trace;
       } else {
         canonicalStopReason = canonicalStep.outcome.stopReason;
         if (canonicalStep.outcome.outcome === 'unusable_empty') {
@@ -12405,7 +14081,6 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         const noToolsHash = sha256Json(noToolsRequest);
         const retryStep = await ladderStep('canonical-no-tools', noToolsHash, () => runAttempt(
           noToolsRequest,
-          carried,
           'canonical-no-tools',
           canonicalRecallIds,
           canonicalRecallLevels,
@@ -12429,6 +14104,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
           }
         } else if (retryStep.outcome.outcome === 'provider_error') {
           canonicalRejection = retryStep.outcome;
+          canonicalRejectionTrace = retryStep.trace;
         } else {
           retryStopReason = retryStep.outcome.stopReason;
           if (retryStep.outcome.outcome === 'unusable_empty') {
@@ -12448,7 +14124,6 @@ export class AutobiographicalStrategy implements ResettableStrategy {
           const toolslessHash = sha256Json(toolslessRequest);
           const toolslessStep = await ladderStep('canonical-toolless', toolslessHash, () => runAttempt(
             toolslessRequest,
-            carried,
             'canonical-toolless',
             canonicalRecallIds,
             canonicalRecallLevels,
@@ -12471,6 +14146,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
             }
           } else if (toolslessStep.outcome.outcome === 'provider_error') {
             canonicalRejection = toolslessStep.outcome;
+            canonicalRejectionTrace = toolslessStep.trace;
           } else if (toolslessStep.outcome.outcome === 'unusable_empty') {
             canonicalStopReason = 'end_turn';
             answeredRung = { curveLabel: 'canonical-toolless', requestHash: toolslessHash };
@@ -12499,7 +14175,12 @@ export class AutobiographicalStrategy implements ResettableStrategy {
           sourceOnlyFallbackRequestHash,
         );
         const canonicalTrace = attemptTraces.find((trace) => trace.curveLabel === 'canonical');
-        if (canonicalTrace) canonicalTrace.outcome = canonicalOutcome;
+        // A later canonical-stage retry may be rejected after canonical answered.
+        // Its trace identifies the dispatched bytes (possibly carrier-stripped);
+        // the durable rejection instead identifies the planned rung.
+        const canonicalMetadata = canonicalRejection
+          ? canonicalRejectionTrace ?? canonicalRejection
+          : canonicalTrace ?? familyRecord.find((outcome) => CANONICAL_STAGE_LABELS.has(outcome.curveLabel));
         successfulTrace = undefined;
         logCompressionCall({
           event: canonicalRejection
@@ -12508,8 +14189,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
               ? 'compression:canonical-refused'
               : 'compression:canonical-incomplete',
           operation: 'compress_l1',
-          metadata: canonicalTrace ?? familyRecord.find((outcome) => CANONICAL_STAGE_LABELS.has(outcome.curveLabel)),
-        }, this.ns);
+          metadata: canonicalMetadata,
+        }, this.ns, quarantineRecord.chunkSourceHash);
         let fallbackResponse: NormalizedResponse | undefined;
 
         // One bounded attempt of a tool-prose-hoisted request. Same receipts
@@ -12522,12 +14203,16 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         // variant's is, and nothing is sent.
         const runToolProseRung = async (
           hoistedRequest: NormalizedRequest,
-          carries: readonly MessageId[],
-          base: { request: NormalizedRequest; providerInputTokens: number | undefined },
+          base: {
+            request: NormalizedRequest;
+            curveLabel: CompressionAdmissionTrace['baseCurveLabel'];
+            providerInputTokens: number | undefined;
+          },
           curveLabel: string,
           recallIds: string[],
           recallLevels: number[],
           coverageHash: string,
+          carries: readonly MessageId[] = carried,
         ): Promise<void> => {
           // Hashed as prepared; runAttempt logs what was replaced as it sends it.
           hoistedRequest = this.prepareCompressionAhead(hoistedRequest);
@@ -12554,6 +14239,9 @@ export class AutobiographicalStrategy implements ResettableStrategy {
               budgetTokens: admission.budgetTokens,
             };
             attemptTraces.push(trace);
+            if (process.env.CONTEXT_MANAGER_COMPRESSION_LOG) withCompressionLog(() => {
+              trace.admission = this.compressionAdmissionTrace(admission, base.curveLabel, base.providerInputTokens);
+            }, this.ns, `compression admission diagnostic failed: rung=${trace.curveLabel} chunk=${quarantineRecord.chunkSourceHash}`);
             // No call answers it, so progress doesn't keep it; the family's
             // record does, where the ladder made it.
             familyRecord.push({
@@ -12563,22 +14251,39 @@ export class AutobiographicalStrategy implements ResettableStrategy {
               admittedTokens: admission.admittedTokens,
               budgetTokens: admission.budgetTokens,
             });
-            logCompressionCall({ event: 'compression:curve-attempt', operation: 'compress_l1', metadata: trace }, this.ns);
+            logCompressionCall({ event: 'compression:curve-attempt', operation: 'compress_l1', metadata: trace }, this.ns, quarantineRecord.chunkSourceHash);
             return;
           }
           const result = await ladderStep(curveLabel, requestHash, () => runAttempt(
-            hoistedRequest, carries, curveLabel, recallIds, recallLevels, coverageHash,
+            hoistedRequest, curveLabel, recallIds, recallLevels, coverageHash, undefined, undefined, carries,
           ));
-          if (result.kind === 'decided') return;
+          if (result.kind === 'decided') {
+            if (result.trace) {
+              const trace = result.trace;
+              trace.admittedTokens = admission.admittedTokens;
+              trace.budgetTokens = admission.budgetTokens;
+              if (process.env.CONTEXT_MANAGER_COMPRESSION_LOG) withCompressionLog(() => {
+                trace.admission = this.compressionAdmissionTrace(admission, base.curveLabel, base.providerInputTokens);
+              }, this.ns, `compression admission diagnostic failed: rung=${trace.curveLabel} chunk=${quarantineRecord.chunkSourceHash}`);
+              logCompressionCall({ event: 'compression:curve-attempt', operation: 'compress_l1', metadata: trace }, this.ns, quarantineRecord.chunkSourceHash);
+            }
+            return;
+          }
           const trace = attemptTraces[attemptTraces.length - 1]!;
+          trace.admittedTokens = admission.admittedTokens;
+          trace.budgetTokens = admission.budgetTokens;
+          if (process.env.CONTEXT_MANAGER_COMPRESSION_LOG) withCompressionLog(() => {
+            trace.admission = this.compressionAdmissionTrace(admission, base.curveLabel, base.providerInputTokens);
+          }, this.ns, `compression admission diagnostic failed: rung=${trace.curveLabel} chunk=${quarantineRecord.chunkSourceHash}`);
           const assessment = this.assessFallbackCompressionResponse(result.response);
           if (assessment.outcome === 'valid') {
-            trace.outcome = 'success';
+            classifyFallbackTrace(assessment, trace);
             fallbackResponse = assessment.response;
             response = assessment.response;
             successfulTrace = trace;
           } else {
             trace.outcome = assessment.outcome;
+            if (assessment.outcome === 'provider_error') trace.errorType = assessment.errorType;
             const outcome: CompressionRefusalOutcomeRecord = {
               curveLabel, requestHash, outcome: assessment.outcome,
               ...(assessment.stopReason !== undefined ? { stopReason: assessment.stopReason } : {}),
@@ -12586,7 +14291,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
             };
             noteOutcome(outcome);
           }
-          logCompressionCall({ event: 'compression:curve-attempt', operation: 'compress_l1', metadata: trace }, this.ns);
+          logCompressionCall({ event: 'compression:curve-attempt', operation: 'compress_l1', metadata: trace }, this.ns, quarantineRecord.chunkSourceHash);
         };
 
         // ---- tool-prose hoist rung (compressionToolProseFallback) ----
@@ -12602,8 +14307,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
           if (hoistedCanonical) {
             await runToolProseRung(
               hoistedCanonical,
-              carried,
-              { request, providerInputTokens: canonicalProviderInputTokens },
+              { request, curveLabel: 'canonical', providerInputTokens: canonicalProviderInputTokens },
               'tool-prose-hoist',
               canonicalRecallIds,
               canonicalRecallLevels,
@@ -12650,6 +14354,9 @@ export class AutobiographicalStrategy implements ResettableStrategy {
               budgetTokens: contextBudget,
             };
             attemptTraces.push(trace);
+            if (process.env.CONTEXT_MANAGER_COMPRESSION_LOG) withCompressionLog(() => {
+              trace.admission = this.compressionAdmissionTrace(planned, 'canonical', canonicalProviderInputTokens);
+            }, this.ns, `compression admission diagnostic failed: rung=${trace.curveLabel} chunk=${quarantineRecord.chunkSourceHash}`);
             // No call answers it, so progress doesn't keep it; the family's
             // record does, where the ladder made it.
             familyRecord.push({
@@ -12661,12 +14368,11 @@ export class AutobiographicalStrategy implements ResettableStrategy {
             });
             logCompressionCall({
               event: 'compression:curve-attempt', operation: 'compress_l1', metadata: trace,
-            }, this.ns);
+            }, this.ns, quarantineRecord.chunkSourceHash);
             continue;
           }
           const result = await ladderStep(curveLabel, variant.requestHash, () => runAttempt(
             variant.request,
-            carried,
             curveLabel,
             variantFrontier.map((summary) => summary.id),
             variantFrontier.map((summary) => summary.level),
@@ -12675,41 +14381,35 @@ export class AutobiographicalStrategy implements ResettableStrategy {
             variant.children.map((child) => child.id),
           ), { admittedTokens, budgetTokens: contextBudget });
           if (result.kind === 'decided') {
-            if (!result.reused) {
-              const trace: CompressionAttemptTrace = {
-                curveLabel,
-                recallIds: variantFrontier.map((summary) => summary.id),
-                recallLevels: variantFrontier.map((summary) => summary.level),
-                expandedParentId: variant.parent.id,
-                expandedChildIds: variant.children.map((child) => child.id),
-                leafCoverageHash: variant.leafCoverageHash,
-                requestHash: variant.requestHash,
-                messageCount: variant.request.messages.length,
-                estimatedTokens: this.estimateCompressionRequestTokens(variant.request),
-                latencyMs: 0,
-                persisted: false,
-                outcome: 'provider_error',
-                ...(result.outcome.errorType !== undefined ? { errorType: result.outcome.errorType } : {}),
-                admittedTokens,
-                budgetTokens: contextBudget,
-              };
-              attemptTraces.push(trace);
+            if (result.trace) {
+              const trace = result.trace;
+              trace.admittedTokens = admittedTokens;
+              trace.budgetTokens = contextBudget;
+              if (process.env.CONTEXT_MANAGER_COMPRESSION_LOG) withCompressionLog(() => {
+                trace.admission = this.compressionAdmissionTrace(planned, 'canonical', canonicalProviderInputTokens);
+              }, this.ns, `compression admission diagnostic failed: rung=${trace.curveLabel} chunk=${quarantineRecord.chunkSourceHash}`);
               logCompressionCall({
                 event: 'compression:curve-attempt', operation: 'compress_l1', metadata: trace,
-              }, this.ns);
+              }, this.ns, quarantineRecord.chunkSourceHash);
             }
             continue;
           }
           const variantResponse = result.response;
           const trace = attemptTraces[attemptTraces.length - 1]!;
+          if (process.env.CONTEXT_MANAGER_COMPRESSION_LOG) withCompressionLog(() => {
+            trace.admission = this.compressionAdmissionTrace(planned, 'canonical', canonicalProviderInputTokens);
+          }, this.ns, `compression admission diagnostic failed: rung=${trace.curveLabel} chunk=${quarantineRecord.chunkSourceHash}`);
           trace.admittedTokens = admittedTokens;
           trace.budgetTokens = contextBudget;
+          const assessment = this.assessFallbackCompressionResponse(variantResponse);
+          if (assessment.outcome === 'valid') classifyFallbackTrace(assessment, trace);
+          else trace.outcome = assessment.outcome;
+          if (assessment.outcome === 'provider_error') trace.errorType = assessment.errorType;
           logCompressionCall({
             event: 'compression:curve-attempt',
             operation: 'compress_l1',
             metadata: trace,
-          }, this.ns);
-          const assessment = this.assessFallbackCompressionResponse(variantResponse);
+          }, this.ns, quarantineRecord.chunkSourceHash);
           if (assessment.outcome === 'refusal') {
             trace.outcome = 'refusal';
             const outcome: CompressionRefusalOutcomeRecord = {
@@ -12740,7 +14440,6 @@ export class AutobiographicalStrategy implements ResettableStrategy {
             noteOutcome(outcome);
             continue;
           }
-          trace.outcome = 'success';
           fallbackResponse = assessment.response;
           response = assessment.response;
           successfulTrace = trace;
@@ -12758,23 +14457,27 @@ export class AutobiographicalStrategy implements ResettableStrategy {
           const curveLabel = 'source-only-final';
           const requestHash = sha256Json(sourceOnlyFallbackRequest);
           const result = await ladderStep(curveLabel, requestHash, () => runAttempt(
-            sourceOnlyFallbackRequest!, chunkIds, curveLabel, [], [],
-            sha256Json(chunk.messages.map((message) => message.id)),
+            sourceOnlyFallbackRequest!, curveLabel, [], [],
+            sha256Json(chunk.messages.map((message) => message.id)), undefined, undefined, chunkCarried,
           ));
           if (result.kind === 'decided') {
             sourceOnlyOutcome = result.outcome.outcome;
+            if (result.trace) logCompressionCall({
+              event: 'compression:curve-attempt', operation: 'compress_l1', metadata: result.trace,
+            }, this.ns, quarantineRecord.chunkSourceHash);
           } else {
             const trace = attemptTraces[attemptTraces.length - 1]!;
             const assessment = this.assessFallbackCompressionResponse(result.response);
             progressSourceOnlyInputTokens = baseInputTokens(result.response);
             if (assessment.outcome === 'valid') {
-              trace.outcome = 'success';
+              classifyFallbackTrace(assessment, trace);
               fallbackResponse = assessment.response;
               response = assessment.response;
               successfulTrace = trace;
             } else {
               sourceOnlyOutcome = assessment.outcome;
               trace.outcome = assessment.outcome;
+              if (assessment.outcome === 'provider_error') trace.errorType = assessment.errorType;
               const outcome: CompressionRefusalOutcomeRecord = {
                 curveLabel, requestHash, outcome: assessment.outcome,
                 ...(assessment.stopReason !== undefined ? { stopReason: assessment.stopReason } : {}),
@@ -12782,7 +14485,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
               };
               noteOutcome(outcome);
             }
-            logCompressionCall({ event: 'compression:curve-attempt', operation: 'compress_l1', metadata: trace }, this.ns);
+            logCompressionCall({ event: 'compression:curve-attempt', operation: 'compress_l1', metadata: trace }, this.ns, quarantineRecord.chunkSourceHash);
           }
         }
 
@@ -12796,12 +14499,94 @@ export class AutobiographicalStrategy implements ResettableStrategy {
           if (hoistedSourceOnly) {
             await runToolProseRung(
               hoistedSourceOnly,
-              chunkIds,
-              { request: sourceOnlyFallbackRequest, providerInputTokens: progressSourceOnlyInputTokens },
+              { request: sourceOnlyFallbackRequest, curveLabel: 'source-only-final', providerInputTokens: progressSourceOnlyInputTokens },
               'source-only-tool-prose-hoist',
               [], [],
               sha256Json(chunk.messages.map((message) => message.id)),
+              chunkCarried,
             );
+          }
+        }
+        // ---- fallback-model rung (compressionFallbackModel) ----
+        // Every rung that keeps the agent's own model writing the memory in
+        // full was refused: send the canonical request once more with only
+        // its model changed. Refusal-gated on the whole ladder so far: a rung
+        // that ended any other way (a provider error, a truncated or empty
+        // generation) keeps the ladder as it was. A recall variant or hoist
+        // that admission kept from being sent answered nothing, and the
+        // transport's rejection of reasoning carriers is followed by the same
+        // rung's stripped request, so neither stands in the way. Its answer is
+        // persisted as any rung's is, but as text alone, without its reasoning
+        // blocks; the entry's provenance names the model. A failure of its
+        // call that says nothing about the request pauses the lane and the
+        // ladder resumes here, unless it says the model is held for long: then
+        // the rung is decided at once and the ladder goes on (interrupt).
+        // A ladder a policy block moved to the fallback model (model is not
+        // the compression model) has no rung to fall back to. A provider's
+        // policy block of this rung quarantines the family: no split follows.
+        const fallbackModel = this.config.compressionFallbackModel;
+        let fallbackRungBlocked = false;
+        if (
+          !fallbackResponse && fallbackModel && model === this.requireCompressionModel() && canonicalOutcome === 'refusal' &&
+          familyRecord.every((noted) =>
+            noted.outcome === 'refusal' || noted.outcome === 'admission_rejected' || noted.curveLabel.endsWith(':carrier-rejected'))
+        ) {
+          const curveLabel = 'fallback-model';
+          const fallbackModelRequest: NormalizedRequest = { ...request, config: { ...request.config, model: fallbackModel } };
+          const requestHash = sha256Json(fallbackModelRequest);
+          if (!knownOutcomes.has(`${curveLabel}\u0000${requestHash}`)) {
+            this.diag.warn(
+              `[autobiographical] L1 compression of chunk ${chunk.index} refused on every rung by ${model}: ` +
+                `the canonical request goes to compressionFallbackModel ${fallbackModel}, unless a family of the chunk records that model blocked`,
+            );
+          }
+          const result = await ladderStep(curveLabel, requestHash, () => runAttempt(
+            fallbackModelRequest, curveLabel, canonicalRecallIds, canonicalRecallLevels, canonicalCoverageHash,
+          ));
+          let rungOutcome: string;
+          if (result.kind === 'decided') {
+            rungOutcome = result.outcome.outcome;
+            if (result.outcome.errorType === 'cyber_policy') {
+              fallbackRungBlocked = true;
+              policyBlocked = true;
+            }
+          } else {
+            const trace = attemptTraces[attemptTraces.length - 1]!;
+            trace.model = fallbackModel;
+            const assessment = this.assessFallbackCompressionResponse(result.response);
+            if (assessment.outcome === 'valid') {
+              trace.outcome = 'success';
+              fallbackResponse = assessment.response;
+              response = assessment.response;
+              successfulTrace = trace;
+            } else {
+              trace.outcome = assessment.outcome;
+              noteOutcome({
+                curveLabel, requestHash, outcome: assessment.outcome,
+                ...(assessment.stopReason !== undefined ? { stopReason: assessment.stopReason } : {}),
+                ...(assessment.outcome === 'provider_error' ? { errorType: assessment.errorType } : {}),
+              });
+            }
+            rungOutcome = trace.outcome;
+            logCompressionCall({ event: 'compression:curve-attempt', operation: 'compress_l1', metadata: trace }, this.ns);
+          }
+          if (result.kind === 'answered' || !result.reused) {
+            this.diag.warn(
+              fallbackModelHeld !== undefined
+                ? `[autobiographical] fallback model ${fallbackModel} is held ${heldUntilText(fallbackModelHeld)}: its rung is skipped for ` +
+                  `chunk ${chunk.index}, which goes on as after its refusal (no pause)`
+                : `[autobiographical] fallback model ${fallbackModel} for chunk ${chunk.index}: ${rungOutcome}`,
+            );
+            logCompressionCall({
+              event: 'compression:fallback-model',
+              operation: 'compress_l1',
+              metadata: {
+                quarantine_key: quarantineRecord.key, model, fallback_model: fallbackModel, requestHash, outcome: rungOutcome,
+                ...(fallbackModelHeld !== undefined
+                  ? { held_until: Number.isFinite(fallbackModelHeld) ? new Date(fallbackModelHeld).toISOString() : null }
+                  : {}),
+              },
+            }, this.ns);
           }
         }
         // ---- split-stitch rung (compressionSplitFallback) ----
@@ -12823,13 +14608,15 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         // ends the rung, like the per-attempt cap.
         const splitLeafHash = sha256Json(chunk.messages.map((message) => message.id));
         const knownSplit = knownOutcomes.get(`split-stitch\u0000${splitLeafHash}`);
-        if (!fallbackResponse && !canonicalRejection && this.config.compressionSplitFallback === true && sourceOnlyFallbackRequest && knownSplit) {
+        if (fallbackRungBlocked) {
+          // Quarantined below, with category cyber.
+        } else if (!fallbackResponse && !canonicalRejection && this.config.compressionSplitFallback === true && sourceOnlyFallbackRequest && knownSplit) {
           // The rung already ended deterministically for this family.
           logCompressionCall({
             event: 'compression:curve-attempt-reused',
             operation: 'compress_l1',
             metadata: { quarantine_key: quarantineRecord.key, curveLabel: 'split-stitch', requestHash: splitLeafHash, outcome: knownSplit.outcome },
-          }, this.ns);
+          }, this.ns, quarantineRecord.chunkSourceHash);
         } else if (!fallbackResponse && !canonicalRejection && this.config.compressionSplitFallback === true && sourceOnlyFallbackRequest) {
           const leafHash = splitLeafHash;
           const textOf = (m: { content: ContentBlock[] }): string =>
@@ -12844,7 +14631,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
           };
           const buildSub = (subset: typeof chunk.messages, target: number): NormalizedRequest => {
             const msgs = [
-              { participant: 'Context Manager', content: [{ type: 'text', text: COMPRESSION_MARKER }] as ContentBlock[] },
+              { participant: 'Context Manager', content: [{ type: 'text', text: this.getCompressionOpening() }] as ContentBlock[] },
               ...subset.map((m) => ({ participant: m.participant, content: compressionInputContent(m.content) })),
               { participant: 'Context Manager', content: [{ type: 'text', text: this.applyIdentityReminder(this.getCompressionInstruction(chunk, target), this.chunkIsWitnessed(chunk)) }] as ContentBlock[] },
             ];
@@ -12888,6 +14675,11 @@ export class AutobiographicalStrategy implements ResettableStrategy {
           const MAX_WINDOW_CALLS = this.config.compressionSplitMaxCallsPer10Min ?? 80;
           const windowStart = Date.now();
           this.splitCallTimes = this.splitCallTimes.filter((t) => windowStart - t < WINDOW_MS);
+          /** The rung's model is blocked for this chunk: its pieces are not sent (runAttempt). */
+          const splitModelBlocked = (): boolean => {
+            const splitModel = this.compressionRequestModel(request);
+            return splitModel !== undefined && blockedModels.has(splitModel);
+          };
           // `attempt=false` for the root range: the whole chunk in this shape is
           // source-only-final's request, which gave no summary, so the rung starts by splitting
           // rather than repeating it. Where the chunk is part of a read document their
@@ -12897,6 +14689,11 @@ export class AutobiographicalStrategy implements ResettableStrategy {
             if (abortReason) return false;
             const subset = chunk.messages.slice(a, b + 1);
             if (attempt) {
+            // A piece for a model blocked for this chunk is not sent
+            // (runAttempt answers it as the block), so it is charged nothing:
+            // no cap, no window slot, no wait.
+            const charged = !splitModelBlocked();
+            if (charged) {
             if (calls >= MAX_SPLIT_CALLS) { abortReason = 'chunk-call-cap'; return false; }
             // This attempt alone has used the whole window: under these caps
             // the rung can't finish, which is its outcome, like the per-attempt
@@ -12906,18 +14703,20 @@ export class AutobiographicalStrategy implements ResettableStrategy {
             if (calls >= MAX_WINDOW_CALLS) { abortReason = 'window-call-cap'; return false; }
             const windowWait = this.splitWindowWait(1, MAX_WINDOW_CALLS, WINDOW_MS);
             if (windowWait) throw windowWait;
+            }
             const partTokens = sentTokens.slice(a, b + 1).reduce((n, c) => n + c, 0);
             const target = Math.max(100, Math.round(targetTokens * partTokens / chunkTokens));
             const sub = buildSub(subset, target);
             const label = `split:${a}-${b}`;
-            calls++;
-            attempted.calls++;
             const slot = Date.now();
-            this.splitCallTimes.push(slot);
+            if (charged) {
+              calls++;
+              attempted.calls++;
+              this.splitCallTimes.push(slot);
+            }
             let res: unknown;
             try {
-              const subsetOffered = subset.map((m) => ({ id: m.id, content: compressionInputContent(m.content) }));
-              res = await runAttempt(sub, sentMessageIds(subsetOffered, subsetOffered), label, [], [], leafHash);
+              res = await runAttempt(sub, label, [], [], leafHash, undefined, undefined, carriedOf(subset));
             } catch (error) {
               // A deferral by the caller's provider admission made no call:
               // it takes no window slot and counts as no call. Nor does a
@@ -12931,19 +14730,31 @@ export class AutobiographicalStrategy implements ResettableStrategy {
               // the carrier fallback never sends a second.
               if (isNoCallDeferral(error) || compressionFailureKind(error) === 'abort' ||
                 (error as { sentNothing?: unknown } | null)?.sentNothing === true) {
-                calls--;
-                attempted.calls--;
-                const at = this.splitCallTimes.lastIndexOf(slot);
-                if (at >= 0) this.splitCallTimes.splice(at, 1);
+                if (charged) {
+                  calls--;
+                  attempted.calls--;
+                  const at = this.splitCallTimes.lastIndexOf(slot);
+                  if (at >= 0) this.splitCallTimes.splice(at, 1);
+                }
                 throw error;
               }
-              attempted.errors++;
+              // A piece skipped for a blocked model was never sent: no error.
+              if (charged) attempted.errors++;
               if (error instanceof Error && error.name === 'CompressionBranchDiscard') throw error;
               // The rung is one atomic retry unit: a transient failure (or an
               // abort) ends this attempt of it and propagates; only a
               // deterministic rejection of a piece abandons the rung.
               if (compressionFailureKind(error) !== 'rejection') throw error;
-              abortReason = `provider-error:${compressionErrorType(error) ?? (error instanceof Error ? error.name : typeof error)}`;
+              // A provider's policy block is a refusal of category cyber, as
+              // at every other rung, whatever membrane typed it; a piece
+              // skipped for one says so.
+              const policyBlock = isCompressionPolicyBlock(error);
+              const errorType = policyBlock ? 'cyber_policy' : compressionErrorType(error) ?? (error instanceof Error ? error.name : typeof error);
+              traceFailedAttempt(errorType);
+              abortReason = policyBlock ? (charged ? 'cyber_policy' : 'cyber_policy:not-sent') : `provider-error:${errorType}`;
+              // Last: where the fallback takes the chunk it throws, and the
+              // rung's catch below records the piece's outcome first.
+              if (policyBlock) noteModelBlocked(error);
               return false;
             }
             const assessment = this.assessFallbackCompressionResponse(res);
@@ -12970,7 +14781,6 @@ export class AutobiographicalStrategy implements ResettableStrategy {
               }
             }
             if (assessment.outcome === 'valid') {
-              trace.outcome = 'success';
               lastGood = assessment.response;
               inputTokens += assessment.response.usage?.inputTokens ?? 0;
               {
@@ -12981,14 +14791,18 @@ export class AutobiographicalStrategy implements ResettableStrategy {
                 successfulLeaves++;
                 if (d?.model?.actual) { modelReportedLeaves++; leafModels.add(`${d.model.actual}|${d.model.provider ?? ''}`); }
               }
+              // Classify trimmed raw text, not extracted summary text. With
+              // wrapper recovery disabled, even a thinking-only part is success
+              // and folded; extraction happens only after stitching (unchanged).
               const txt = textOf(assessment.response).trim();
+              trace.outcome = txt ? 'success' : 'unusable_empty';
               if (txt.length > 0) {
                 parts.push({ range: [a, b], kind: 'fold', tokens: assessment.response.usage?.outputTokens ?? Math.ceil(txt.length / 3), inputTokens: assessment.response.usage?.inputTokens ?? 0, requestHash: trace.requestHash, responseContentHash: sha256Json(assessment.response.content), contentHash: sha256Json(txt), text: txt });
                 return true;
               }
             } else {
               trace.outcome = assessment.outcome;
-              if (assessment.outcome === 'provider_error') { abortReason = `provider-error:${assessment.errorType ?? 'unclassified'}`; return false; }
+              if (assessment.outcome === 'provider_error') { trace.errorType = assessment.errorType; abortReason = `provider-error:${assessment.errorType ?? 'unclassified'}`; return false; }
             }
             }
             // Refused (or empty): split at a lawful boundary, never inside a tool round.
@@ -13017,7 +14831,9 @@ export class AutobiographicalStrategy implements ResettableStrategy {
             // rung starts, and its first piece ends it as a cap trip before
             // its call, the outcome of an attempt the caps can never let
             // finish.
-            const windowWait = MAX_WINDOW_CALLS > 0
+            // A rung whose model is blocked for the chunk sends nothing, so
+            // it waits for no window either.
+            const windowWait = MAX_WINDOW_CALLS > 0 && !splitModelBlocked()
               ? this.splitWindowWait(Math.min(MAX_SPLIT_CALLS, MAX_WINDOW_CALLS), MAX_WINDOW_CALLS, WINDOW_MS)
               : null;
             if (windowWait) throw windowWait;
@@ -13026,6 +14842,12 @@ export class AutobiographicalStrategy implements ResettableStrategy {
             if (error instanceof Error && error.name === 'CompressionBranchDiscard') throw error;
             // The attempt's receipt stands either way.
             this.lastSplitAttempted = { ...attempted, complete: false };
+            // A piece's block sends the chunk to the fallback: the rung's
+            // outcome (cyber_policy) is recorded as where there is none.
+            if (error instanceof CompressionModelBlocked) {
+              noteOutcome({ curveLabel: 'split-stitch', requestHash: leafHash, outcome: 'refusal', errorType: abortReason ?? 'cyber_policy' });
+              throw error;
+            }
             if (compressionFailureKind(error) === 'abort') throw error;
             // Interrupted, or waiting for the window: the ladder's deterministic
             // answers are kept (not this attempt's settled pieces), and the
@@ -13033,7 +14855,10 @@ export class AutobiographicalStrategy implements ResettableStrategy {
             // applying again. When the failures decide the request
             // (COMPRESSION_PERSISTENT_FAILURES), the rung ends here instead.
             const decision = interrupt(error, 'split-stitch', leafHash);
+            traceFailedAttempt(decision.errorType);
             abortReason = `provider-error:${decision.errorType ?? 'persistent'}`;
+          } finally {
+            failedAttempt = undefined;
           }
           this.lastSplitAttempted = { ...attempted, complete };
           if (complete && lastGood && parts.some((p) => p.kind === 'fold')) {
@@ -13095,13 +14920,15 @@ export class AutobiographicalStrategy implements ResettableStrategy {
               requestHash: compositeHash, messageCount: chunk.messages.length, estimatedTokens: 0, latencyMs: 0, persisted: false, outcome: 'success', stopReason: 'end_turn',
             };
             this.diag.error(`[autobiographical] split-stitch fold stitched for chunk ${chunk.index}: ${parts.length} part(s), ${placeholders.length} placeholder(s), ${calls} call(s)`);
-            logCompressionCall({ event: 'compression:split-stitch', operation: 'compress_l1', metadata: { quarantine_key: quarantineRecord.key, leaf_hash: leafHash, composite_hash: compositeHash, content_hash: contentHash, parts: partsMeta, placeholders, calls, attempted } }, this.ns);
+            logCompressionCall({ event: 'compression:split-stitch', operation: 'compress_l1', metadata: { quarantine_key: quarantineRecord.key, leaf_hash: leafHash, composite_hash: compositeHash, content_hash: contentHash, parts: partsMeta, placeholders, calls, attempted } }, this.ns, quarantineRecord.chunkSourceHash);
           } else {
             const reason = abortReason ?? 'refused';
             // A provider error, a piece's rejection or the rung's decision,
             // records its bare type, as every other rung's does (a decision's
             // is persistent-<class>, so the quarantine status reads it as
-            // one); a cap's trip records the cap.
+            // one); a cap's trip records the cap. A piece's policy block is a
+            // refusal, cyber_policy (cyber_policy:not-sent where the piece
+            // was skipped for an earlier block).
             const rejectedAs = reason.startsWith('provider-error:') ? reason.slice('provider-error:'.length) : undefined;
             const splitOutcome: CompressionRefusalOutcomeRecord = {
               curveLabel: 'split-stitch',
@@ -13111,7 +14938,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
             };
             noteOutcome(splitOutcome);
             this.diag.error(`[autobiographical] split-stitch abandoned for chunk ${chunk.index}: ${reason} after ${calls} call(s), ${parts.length} piece(s) discarded (receipts only)`);
-            logCompressionCall({ event: 'compression:split-stitch-abandoned', operation: 'compress_l1', metadata: { quarantine_key: quarantineRecord.key, leaf_hash: leafHash, reason, calls, attempted, piecesDiscarded: parts.length } }, this.ns);
+            logCompressionCall({ event: 'compression:split-stitch-abandoned', operation: 'compress_l1', metadata: { quarantine_key: quarantineRecord.key, leaf_hash: leafHash, reason, calls, attempted, piecesDiscarded: parts.length } }, this.ns, quarantineRecord.chunkSourceHash);
           }
         }
         if (!fallbackResponse) {
@@ -13120,7 +14947,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
             return;
           }
           if (this.spanLeftWindowMidRequest(chunk)) return;
-          const exhaustion = await this.exhaustCompressionRequestFamily(sourceBranch, quarantineRecord, familyRecord, familyOpen, spanInWindow);
+          const exhaustion = await this.exhaustCompressionRequestFamily(sourceBranch, policyBlocked ? { ...quarantineRecord, category: 'cyber' } : quarantineRecord, familyRecord, familyOpen, spanInWindow);
           if (!this.isCompressionBranchCurrent(sourceBranch)) return;
           settleExhaustion(exhaustion);
           return;
@@ -13136,21 +14963,13 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       // progress: an end_turn whose text stripped to empty (recorded below
       // before the plain-prose rung was interrupted). It has no text.
       let acceptedResponse = response as NormalizedResponse | undefined;
-      const extractSummaryText = (r: NormalizedResponse): { text: string; recoveredWholeWrapper: boolean } => {
-        const rawText = r.content
-          .filter((b): b is { type: 'text'; text: string } => b.type === 'text')
-          .map(b => b.text)
-          .join('\n');
-        // The opt-in reads an answer of text blocks alone; one with native
-        // reasoning beside its text is read as before.
-        const onlyTextBlocks = r.content.every((block) => block.type === 'text');
-        const recoveryEnabled = this.config.recoverLiteralThinkingWrappedCompression === true;
-        return extractCompressionSummaryText(rawText, recoveryEnabled && onlyTextBlocks);
-      };
       let extraction = acceptedResponse
-        ? extractSummaryText(acceptedResponse)
+        ? extractSummaryText(acceptedResponse, successfulTrace)
         : { text: '', recoveredWholeWrapper: false };
       let summaryText = extraction.text;
+      if (successfulTrace) {
+        successfulTrace.outcome = summaryText.trim() ? 'success' : 'unusable_empty';
+      }
       /** The plain-prose rung's own outcome, when it ran (or was known) and gave no memory. */
       let proseOutcome: CompressionRefusalOutcomeRecord | undefined;
       /** The rung whose answer stripped to empty, as recorded before the plain-prose retry. */
@@ -13166,10 +14985,12 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       // source-only-final's, which can come after the canonical's incomplete
       // answer. The plain-prose retry below resends the canonical with one
       // more line, which mends neither a refusal nor a truncation, so it
-      // would be a burned call.
+      // would be a burned call. The same holds after the fallback-model rung,
+      // which follows the canonical's refusal.
       const toolProseWonTrace =
         successfulTrace?.curveLabel === 'tool-prose-hoist' ||
-        successfulTrace?.curveLabel === 'source-only-tool-prose-hoist'
+        successfulTrace?.curveLabel === 'source-only-tool-prose-hoist' ||
+        successfulTrace?.curveLabel === 'fallback-model'
           ? successfulTrace
           : undefined;
       const proseRequest = withPlainProseLine(request);
@@ -13189,7 +15010,6 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         );
         const proseStep = await ladderStep('canonical-plain-prose', proseRequestHash, () => runAttempt(
           proseRequest,
-          carried,
           'canonical-plain-prose',
           keptSummaries.map((summary) => summary.id),
           keptSummaries.map((summary) => summary.level),
@@ -13198,8 +15018,10 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         if (proseStep.kind === 'answered') {
           const proseStop = this.compressionResponseStopReason(proseStep.response);
           const proseExtraction = proseStop === 'end_turn'
-            ? extractSummaryText(proseStep.response as NormalizedResponse)
+            ? extractSummaryText(proseStep.response as NormalizedResponse, attemptTraces[attemptTraces.length - 1])
             : { text: '', recoveredWholeWrapper: false };
+          const proseTrace = attemptTraces[attemptTraces.length - 1]!;
+          if (proseStop === 'end_turn') proseTrace.outcome = proseExtraction.text.trim() ? 'success' : 'unusable_empty';
           if (proseExtraction.text.trim()) {
             acceptedResponse = proseStep.response as NormalizedResponse;
             extraction = proseExtraction;
@@ -13221,7 +15043,15 @@ export class AutobiographicalStrategy implements ResettableStrategy {
 
       // A recovered answer has text blocks alone, so it stores no carrier, as
       // any text-only answer; replay reads its unwrapped `content`.
-      const responseContent = captureResponseContent(acceptedResponse?.content ?? []);
+      // The fallback model's answer stores none either: a carrier is replayed
+      // to the agent's model in the live window and to the compression model
+      // in later recall, and neither can be given reasoning another model
+      // signed. Its `tokens` stays the provider's output count, an upper bound
+      // on the text replayed, as a stitched entry's is.
+      // A ladder a policy block moved to the fallback model stores none either.
+      const responseContent = successfulTrace?.model !== undefined || model !== this.requireCompressionModel()
+        ? undefined
+        : captureResponseContent(acceptedResponse?.content ?? []);
       logResponse = summaryText;
 
       // A bugged/empty generation (summarizer returned no text — spent budget on
@@ -13257,7 +15087,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
                 proseOutcome ?? { curveLabel: 'canonical-plain-prose', outcome: 'unusable_empty', requestHash: proseRequestHash },
               ];
           for (const outcome of ended) noteOutcome(outcome);
-          const exhaustion = await this.exhaustCompressionRequestFamily(sourceBranch, quarantineRecord, familyRecord, familyOpen, spanInWindow);
+          const exhaustion = await this.exhaustCompressionRequestFamily(sourceBranch, policyBlocked ? { ...quarantineRecord, category: 'cyber' } : quarantineRecord, familyRecord, familyOpen, spanInWindow);
           if (this.isCompressionBranchCurrent(sourceBranch)) settleExhaustion(exhaustion);
         }
         return;
@@ -13314,7 +15144,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         chunk.summaryId = postExisting.id;
         // Adoption covers the span just as a fresh summary does — pay off
         // any quarantine debt (see the success path below).
-        await this.clearQuarantineForCompressedChunk(chunk);
+        await this.clearQuarantineForCompressedChunk(chunk, sourceBranch);
         return;
       }
 
@@ -13347,16 +15177,22 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         ...(responseContent ? { responseContent } : {}),
         // Terminal-disposition provenance: which request authored this
         // memory and how the generation ended (always 'end_turn' post-gate;
-        // the field's presence marks the entry as gate-verified).
-        ...(successfulTrace
-          ? {
-              provenance: {
-                stopReason: successfulTrace.stopReason ?? 'end_turn',
-                requestHash: successfulTrace.requestHash,
-                model,
-              },
-            }
-          : {}),
+        // the field's presence marks the entry as gate-verified). A text an
+        // operator installed (externalWork) has none, since no model's
+        // answer passed the gate: `external` names the request it answers.
+        ...(this.externalWork?.by
+          ? { external: { ...this.externalWork.by, ...(successfulTrace ? { requestHash: successfulTrace.requestHash } : {}) } }
+          : successfulTrace
+            ? {
+                provenance: {
+                  stopReason: successfulTrace.stopReason ?? 'end_turn',
+                  requestHash: successfulTrace.requestHash,
+                  // The fallback model, where its rung wrote the memory.
+                  model: successfulTrace.model ?? model,
+                  ...(successfulTrace.expandedParentId !== undefined ? { expandedRecallId: successfulTrace.expandedParentId } : {}),
+                },
+              }
+            : {}),
       };
 
       // Provenance the auditor can READ: store the accepted request under the
@@ -13383,27 +15219,27 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         logCompressionCall({
           event: 'compression:literal-thinking-wrapper-recovered',
           operation: 'compress_l1',
-          metadata: { model: this.requireCompressionModel(), chunk_size: chunk.messages.length, summary_id: entry.id },
-        }, this.ns);
+          metadata: { model: successfulTrace?.model ?? model, chunk_size: chunk.messages.length, summary_id: entry.id },
+        }, this.ns, quarantineRecord.chunkSourceHash);
       }
       this._compressionCount++;
       logSummaryId = entry.id;
       // The L1 is pushed and its chunk record marked: it has landed, on the
       // branch that compressed it (noted before the await below, which a
       // branch switch may cross).
-      this.noteCompressionLanded(ctx.membrane, model);
+      this.noteCompressionLanded(ctx.membrane, successfulTrace?.model ?? model);
       // Success pays off quarantine debt recorded against this chunk under
       // EARLIER request shapes (e.g. pre-carrier text-only requests) — the
       // klaxon must go quiet the moment the span is actually covered, or
       // stale records alarm forever and bury the real alarms.
-      await this.clearQuarantineForCompressedChunk(chunk);
+      await this.clearQuarantineForCompressedChunk(chunk, sourceBranch);
       if (successfulTrace) successfulTrace.persisted = true;
       if (successfulTrace?.expandedParentId) {
         logCompressionCall({
           event: 'compression:curve-succeeded',
           operation: 'compress_l1',
           metadata: successfulTrace,
-        }, this.ns);
+        }, this.ns, quarantineRecord.chunkSourceHash);
       }
 
       // The summary is written. A strategy let go of, or loaded again, while
@@ -13413,14 +15249,16 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       this.checkMergeThreshold();
     } catch (error) {
       if (error instanceof Error && error.name === 'CompressionBranchDiscard') {
-        if (carriedMessageLeft) {
-          // Another instance's let-go of a row of the span is taken up first,
-          // as the checks after a call take it up, so tick's rebuild starts
-          // from the store's records rather than this instance's.
-          this.takeUpSpanLetGoElsewhere(chunk, recordSources, ctx, spanOrdinals, `discarding the compression of the chunk from ${chunk.messages[0]?.id ?? '?'}`);
-          onCarriedMessageLeft?.();
+        if (carriedLeft && !this.takeUpSpanLetGoElsewhere(chunk, recordSources, ctx, spanOrdinals, 'discarding its compression')) {
+          this.rebuildChunks(ctx.messageStore);
         }
         return;
+      }
+      // No failure: compressChunkHierarchical runs the chunk again on the
+      // fallback model, and settles this call's waiters with that run's end.
+      if (error instanceof CompressionModelBlocked) {
+        blockedRerun = error;
+        throw error;
       }
       // A host's withdrawal isn't a failure: the host asked for it, so its
       // receipts say withdrawn rather than carrying an error, a moved
@@ -13463,15 +15301,15 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       inFlightError = error;
       throw error;
     } finally {
-      settleInFlight({
+      if (blockedRerun) blockedRerun.settleJoined = settleInFlight;
+      else settleInFlight({
         ...(inFlightError !== undefined ? { error: inFlightError, membrane: ctx.membrane } : {}),
-        ...(inFlightError === undefined &&
-          (this.compressionBranchGeneration !== sourceBranch.strategyGeneration || carriedMessageLeft)
+        ...(inFlightError === undefined && (carriedLeft || this.compressionBranchGeneration !== sourceBranch.strategyGeneration)
           ? { discarded: true }
           : {}),
       });
       if (inFlight.get(inFlightKey) === inFlightCompletion) inFlight.delete(inFlightKey);
-      for (const trace of attemptTraces) {
+      for (const trace of attemptTraces) withCompressionLog(() => {
         logCompressionCall({
           event: 'compression:attempt',
           operation: 'compress_l1',
@@ -13481,9 +15319,9 @@ export class AutobiographicalStrategy implements ResettableStrategy {
             model,
             ...trace,
           },
-        }, this.ns);
-      }
-      logCompressionCall({
+        }, this.ns, quarantineRecord.chunkSourceHash);
+      }, this.ns, `compression attempt receipt diagnostic failed: chunk=${quarantineRecord.chunkSourceHash}`);
+      withCompressionLog(() => logCompressionCall({
         operation: 'compress_l1',
         // The DISPATCHED bytes, read off the request object — deliberately
         // NOT ctx.systemPrompt again. This finally runs after an awaited
@@ -13507,17 +15345,21 @@ export class AutobiographicalStrategy implements ResettableStrategy {
           prior_summary_count: priorSummaries.length,
           prior_summary_count_kept: keptSummaries.length,
           prior_summary_tokens: recallTokens,
+          ...(!sourceOnly && excludedSummaryIds.length > 0 ? { excluded_summary_ids: excludedSummaryIds } : {}),
           has_doc_context: docContext !== null,
           doc_context: docContext,
           target_tokens: targetTokens,
-          model,
+          // The model whose answer the ladder took: the fallback model where
+          // its rung wrote the summary, as the entry's provenance says.
+          model: successfulTrace?.model ?? model,
           latency_ms: Date.now() - callStart,
           summary_id: logSummaryId,
           ...(logWithdrawn ? { withdrawn: true } : {}),
         },
         response: summarizeTelemetryText(logResponse),
         error: logError,
-      }, this.ns);
+      }, this.ns, quarantineRecord.chunkSourceHash), this.ns,
+        `compression receipt diagnostic failed: chunk=${quarantineRecord.chunkSourceHash}`);
     }
   }
 
@@ -13628,6 +15470,67 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     };
   }
 
+  /** Exclude an unprovable root, not its neighbours. Marking it held lets
+   * the run grammar treat the hole as a boundary, so an older short run
+   * can't wait forever for members on the far side of the refused source. */
+  private holdUnprovenMergeSources(
+    input: StoreRunsInput<SummaryEntry>, sources: readonly SummaryEntry[],
+    strict?: { stored?: MergeOfferView['lineage'] },
+  ): StoreRunsInput<SummaryEntry> {
+    const position = this._storeOrderSource ? this._storeOrder : strict ? input.position : undefined;
+    if (!position || sources.length === 0) return input;
+    const stored = strict?.stored;
+    const held = new Set(input.held);
+    const liveL1 = this.mergeLiveL1Ids(stored ?? undefined);
+    for (const source of sources) {
+      if (held.has(source.id)) continue;
+      const problem = stored === null ? 'durable summary lineage is unavailable'
+        : strict && !placeOf(source, position) ? 'source position unresolved in the live listing'
+        : this.mergeLeafProblem([source], position, stored, undefined, undefined, undefined, liveL1);
+      if (!problem) continue;
+      held.add(source.id);
+      this.warnMergeExclusion(source.id, `L${source.level} ${source.id}: lineage_unverifiable — ${problem}`);
+    }
+    return { ...input, held };
+  }
+
+  private offeredMergeRuns(input: StoreRunsInput<SummaryEntry>, level: number, sources: readonly SummaryEntry[]) {
+    const { runs, excluded }: LevelRuns<SummaryEntry> = runsAtLevel(input, level, sources);
+    for (const { id, detail } of excluded) this.warnMergeExclusion(id, detail);
+    return runs;
+  }
+
+  /** Regroup the unoffered part of a run after an authorization refusal.
+   * A rejected group already had enough members to offer; do not make a
+   * proven fragment at its end wait for the full threshold again. */
+  private *provenMergeGroups(
+    input: StoreRunsInput<SummaryEntry>, level: number, run: MergeRun<SummaryEntry>, threshold: number,
+    view: MergeOfferView, rest = false, checkDurable = false,
+  ): Iterable<SummaryEntry[]> {
+    let offered = 0;
+    for (const group of runGroups(run, threshold, rest)) {
+      const regroup: { offending: Set<string>; reason?: string; checkDurable: boolean } =
+        { offending: new Set(), checkDurable };
+      if (!this.mergeOfferBlocked(level + 1, group, view, regroup)) {
+        yield group;
+      } else if (regroup.reason) {
+        const held = new Set(input.held);
+        for (const source of group) {
+          if (regroup.offending.size > 0 && !regroup.offending.has(source.id)) continue;
+          held.add(source.id);
+          this.warnMergeExclusion(source.id, `L${level} ${source.id}: ${regroup.reason}`);
+        }
+        const split = { ...input, held };
+        const remaining = run.members.slice(offered).map(({ s }) => s);
+        for (const part of this.offeredMergeRuns(split, level, remaining)) {
+          yield* this.provenMergeGroups(split, level, part, threshold, view, true, regroup.checkDurable);
+        }
+        return;
+      }
+      offered += group.length; // already offered or vetoed by provider quarantine
+    }
+  }
+
   protected contiguousMergeCandidates(
     unmerged: SummaryEntry[],
     threshold: number,
@@ -13637,8 +15540,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     // message (issue #122's head ratchet) is adjacent to the frontier in
     // record order and to the chronicle's opening in store order.
     const level = unmerged[0]!.level ?? 1;
-    const { runs, excluded }: LevelRuns<SummaryEntry> = runsAtLevel(this.mergeRunsInput(), level, unmerged);
-    for (const { id, detail } of excluded) this.warnMergeExclusion(id, detail);
+    const input = this.holdUnprovenMergeSources(this.mergeRunsInput(), unmerged);
+    const runs = this.offeredMergeRuns(input, level, unmerged);
     if (threshold < 2) return runs.length > 0 ? runs[0]!.members.slice(0, threshold).map((x) => x.s) : null;
 
     // ONLY THE NEWEST RUN CAN GROW (2026-07-12 starvation fix). Summaries are
@@ -13659,9 +15562,9 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     // L1 merge is queued to bring the count back down (speculativeCapHolds),
     // so the retry that fills the hole comes once the count is back under
     // the cap or no L1 merge is left queued.
+    const view: MergeOfferView = {};
     for (const run of runs) {
-      const [group] = runGroups(run, threshold);
-      if (group) return group;
+      for (const group of this.provenMergeGroups(input, level, run, threshold, view)) return group;
     }
     return null;
   }
@@ -13683,6 +15586,12 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    *   so it merges as an interior run, as the plan projected. Off, the
    *   level's last run reads as the newest, and a run of seven takes five
    *   and leaves two to wait for growth that won't come beside them.
+   * - **Carries wait with the picks:** with `carryStrandedSummaries` set, the
+   *   check carries at a level only once nothing below it is left to land,
+   *   and reads which summaries stand alone as the planner does, so a
+   *   summary alone in a level's last run is carried where a higher summary
+   *   follows it. The plan projects the same carries when it is made with
+   *   the setting (`RepairRunsConfig.carryStrandedSummaries`).
    */
   protected landsAsPlanned(): boolean {
     return false;
@@ -13701,12 +15610,22 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       return;
     }
     this.mergePicksDeferred = false;
+    // Merge discovery now proves leaves against the actual listing, not the
+    // chunk positions it can infer after an append. A semantic chunker can
+    // rebuild without refreshing that listing.
+    if (!this.chunkPersistenceEnabled && this.hostContext) {
+      this.refreshStoreOrder(this.hostContext.messageStore.getAll());
+    }
     if (this.config.speculativeProduction) {
       this.checkMergeThresholdRecursive();
       return;
     }
 
     const threshold = this.config.mergeThreshold ?? 6;
+
+    // This check reads L1 and L2, so an L1 is the one level a carry lands
+    // where a merge can take it.
+    if (this.config.carryStrandedSummaries) this.carryStranded(1, this.mergePositionIndex());
 
     // IDs that are already part of a queued merge — exclude them from
     // eligibility so we don't re-enqueue.
@@ -13719,7 +15638,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
 
     // Check L1 → L2
     const unmergedL1 = this.summaries.filter(
-      s => s.level === 1 && !s.mergedInto && !queuedL1.has(s.id),
+      s => s.level === 1 && !getSummaryParentId(s) && !queuedL1.has(s.id),
     );
     const l1Run = this.contiguousMergeCandidates(unmergedL1, threshold);
     if (l1Run) {
@@ -13732,7 +15651,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
 
     // Check L2 → L3
     const unmergedL2 = this.summaries.filter(
-      s => s.level === 2 && !s.mergedInto && !queuedL2.has(s.id),
+      s => s.level === 2 && !getSummaryParentId(s) && !queuedL2.has(s.id),
     );
     const l2Run = this.contiguousMergeCandidates(unmergedL2, threshold);
     if (l2Run) {
@@ -13777,7 +15696,11 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     for (const s of this.summaries) {
       if (s.level > maxLevel) maxLevel = s.level;
     }
+    // Carries come first at each level, lowest level first: what one makes
+    // stands a level up, where this pass reads it next.
+    const carryAt = this.config.carryStrandedSummaries ? this.mergePositionIndex() : undefined;
     for (let level = 1; level <= maxLevel; level++) {
+      if (carryAt) this.carryStranded(level, carryAt);
       const queued = queuedSources.get(level) ?? new Set();
       const unmerged = this.summaries.filter(
         s => s.level === level && !getSummaryParentId(s) && !queued.has(s.id),
@@ -13794,25 +15717,184 @@ export class AutobiographicalStrategy implements ResettableStrategy {
   }
 
   /**
+   * The carry rule (`carryStrandedSummaries`) at one level: each summary of
+   * `level` the rule takes (merge-runs.ts carriesAtLevel) gets a parent a
+   * level up that is the same memory, with no model call (carry). It runs to
+   * a fixed point, since a carry can put a higher summary beside another
+   * that had none. The merge check calls it before it picks at `level`, from
+   * the lowest level up, so a carried entry is read at its new level in the
+   * same pass: there it joins a run and merges as any summary does, or
+   * stands alone again and is carried again, never above the highest summary
+   * beside it. Under a drain the check waits for both queues first
+   * (landsAsPlanned), so a carry never comes before work below it lands.
+   *
+   * Nothing is carried while the compression quarantine can't be read, since
+   * the holes beside a summary can't be named then, or where the store holds
+   * a candidate differently from this instance: another instance sharing the
+   * store parented or dropped it, and this one takes that up when its next
+   * merge or compression reads the store.
+   */
+  private carryStranded(level: number, position: Map<MessageId, number>): void {
+    for (;;) {
+      const base = this.mergeRunsInput(position);
+      const roots = this.summaries.filter((s) => s.level === level && !getSummaryParentId(s) && !base.queued.has(s.id));
+      const input = this.holdUnprovenMergeSources(base, roots, {});
+      const found = runsAtLevel(input, level, roots);
+      if (found.wide.length === 0 && strandedIn(found.runs).length === 0) return;
+      let holes: RunHole[];
+      try {
+        holes = this.mergeHoles(position, input.held, this.readCompressionQuarantineProjection());
+      } catch {
+        return;
+      }
+      const sources = carriesAtLevel(input, level, holes, (s) => this.ownedLeafRows(s), found).map((x) => x.s);
+      if (sources.length === 0) return;
+      const confirmed = this.holdUnprovenMergeSources(input, sources, { stored: this.readMergeLineage() });
+      const proven = sources.filter((s) => !confirmed.held.has(s.id));
+      if (proven.length === 0) return;
+      for (const source of proven) this.carry(source);
+    }
+  }
+
+  /**
+   * Write the parent that carries `source` up a level: the same memory under
+   * a new id (its text, its verbatim response blocks, its token count, its
+   * range, when it was written and by which request), with `source` as its
+   * one source and `carriedFrom` naming it. The source is marked merged into
+   * it, as a merge marks its sources. No model is called, so nothing here
+   * counts as a compression call, a landing or a failure, and since it keeps
+   * `created`, the debt report's last mint doesn't move.
+   */
+  private carry(source: SummaryEntry): void {
+    const { parentId: _parentId, mergedInto: _mergedInto, ...memory } = source;
+    const entry: SummaryEntry = {
+      ...memory,
+      id: `L${source.level + 1}-${this.nextSummaryIdCounter()}`,
+      level: source.level + 1,
+      sourceLevel: source.level,
+      sourceIds: [source.id],
+      sourceRange: { first: source.sourceRange.first, last: source.sourceRange.last },
+      ...(source.responseContent ? { responseContent: [...source.responseContent] } : {}),
+      carriedFrom: source.id,
+    };
+    this.pushSummary(entry);
+    this.setMergedInto(source, entry.id);
+    logCompressionCall({
+      event: 'summary:carried',
+      metadata: { summary_id: entry.id, carried_from: source.id, level: entry.level, tokens: entry.tokens },
+    }, this.ns);
+  }
+
+  /**
+   * The messages a summary stands for: its leaves through the L1s that are
+   * ownership (liveL1Ids), as the load-time audit reads them. A superseded
+   * L1 generation stands for none.
+   */
+  private ownedLeafRows(summary: SummaryEntry): MessageId[] {
+    const live = this.liveL1Ids();
+    const rows: MessageId[] = [];
+    const seen = new Set<string>();
+    const walk = (s: SummaryEntry): void => {
+      if (seen.has(s.id)) return;
+      seen.add(s.id);
+      if (s.sourceLevel === 0 || s.level === 1) {
+        if (live.has(s.id)) for (const id of s.sourceIds) rows.push(id);
+        return;
+      }
+      for (const id of s.sourceIds) {
+        const child = this.summaryById(id);
+        if (child) walk(child);
+      }
+    };
+    walk(summary);
+    return rows;
+  }
+
+  /**
+   * What the carry rule would do from the store as it stands, whether or not
+   * `carryStrandedSummaries` is set: each carry it would make and each merge
+   * that would then land, in order, with no call failing and nothing new
+   * arriving (merge-runs.ts projectLadder). A step names what it makes
+   * (`as`), which a later step can take: `L3-7^4` is L3-7 carried to L4, and
+   * `merge#1` the first merge listed. A merge's `sourceTokens` are what its
+   * sources hold together; the tokens of a source an earlier listed merge
+   * writes aren't known, so they aren't counted, and `unwritten` says how
+   * many such sources it has. `alreadyQueued` marks a merge the stored queue
+   * holds, which runs with or without the rule.
+   *
+   * `asDrain` reads the store as a drain does (landsAsPlanned): a run with a
+   * higher summary after it can't grow, and picks go one at a time from the
+   * lowest level. Otherwise it reads as a resident's own merge check does,
+   * where each level's last run is the newest and waits to grow, so a
+   * summary alone in it is not carried. It reads the compression quarantine
+   * ledger afresh, as getStrandedSummaries does, and where that or the
+   * projection fails it returns an `error` in place of the list. It writes
+   * nothing, and never throws.
+   *
+   * A drain compresses every chunk its compression queue holds before its
+   * merge check carries or picks anything, and the steps don't project the
+   * L1s those chunks land. So read as a drain, `chunksWaiting` counts the
+   * queued chunks no compression quarantine holds, when there are any: the
+   * steps are then provisional, since an L1 that lands beside a summary
+   * listed here gives it a partner, or stands alone beside it, and what
+   * follows differs. Preview again once they have landed. It counts the
+   * chunks this instance queued when it opened the store; messages no chunk
+   * record holds yet, which a drain chunks and compresses too, aren't
+   * counted. A resident's own check waits for no chunk, so that reading
+   * gives no count.
+   */
+  previewCarries(options: { asDrain?: boolean } = {}): { steps: LadderStep[]; chunksWaiting?: number } | { steps: null; error: string } {
+    try {
+      const order = this.mergePositionIndex();
+      const asDrain = options.asDrain ?? this.landsAsPlanned();
+      const view: MergeOfferView = {};
+      const input = this.holdUnprovenMergeSources(
+        { ...this.mergeRunsInput(order), planning: asDrain }, this.summaries.filter((s) => !getSummaryParentId(s)),
+        { stored: this.readMergeLineage(view) },
+      );
+      const queue = this.mergeQueue.filter((m) =>
+        queuedMergeRuns(m, (id) => this.summaryById(id), getSummaryParentId, order, input.held) &&
+        !this.liveMergeProblem(m.level, m.sourceIds.map((id) => this.summaryById(id)!), undefined, true, view));
+      const holes = this.mergeHoles(order, input.held, this.readCompressionQuarantineProjection());
+      // A quarantined chunk is a hole of level 0 over its messages: it lands nothing.
+      const quarantined = (chunk: Chunk): boolean => chunk.messages.some((message) => {
+        const at = order.get(message.id);
+        return at !== undefined && holes.some((hole) => hole.level === 0 && hole.first <= at && at <= hole.last);
+      });
+      const chunksWaiting = !asDrain ? 0 : this.compressionQueue.filter((index) => {
+        const chunk = this.chunks[index];
+        return chunk !== undefined && !chunk.compressed && !quarantined(chunk);
+      }).length;
+      return {
+        steps: projectLadder(input, {
+          threshold: this.config.mergeThreshold ?? 6,
+          everyLevel: !!this.config.speculativeProduction,
+          carry: true,
+          holes,
+          leaves: (s) => this.ownedLeafRows(s),
+          queue,
+        }),
+        ...(chunksWaiting > 0 ? { chunksWaiting } : {}),
+      };
+    } catch (thrown) {
+      return { steps: null, error: carryPreviewFailedMessage(thrown) };
+    }
+  }
+
+  /**
    * Merge N summaries at one level into a single summary at the next level.
    * Uses self-voice consolidation prompt.
    *
    * Resolves true when it wrote the merged parent. It resolves false, having
-   * written nothing, when it skips the entry with no call (a source missing,
-   * already parented or held out of merges, a source that had messages and
-   * has none left in the view, or a crossed merge refused), when its branch
-   * went stale during the call, or when its sources were parented while the
-   * call was out. tick drops a skipped entry from the queue unless the skip
-   * dropped it already, as a refused crossed merge, an entry holding a held
-   * source and one with a source that had messages and has none left do, or
-   * replaced the queue with the store's, as one that took up another
-   * instance's state does: a later tick then drops the entry from that
-   * queue, if it holds it. Any answer
+   * minted no summary, when authorization fails before send or after a
+   * provider response (e.g. a hold, changed ownership or a stale branch). tick drops a skipped entry from the queue unless
+   * the skip dropped it already, as a refused crossed merge and an entry
+   * holding a held source do, or replaced the queue with the store's, as one
+   * that took up another instance's state does: a later tick then drops
+   * the entry from that queue, if it holds it. Any answer
    * from the provider resumes the lane, a refusal included, but only a
    * written merge is a landing (noteCompressionLanded). A hold placed on the
-   * span during the call keeps a valid answer out, and a removal of a message
-   * its request carries keeps the request, or its retry without reasoning,
-   * from going out (MergeDiscard).
+   * span during the call keeps a valid answer out (MergeHoldDiscard).
    */
   protected async executeMerge(
     targetLevel: SummaryLevel,
@@ -13827,9 +15909,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       throw new Error('No membrane instance for merge');
     }
 
-    const sources = sourceIds
-      .map(id => this.summaries.find(s => s.id === id))
-      .filter((s): s is SummaryEntry => s != null);
+    const sources = sourceIds.map((id) => this.summaryById(id)).filter((s): s is SummaryEntry => s != null);
 
     if (sources.length !== sourceIds.length) {
       this.diag.warn('executeMerge: some source summaries not found, skipping');
@@ -13868,7 +15948,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
           `sharing it, or a write of this one's that failed) (${droppedBefore.map((source) => source.id).join(', ')}); ` +
           'skipping stale queue entry',
       );
-      this.rechunk(ctx.messageStore);
+      this.rebuildChunks(ctx.messageStore);
       return false;
     }
     // A row under a source is out of the window though the store's
@@ -13890,7 +15970,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     // what the check after the call compares with.
     const leafRows = this.leafRowsOf(sources);
     const outBefore = this.rowsOutOfWindow(leafRows, ctx);
-    const movedBefore = this.rowsMovedInWindow(leafRows, ctx).filter((id) => !outBefore.includes(id));
+    const movedBefore = this.mergeRowsMovedInWindow(sources, leafRows, ctx).filter((id) => !outBefore.includes(id));
     if (outBefore.length > 0 || movedBefore.length > 0) {
       this.diag.warn(
         `executeMerge: row(s) [${[...outBefore, ...movedBefore].join(', ')}] under its sources left the window ` +
@@ -13902,59 +15982,36 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     }
     const leafOrdinals = this.windowOrdinalsOf(leafRows, ctx);
 
-    // A held source (mergeHeldSourceIds: an operator hold, or a source a
-    // merge-quarantine record holds out of merges) invalidates the entry the
-    // same way: it was queued before the hold, as a queue from an older
-    // version, one persisted before an operator hold was set, or a direct
-    // caller's overlapping group can be. A holding record's own group is
-    // retried only by clearMergeQuarantine, which deletes the record first.
-    this.refreshStoreOrder(ctx.messageStore.getAll());
-    const position = this.mergePositionIndex();
-    const held = this.mergeHeldSourceIds(position);
-    const heldSources = sources.filter((source) => held.has(source.id));
-    if (heldSources.length > 0) {
-      this.diag.warn(
-        `executeMerge: ${heldSources.length}/${sources.length} source(s) held out of merges ` +
-          `(${heldSources.map((source) => source.id).join(', ')}); skipping stale queue entry`,
-      );
-      // The merge check left the entry's other sources out while it was
-      // queued: drop it now and offer them, as refuseCrossedMerge does.
-      const head = this.mergeQueue[0];
-      if (head && head.sourceIds === sourceIds) this.dequeueMerge();
-      this.checkMergeThreshold();
-      return false;
-    }
-
-    // Last line of defence: a crossed node is never minted. Whatever enqueued
-    // this group (threshold pass, demand path, a persisted queue from an older
-    // grammar, an operator), the sources must be one level below the target
-    // and strictly adjacent in store order (the strategy's view: the
-    // window's order once a host presents), with no listed message between
-    // them (mergePositionIndex).
-    const topology = this.mergeTopologyProblem(targetLevel, sources, position);
-    if (topology) {
-      const summaryById = this.summaryIndex();
-      const emptied = sources.filter((source) => {
-        const leaves = new Set<MessageId>();
-        this.expandSummaryToLeafMessageIds(source, summaryById, leaves);
-        return leaves.size > 0 && [...leaves].every((id) => this.hasLeftView(id, ctx.messageStore));
-      });
-      const rest = sources.filter((source) => !emptied.includes(source));
-      const restProblem = rest.length >= 2 ? this.mergeTopologyProblem(targetLevel, rest, position) : null;
-      if (emptied.length > 0 && !restProblem) {
-        this.diag.warn(
-          `executeMerge: ${emptied.length}/${sources.length} source(s) have no message left ` +
-            `(${emptied.map((source) => source.id).join(', ')}); skipping stale queue entry, whose merge ` +
-            `check found: ${topology}`,
-        );
-        const head = this.mergeQueue[0];
-        if (head && head.sourceIds === sourceIds) this.dequeueMerge();
-        this.checkMergeThreshold();
+    // An edit can reveal a row between or inside sources without moving
+    // any source row. A sibling can quarantine them without editing them.
+    // Only explicit external memory work can exempt its own provider record.
+    // Capture the authorized payload, including locally editable text and
+    // provenance, before request preparation or a provider await.
+    const lineage = new Map<string, string>();
+    let logDiscardReason: string | undefined;
+    const sourcesRunnable = (outcome: string, atEntry = false, refusedAlone?: MergeAsk): boolean => {
+      this.refreshStoreOrder(ctx.messageStore.getAll());
+      const held = this.mergeHeldSourceIds(this._storeOrder, this.externalWork?.mergeRecordKey);
+      const heldSources = sources.filter((source) => held.has(source.id));
+      if (heldSources.length > 0) {
+        logDiscardReason = 'merge_source_held';
+        if (refusedAlone) this.markRefusedAlone(sourceIds, [refusedAlone]);
+        const discarded = this.discardQueuedMerge(targetLevel, sourceIds);
+        this.diag.warn(`executeMerge: source(s) held out of L${targetLevel} merge (${heldSources.map((s) => s.id).join(', ')}); ${outcome}`);
+        // Offer the remaining sources unless a sibling already handled
+        // this entry and may have picked new work from a newer summary view.
+        if (atEntry && discarded !== false) this.checkMergeThreshold();
         return false;
       }
-      this.refuseCrossedMerge(targetLevel, sourceIds, restProblem ?? topology);
-      return false;
-    }
+      const problem = this.liveMergeProblem(targetLevel, sources, lineage);
+      if (problem) {
+        logDiscardReason = problem.outcome;
+        this.refuseCrossedMerge(targetLevel, sourceIds, problem.reason, problem.outcome);
+        return false;
+      }
+      return true;
+    };
+    if (!sourcesRunnable('skipping stale queue entry', true)) return false;
 
     if (this.familyWaitsForTools(ctx.tools)) {
       this.diag.warn(`[autobiographical] deferring L${targetLevel} merge: host has not provided tool definitions yet (ctx.tools empty; Fable/Mythos-family summarizer refuses tools-less requests) — will retry after tools are pushed`);
@@ -13964,10 +16021,24 @@ export class AutobiographicalStrategy implements ResettableStrategy {
 
     const targetTokens = this.config.summaryTargetTokens ?? 2000;
     const participant = this.config.summaryParticipant ?? 'Claude';
+    // The fallback-model rung (see recordMergeRejection) sends the request of
+    // a first attempt, so it counts as one for everything an attempt count
+    // changes below.
+    const fallbackModel = this.mergeQueue[0]?.sourceIds === sourceIds && this.mergeQueue[0]?.fallbackModel === true
+      ? this.config.compressionFallbackModel
+      : undefined;
+    // An entry moved to the fallback model by a provider's policy block of the
+    // compression model (recordMergeRejection) takes its attempts there as
+    // they would go on the compression model. Work an operator runs
+    // (externalWork) sends nothing to a provider, so it reads no block: its
+    // request is main's.
+    const normalLadder = !fallbackModel || (!this.externalWork && this.mergeQueue[0]?.blockedModel !== undefined);
     const mergeAttempts =
-      this.mergeQueue[0]?.sourceIds === sourceIds ? (this.mergeQueue[0]?.attempts ?? 0) : 0;
+      normalLadder && this.mergeQueue[0]?.sourceIds === sourceIds ? (this.mergeQueue[0]?.attempts ?? 0) : 0;
     const mergeAttemptLimit = Math.max(1, this.config.mergeAttemptLimit ?? 5);
-    const mergeSourceOnly = this.config.compressionMergeSourceOnly === true ||
+    const queued = this.mergeQueue[0]?.sourceIds === sourceIds ? this.mergeQueue[0] : undefined;
+    const lastTry = queued?.refusedRun !== undefined || (queued !== undefined && normalLadder && this.refusedMergeAsksAlone(queued));
+    const mergeSourceOnly = this.config.compressionMergeSourceOnly === true || lastTry ||
       (this.config.compressionMergeSourceOnlyFallback === true &&
         mergeAttempts >= mergeAttemptLimit - 1);
 
@@ -13999,6 +16070,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     // summary's own text carries: one written before this as-of rule may
     // say what came after its history.
     const llmMessages: Array<{ participant: string; content: ContentBlock[] }> = [];
+    const offered: Array<{ id: MessageId; content: ContentBlock[] }> = [];
 
     // Build lookup maps
     const summariesById = new Map<string, SummaryEntry>();
@@ -14036,15 +16108,17 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     // leaf coverage of live summaries (one-to-one rule, see the L1 site).
     //
     // The unmerged frontier of summaries whose source range is before the
-    // merge range and which aren't part of the merge tree. Originally this
+    // merge range and which aren't part of the merge tree or left out
+    // (requestExclusions). Originally this
     // was filtered to `level === 1` (the "L1 fidelity for prior content"
     // intent) but at 4000+ messages that produces hundreds of L1s and
     // overflows the model window. Switching to the unmerged frontier
     // (`!mergedInto`) lets a merged L1 drop out in favour of its L2/L3
     // parent — the same rule used everywhere else and now in
     // `compressChunkHierarchical`. The cap below is the defense-in-depth.
+    const { messageIds: quarantinedIds, summaryIds: heldSummaryIds } = this.requestExclusions(this.quarantinedChunkSources());
     const priorStart = new Map<string, number>();
-    const priorSummariesAll = this.summaries
+    const summariesBefore = this.summaries
       // Skip empty-content summaries (see compressChunkHierarchical): an empty
       // text block in the merge recall header 400s and stalls compression.
       .filter((s) => !s.mergedInto && !!s.content && s.content.trim().length > 0)
@@ -14059,6 +16133,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         return firstIdx >= 0 && firstIdx < mergeStartIdx;
       })
       .sort((a, b) => priorStart.get(a.id)! - priorStart.get(b.id)!);
+    const priorSummariesAll = summariesBefore.filter((s) => !heldSummaryIds.has(s.id));
+    const excludedSummaryIds = summariesBefore.filter((s) => heldSummaryIds.has(s.id)).map((s) => s.id);
 
     // Leaf coverage of every live summary — the rendering authority
     // (one-to-one invariant; see compressChunkHierarchical). Uses the
@@ -14078,7 +16154,6 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     for (const s of priorSummariesAll) {
       this.expandSummaryToLeafMessageIds(s, summariesById, priorSummaryMessageIds);
     }
-    const quarantinedIds = this.quarantinedMessageIds(this.quarantinedChunkSources());
 
     // ---- 1b. HEAD WINDOW (raw, FIRST, ownership-capped) ----
     //
@@ -14098,19 +16173,17 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     // merge over history from before a head-window reset is given the head
     // that history followed. Clipped at a hold there, as before.
     const { start: headStartIdx, end: headEndIdx } = this.headAsOf(ctx.messageStore, mergeStartIdx);
-    const mergeOffered: Array<{ id: MessageId; content: ContentBlock[] }> = [];
-    let carriedIds: MessageId[] = [];
     let headCoveredSkipped = 0;
     for (let i = headStartIdx; !mergeSourceOnly && i < headEndIdx && i < allMessages.length; i++) {
       const m = allMessages[i];
       if (priorSummaryMessageIds.has(m.id) || sourceLeafIds.has(m.id)) {
-        headCoveredSkipped++;
+        if (sourceLeafIds.has(m.id) || !quarantinedIds.has(m.id)) headCoveredSkipped++;
         continue;
       }
       if (quarantinedIds.has(m.id)) continue;
       const content = compressionInputContent(m.content);
+      offered.push({ id: m.id, content });
       llmMessages.push({ participant: m.participant, content });
-      mergeOffered.push({ id: m.id, content });
     }
     if (headCoveredSkipped > 0) {
       this.diag.warn(
@@ -14197,8 +16270,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         if (sourceLeafIds.has(m.id)) continue;
         if (quarantinedIds.has(m.id)) continue;
         const content = compressionInputContent(m.content);
+        offered.push({ id: m.id, content });
         llmMessages.push({ participant: m.participant, content });
-        mergeOffered.push({ id: m.id, content });
       }
     }
 
@@ -14221,11 +16294,14 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     // First attempts stay byte-identical (KV/behavior stability); bounded
     // fidelity loss only on the degraded retry, and the summaries shown are
     // the agent's own words, so nothing is falsified.
-    const refusalFallback =
+    const refusalFallback = lastTry || (
+      normalLadder &&
       this.mergeQueue[0]?.sourceIds === sourceIds &&
       (this.mergeQueue[0]?.attempts ?? 0) > 0 &&
       (this.mergeQueue[0]?.hadRefusal === true ||
-        this.mergeQueue[0]?.lastStopReason === 'refusal');
+        this.mergeQueue[0]?.lastStopReason === 'refusal'));
+    const alone = refusalFallback && llmMessages.length === 0;
+    if (queued) this.mergesAskedAlone.delete(queued);
     if (refusalFallback) {
       this.diag.warn(
         `[autobiographical] L${targetLevel} merge retry after refusal rejection — ` +
@@ -14238,14 +16314,6 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         sources: sourceIds,
       }, this.ns);
     }
-    const discardIfRemoved = (what: string): void => {
-      const gone = carriedIds.find((id) => this.hasLeftView(id, ctx.messageStore));
-      if (gone === undefined) return;
-      throw new MergeDiscard(
-        `${what} not sent: message ${gone}, which its request carries, left the store or the view; the merge ` +
-          'stays queued, and the next tick builds it again from the messages still there',
-      );
-    };
     for (const src of sources) {
       if (refusalFallback) {
         // Emit the source itself as a recall pair, whatever its level.
@@ -14263,8 +16331,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
           const m = messageById.get(messageId);
           if (m) {
             const content = compressionInputContent(m.content);
+            offered.push({ id: m.id, content });
             llmMessages.push({ participant: m.participant, content });
-            mergeOffered.push({ id: messageId, content });
           }
         }
       } else {
@@ -14306,22 +16374,16 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     }
     let mergeInstructionText = this.applyIdentityReminder(
       refusalFallback
-        ? // Fallback payload shows the sources THEMSELVES, so the "content
-          // one level deeper" description the standard getters derive would
-          // be wrong — call the formatters with the sources' own level.
-          // Reading-mode is skipped too: it narrates raw shards the model
-          // is no longer being shown.
-          sources.length > 0 && sources.every((s) => s.witnessed)
-          ? formatWitnessedMergeInstruction(targetLevel, sources[0].level, targetTokens)
-          : formatMergeInstruction(targetLevel, sources[0].level, targetTokens)
+        ? this.getSourceMergeInstruction(targetLevel, sources, targetTokens)
         : mergeReadingContext
           ? this.getReadingMergeInstruction(
               targetLevel,
               sources,
               mergeReadingContext.totalTokens,
               targetTokens,
+              sourceLevelShown,
             )
-          : this.getMergeInstruction(targetLevel, sources, targetTokens),
+          : this.getMergeInstruction(targetLevel, sources, targetTokens, sourceLevelShown),
       // Only a merge whose every source is witnessed takes the witnessed
       // reminder. A mixed merge takes the live instruction and reminder, and
       // its request shows inherited and lived material together, with no
@@ -14331,8 +16393,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       // instruction only through getMergeInstruction: reading mode's
       // instruction has no witnessed variant, and an override that doesn't
       // read them, such as KnowledgeStrategy's, keeps its own. A refusal
-      // fallback calls the base formatters directly, so there they choose it
-      // whatever the mode or the override.
+      // fallback uses getSourceMergeInstruction; without selected wording its
+      // base implementation keeps the original witnessed/general formatter.
       sources.length > 0 && sources.every((s) => s.witnessed),
     );
     if (mergeSourceOnly) {
@@ -14379,8 +16441,6 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       }],
     });
 
-    carriedIds = sentMessageIds(mergeOffered, llmMessages);
-
     // Same bundled-tool-cycle defense as compressChunkHierarchical, after the
     // same separation of recall answers from the agent's raw turns: an L2
     // target, or the raw middle, follows the last ladder answer.
@@ -14412,6 +16472,28 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     // this merge is authored under — and a merge re-summarizes summaries,
     // so an omission here compounds upward through every level of the
     // pyramid.
+    const requestModel = fallbackModel ?? this.requireCompressionModel();
+    // The model a provider's policy block took the entry from
+    // (recordMergeRejection) is not sent it again, whatever the config now
+    // names: with no other model, the block's rejection quarantines it.
+    // Work an operator runs (externalWork) sends nothing to a provider, so
+    // it goes on to its request as it would with no block.
+    if (!this.externalWork && this.mergeQueue[0]?.sourceIds === sourceIds && this.mergeQueue[0]?.blockedModel === requestModel) {
+      throw Object.assign(new Error(`compression model ${requestModel} is blocked for this merge (cyber_policy); not sent`), {
+        type: 'safety', providerErrorCode: 'cyber_policy', notSent: true,
+      });
+    }
+    if (fallbackModel && !normalLadder) {
+      this.diag.warn(
+        `[autobiographical] L${targetLevel} merge refused on every attempt by ${this.config.compressionModel}: ` +
+          `sending the first attempt's request to compressionFallbackModel ${fallbackModel}`,
+      );
+      logCompressionCall({
+        event: 'merge:fallback-model',
+        operation: `merge_l${targetLevel}`,
+        metadata: { target_level: targetLevel, source_ids: sourceIds, model: this.config.compressionModel, fallback_model: fallbackModel },
+      }, this.ns);
+    }
     const request: NormalizedRequest = {
       // Served FIRST, ahead of the head — the live activation's own layout
       // (system prompt -> head -> middle). Conditionally spread rather than
@@ -14437,7 +16519,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       // must keep its pre-seam shape (canonical hash, quarantine identity).
       ...(mintSeamed ? { cacheTtl: this.config.compressionCacheTtl } : {}),
       config: {
-        model: this.requireCompressionModel(),
+        model: requestModel,
         // Generous output ceiling so a memory-write is never truncated mid-thought:
         // targetTokens is a *target*, not a cap, and adaptive models routinely
         // overshoot a ~2k target. Was `* 1.5` (=3000 at the 2k default), which cut
@@ -14470,11 +16552,13 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       );
     }
 
+    const askedAlone = alone ? this.mergeAsk(requestModel, ctx, queued?.again) : undefined;
     const callStart = Date.now();
     let logResponse: string | undefined;
     let logError: string | undefined;
     let logWithdrawn = false;
     let logNewSummaryId: string | undefined;
+    let sends = 0;
     // The request last sent: `dispatchRequest`, or after a carrier
     // rejection its copy with the reasoning stripped. When the call
     // succeeds it is the request the transport accepted, which authored the
@@ -14485,21 +16569,55 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     // no second call. A host's withdrawal (CompressionWithdrawn) keeps its own
     // path on any branch; a cancellation is discarded with the rest, since
     // the generation's end makes one too.
-    const stale = (error: unknown): boolean =>
-      !isCompressionWithdrawn(error) && !this.isCompressionBranchCurrent(sourceBranch);
+    const stale = (error: unknown): boolean => {
+      if (isCompressionWithdrawn(error) || this.isCompressionBranchCurrent(sourceBranch)) return false;
+      logDiscardReason = 'stale_branch';
+      return true;
+    };
+    const carried = sentMessageIds(offered, llmMessages);
+    const requireCarried = (): void => {
+      const gone = carried.find((id) => ctx.messageStore.get(id) === null);
+      if (gone === undefined) return;
+      logDiscardReason = 'carried_message_removed';
+      throw new MergeHoldDiscard(`L${targetLevel} merge request not sent: message ${gone}, which it carries, was removed`);
+    };
+    const requireUnheld = (): void => {
+      if (this.mergeBlockedByHold(sourceIds, ctx.messageStore)) {
+        logDiscardReason = 'compression_hold';
+        throw new MergeHoldDiscard(`L${targetLevel} merge deferred: a compression hold was placed on its span`);
+      }
+    };
+    const mergeStillCurrent = (outcome: string, checkHold = true, refusedAlone?: MergeAsk): boolean => {
+      if (!this.isCompressionBranchCurrent(sourceBranch)) {
+        logDiscardReason = 'stale_branch';
+        return false;
+      }
+      if (this.mergeOvertakenDuringCall(sources, targetLevel, leafOrdinals, ctx, outcome)) {
+        logDiscardReason = 'superseded_sources';
+        return false;
+      }
+      if (checkHold) requireUnheld();
+      return sourcesRunnable(outcome, false, refusedAlone);
+    };
     const rejectedObsolete = (error: unknown): boolean =>
       compressionFailureKind(error) === 'rejection' &&
-      this.mergeOvertakenDuringCall(sources, targetLevel, leafOrdinals, ctx, 'its rejection is not counted, and nothing is written');
+      !mergeStillCurrent(
+        'its rejection is not counted, and nothing is written', false,
+        isCompressionPolicyBlock(error) || compressionErrorType(error) === 'safety' ? askedAlone : undefined,
+      );
     // Preparing the request can run a subclass's prepareCompressionRequest(),
-    // so the currency and the messages the request carries are checked again
-    // just before the call, as each L1 attempt checks them: a generation
-    // ended there, or a carried message gone, makes no call.
+    // so the currency is checked again just before the call, as each L1
+    // attempt checks it: a generation ended there makes no call.
     if (!this.isCompressionBranchCurrent(sourceBranch)) return false;
-    discardIfRemoved(`L${targetLevel} merge`);
 
     try {
+      // Request preparation may have run a host hook since the entry check.
+      if (!mergeStillCurrent('its request is not sent')) return false;
+      requireCarried();
       let response: NormalizedResponse;
       try {
+        sends++;
+        if (queued && askedAlone) this.mergesAskedAlone.set(queued, askedAlone);
         response = await this.callProvider(ctx.membrane, dispatchRequest);
       } catch (error) {
         noteDispatchedModel(error, dispatchRequest);
@@ -14507,8 +16625,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         // would be, before the carrier fallback: no second call follows.
         if (stale(error)) return false;
         // A request-attributable rejection is counted against the queue
-        // entry (recordMergeRejection, through tick), which writes the queue
-        // whole, or quarantines the group at the limit. So the checks after
+        // entry (recordMergeRejection, through tick), which updates its durable retry state
+        // or quarantines the group at the limit. So the checks after
         // the call are made first: where another merge parented a source
         // meanwhile, or a row under one left the window (this instance's
         // onRetracted, or another instance sharing the store, whose writes
@@ -14518,13 +16636,20 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         // Same degraded-mode fallback as the L1 ladder: transport rejected
         // the carrier blocks → retry once text-only, loudly. Only a failure
         // classified as a request-attributable rejection qualifies, which a
-        // host's withdrawal never is, whatever it carries.
+        // host's withdrawal never is, whatever it carries. A provider's policy
+        // block is no carrier rejection, whatever its message says: the
+        // blocked model is not sent the stripped copy (recordMergeRejection
+        // moves the entry to the fallback model, or quarantines it).
         if (
+          isCompressionPolicyBlock(error) ||
           compressionFailureKind(error) !== 'rejection' ||
           !isCarrierTransportRejection(error) ||
           !requestCarriesReasoning(dispatchRequest)
         ) throw error;
-        discardIfRemoved(`L${targetLevel} merge's retry without reasoning`);
+        // A carrier rejection still has a same-attempt retry available.
+        // A hold defers that attempt instead of spending the retry budget.
+        requireUnheld();
+        requireCarried();
         this.diag.error(
           `[autobiographical] transport rejected reasoning carriers on L${targetLevel} merge ` +
             `(${String(error).slice(0, 200)}) — retrying ONCE with text-only recall pairs (degraded mode)`,
@@ -14536,8 +16661,14 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         }, this.ns);
         // Stripping removes only blocks and the messages it empties, so the
         // prepared request stays prepared.
-        acceptedRequest = stripReasoningFromRequest(dispatchRequest);
+        const retryRequest = stripReasoningFromRequest(dispatchRequest);
+        // Diagnostics above can reenter the host. Validate again at send,
+        // with no yield or callback between the check and dispatch.
+        if (!mergeStillCurrent('its carrier retry is not sent')) return false;
+        requireCarried();
+        acceptedRequest = retryRequest;
         try {
+          sends++;
           response = await this.callProvider(ctx.membrane, acceptedRequest);
         } catch (retryError) {
           noteDispatchedModel(retryError, acceptedRequest);
@@ -14557,13 +16688,10 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       // src/mint-preimage.ts). Computed AFTER dispatch because only then is
       // the accepted request known.
       const requestHash = sha256Json(acceptedRequest);
-      if (!this.isCompressionBranchCurrent(sourceBranch)) return false;
-
-      // A summary has one parent, and a source a row under it left the
-      // window with is dropped, so the checks at entry are made again here,
-      // after the call (mergeOvertakenDuringCall). Nothing below awaits
-      // before the writes.
-      if (this.mergeOvertakenDuringCall(sources, targetLevel, leafOrdinals, ctx, 'its summary is not written')) return false;
+      // The live recheck and parent/edge writes share a synchronous JS
+      // turn with no intervening host callbacks. Chronicle excludes other
+      // opens of this store; managers on the open handle share this writer.
+      if (!mergeStillCurrent('its summary is not written', false, response.stopReason === 'refusal' ? askedAlone : undefined)) return false;
 
       // Terminal-disposition gate (2026-08-01): a consolidation may become
       // canonical only after a COMPLETE accepted disposition — `end_turn` +
@@ -14592,7 +16720,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
             stop_reason: stopReason ?? null,
             error_type: errorType ?? null,
             request_hash: requestHash,
-            model: this.requireCompressionModel(),
+            model: requestModel,
           },
         }, this.ns);
         throw new MergeDispositionRejection(
@@ -14604,12 +16732,16 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       // are captured for replay — see the L1 site / captureResponseContent.
       const recoveryEnabled = this.config.recoverLiteralThinkingWrappedCompression === true;
       const onlyTextBlocks = assessment.response.content.every((block) => block.type === 'text');
-      const mergeExtraction = extractCompressionSummaryText(assessment.text, recoveryEnabled && onlyTextBlocks);
+      // An operator's text (externalWork) is stored as given, as at the L1 site.
+      const mergeExtraction = this.externalWork?.by
+        ? { text: assessment.text, recoveredWholeWrapper: false }
+        : extractCompressionSummaryText(assessment.text, recoveryEnabled && onlyTextBlocks);
       const mergedText = mergeExtraction.text;
       const recoveredWholeWrapper = mergeExtraction.recoveredWholeWrapper;
       // A recovered answer has text blocks alone, so it stores no carrier,
-      // as any text-only answer; replay reads its unwrapped `content`.
-      const responseContent = captureResponseContent(assessment.response.content);
+      // as any text-only answer; replay reads its unwrapped `content`. The
+      // fallback model's answer stores none either (see the L1 site).
+      const responseContent = fallbackModel ? undefined : captureResponseContent(assessment.response.content);
       logResponse = mergedText;
 
       // The disposition gate guarantees nonempty PRE-strip text; a
@@ -14627,6 +16759,17 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         throw new MergeDispositionRejection(
           targetLevel, 'unusable_empty', requestHash, 'end_turn',
         );
+      }
+
+      // A late hold forbids landing, not accounting for a terminal rejection.
+      requireUnheld();
+
+      // Provenance the auditor can READ: store the accepted request under the
+      // hash the entry carries, before the entry itself lands. The optional
+      // write can report a diagnostic, so recheck after it before parenting.
+      if (this.config.persistMintPreimages === true) {
+        this.persistMintPreimage(ctx, acceptedRequest, requestHash);
+        if (!mergeStillCurrent('its summary is not written')) return false;
       }
 
       // Compute source range from constituent summaries
@@ -14654,26 +16797,13 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         ...(responseContent ? { responseContent } : {}),
         // Terminal-disposition provenance (see SummaryEntry.provenance):
         // always 'end_turn' post-gate; presence marks the entry gate-verified.
-        provenance: {
-          stopReason: 'end_turn',
-          requestHash,
-          model: this.requireCompressionModel(),
-        },
+        // A text an operator installed has none, as at the L1 site. The
+        // model is the fallback model, where its rung wrote the merge.
+        ...(this.externalWork?.by
+          ? { external: { ...this.externalWork.by, requestHash } }
+          : { provenance: { stopReason: 'end_turn', requestHash, model: requestModel } }),
       };
       logNewSummaryId = newEntry.id;
-
-      // Hold placed mid-request: the answer is kept out, and the merge stays
-      // queued and runs after the release (see MergeDiscard).
-      if (this.mergeBlockedByHold(sourceIds, ctx.messageStore)) {
-        throw new MergeDiscard(
-          `merge ${newEntry.id} discarded: a compression hold was placed on its span mid-request; ` +
-            'the merge stays queued until the hold is released',
-        );
-      }
-
-      // Provenance the auditor can READ: store the accepted request under the
-      // hash the entry carries, before the entry itself lands.
-      this.persistMintPreimage(ctx, acceptedRequest, requestHash);
 
       // Append the new merged entry first, then mark sources. Persist each
       // mergedInto edit individually so chronicle reflects the same shape as
@@ -14683,16 +16813,16 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       // level up that lists it, unless another instance's merge lists it too:
       // see loadPersistedState.)
       this.pushSummary(newEntry);
+      for (const source of sources) {
+        this.setMergedInto(source, newEntry.id);
+      }
+
       if (recoveredWholeWrapper) {
         logCompressionCall({
           event: 'compression:literal-thinking-wrapper-recovered',
           operation: `merge_l${targetLevel}`,
-          metadata: { model: this.requireCompressionModel(), source_count: sourceIds.length, summary_id: newEntry.id },
+          metadata: { model: requestModel, source_count: sourceIds.length, summary_id: newEntry.id },
         }, this.ns);
-      }
-
-      for (const source of sources) {
-        this.setMergedInto(source, newEntry.id);
       }
 
       // Check if this merge triggers a further merge
@@ -14705,8 +16835,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       const withdrawn = compressionFailureKind(error) === 'abort';
       // Disposition rejections already warned + receipted above — don't
       // double-log them as crashes; tick() consumes them for retry policy.
-      if (error instanceof MergeDiscard) {
-        this.diag.warn(`[autobiographical] ${error.message}`);
+      if (error instanceof MergeHoldDiscard) {
+        this.diag.warn(`[autobiographical] ${error.message}; the merge stays queued`);
       } else if (!(error instanceof MergeDispositionRejection) && !withdrawn) {
         this.diag.error(`Failed to merge summaries into L${targetLevel}: ${describeCompressionFailure(error)}`);
       }
@@ -14730,16 +16860,265 @@ export class AutobiographicalStrategy implements ResettableStrategy {
           source_ids: sourceIds,
           source_level: sources[0]?.level ?? null,
           source_level_shown: sourceLevelShown,
+          ...(!mergeSourceOnly && excludedSummaryIds.length > 0 ? { excluded_summary_ids: excludedSummaryIds } : {}),
           target_tokens: targetTokens,
-          model: this.requireCompressionModel(),
+          model: requestModel,
           latency_ms: Date.now() - callStart,
           summary_id: logNewSummaryId,
+          sends,
+          ...(logDiscardReason ? { discard_reason: logDiscardReason } : {}),
           ...(logWithdrawn ? { withdrawn: true } : {}),
         },
         response: summarizeTelemetryText(logResponse),
         error: logError,
       }, this.ns);
     }
+  }
+
+  // ===========================================================================
+  // External memories: text written outside this strategy's compression
+  // calls, for work the provider refuses on every attempt. The tree's shape
+  // stays the strategy's: an operator supplies the text of work the strategy
+  // would do itself, and the text enters where a provider's answer would.
+  // ===========================================================================
+
+  /**
+   * Set while an operator's work runs (exportMemoryRequest,
+   * importExternalMemory). `by` stamps the summary the work writes; without
+   * it the work is run only to read its request, and every change the
+   * strategy would make to its own state on the way is refused
+   * (requireBranchMutation). `mergeRecordKey` is the merge-quarantine record
+   * whose own group it is. It is the instance's, not the call's: compression
+   * running beside the work would read it too, so the work is for a
+   * strategy with no tick or other compression in progress.
+   */
+  private externalWork: { by?: ExternalMemoryProvenance; mergeRecordKey?: string } | null = null;
+
+  /**
+   * The work `target` names, as the strategy would do it now, or an error
+   * saying why it would do none.
+   *
+   * A chunk record's L1: the record's chunk, not yet covered by an L1, and
+   * not one the thin-chunk guard stubs without a request. A quarantined
+   * chunk is such a chunk.
+   *
+   * The next merge into a level, the first of: the group of the oldest
+   * merge-quarantine record at that level that holds its sources
+   * (mergeRecordHolds), in store order, as clearMergeQuarantine would queue
+   * it; the first queued merge into that level that executeMerge would
+   * still run; the group the merge check would queue now
+   * (contiguousMergeCandidates over the level's unparented, unqueued
+   * summaries).
+   */
+  private externalWorkFor(target: MemoryWorkTarget, ctx: StrategyContext): {
+    item: Omit<MemoryWorkItem, 'requestHash'>;
+    mergeRecordKey?: string;
+    run: (ctx: StrategyContext) => Promise<void>;
+  } {
+    this.requireLoadedBranch('externalWorkFor');
+    if ('chunkRecordId' in target) {
+      const chunk = this.chunks.find((c) => c.recordId === target.chunkRecordId);
+      if (!chunk) throw new Error(`no chunk record ${target.chunkRecordId}`);
+      const covered = new Set(this.summaries.filter((s) => s.level === 1).flatMap((s) => s.sourceIds));
+      if (chunk.compressed || chunk.messages.some((m) => covered.has(m.id))) {
+        throw new Error(`chunk ${target.chunkRecordId} is compressed already, or an L1 covers a message of it`);
+      }
+      if (this.thinChunkChars(chunk) !== undefined) {
+        throw new Error(`chunk ${target.chunkRecordId} is a quiet stretch, which the strategy stubs without a request`);
+      }
+      const ids = chunk.messages.map((m) => m.id);
+      return {
+        item: { level: 1, sourceLevel: 0, sourceIds: ids, sourceRange: { first: ids[0]!, last: ids[ids.length - 1]! }, chunkRecordId: target.chunkRecordId },
+        run: (runCtx) => this.compressChunkHierarchical(chunk, runCtx),
+      };
+    }
+
+    const level = target.level;
+    this.refreshStoreOrder(ctx.messageStore.getAll());
+    this.refreshMergeQuarantine();
+    const position = this.mergePositionIndex();
+    const record = [...this.mergeQuarantine.values()]
+      .filter((r) => r.level === level && this.mergeRecordHolds(r, position))
+      .sort((a, b) => a.quarantinedAt - b.quarantinedAt)[0];
+    const held = this.mergeHeldSourceIds(position);
+    const runnable = (ids: readonly string[]): SummaryEntry[] | null => {
+      const sources = ids.map((id) => this.summaryById(id));
+      if (sources.some((s) => !s || getSummaryParentId(s) || held.has(s.id))) return null;
+      return this.liveMergeProblem(level, sources as SummaryEntry[], undefined, false) === null ? sources as SummaryEntry[] : null;
+    };
+    const queued = record ? undefined : this.mergeQueue.find((m) => m.level === level && runnable(m.sourceIds));
+    let sources: SummaryEntry[] | null | undefined;
+    if (record) {
+      [sources] = this.contiguousSourceRuns(record.sourceIds.map((id) => this.summaryById(id)!), position);
+    } else if (queued) {
+      sources = runnable(queued.sourceIds);
+    } else if (this.config.speculativeProduction || level <= 3) {
+      const inQueue = new Set(this.mergeQueue.flatMap((m) => m.sourceIds));
+      sources = this.contiguousMergeCandidates(
+        this.summaries.filter((s) => s.level === level - 1 && !getSummaryParentId(s) && !inQueue.has(s.id)),
+        this.config.mergeThreshold ?? 6,
+      );
+    }
+    if (!sources || sources.length === 0) throw new Error(`the strategy would merge nothing into L${level} now`);
+    // A queued entry keeps its own list: executeMerge reads its retry state by it.
+    const sourceIds = queued ? queued.sourceIds : sources.map((s) => s.id);
+    return {
+      item: {
+        level,
+        sourceLevel: level - 1,
+        sourceIds: [...sourceIds],
+        sourceRange: { first: sources[0]!.sourceRange.first, last: sources[sources.length - 1]!.sourceRange.last },
+      },
+      ...(record ? { mergeRecordKey: record.key } : {}),
+      run: async (runCtx) => {
+        if (!await this.executeMerge(level, sourceIds, runCtx)) return;
+        // What tick does after a merge it ran lands: the entry leaves the
+        // queue, and a record the merge paid off is swept.
+        if (queued && this.mergeQueue.includes(queued)) this.removeMerge(queued);
+        if (record) this.sweepPaidOffMergeQuarantine();
+      },
+    };
+  }
+
+  /** Run the work with `complete` standing where the provider's call would; a withdrawal it throws ends the work quietly. */
+  private async runExternalWork(
+    work: ReturnType<AutobiographicalStrategy['externalWorkFor']>,
+    ctx: StrategyContext,
+    by: ExternalMemoryProvenance | undefined,
+    complete: (request: NormalizedRequest) => Promise<NormalizedResponse>,
+  ): Promise<void> {
+    this.externalWork = { ...(by ? { by } : {}), ...(work.mergeRecordKey ? { mergeRecordKey: work.mergeRecordKey } : {}) };
+    try {
+      await work.run({ ...ctx, membrane: { complete } as unknown as Membrane });
+    } catch (error) {
+      if (!isCompressionWithdrawn(error)) throw error;
+    } finally {
+      this.externalWork = null;
+    }
+  }
+
+  /**
+   * The request the strategy would send now for one piece of work, and the
+   * work it is for. The work runs as tick would run it, up to the call,
+   * which is withdrawn (CompressionWithdrawn) in place of being made, so
+   * nothing is sent, counted or written. A quarantine of the work itself
+   * doesn't stop it. An error when the strategy would make no request for
+   * it as it stands: while it waits on the host's tool definitions, or
+   * where it would change its own state first (skip a group holding a held
+   * source and queue what stands beside it, adopt a summary the store
+   * already holds), a change that is refused, not made.
+   */
+  async exportMemoryRequest(target: MemoryWorkTarget, ctx: StrategyContext): Promise<{ item: MemoryWorkItem; request: NormalizedRequest }> {
+    const work = this.externalWorkFor(target, ctx);
+    let request: NormalizedRequest | undefined;
+    await this.runExternalWork(work, ctx, undefined, async (sent) => {
+      request ??= structuredClone(sent);
+      throw new CompressionWithdrawn('request exported, not sent');
+    });
+    if (!request) throw new Error('the strategy made no request for this work as it stands; its warnings say why');
+    return { item: { ...work.item, requestHash: sha256Json(request) }, request };
+  }
+
+  /**
+   * Install `body` as the summary of `item`, a work item exportMemoryRequest
+   * gave. Refused unless the strategy would do that same work now, the
+   * same level, sources in the same order and range, and builds for it the
+   * request it built then (`item.requestHash`): a text written for a request
+   * whose history, recall or settings have changed since isn't its answer.
+   * The text takes the place of the provider's answer to that request, the
+   * first the work sends, so the summary is written as a native one is: its
+   * lineage, its sources' parent, its chunk record, its token stamp from the
+   * text (no usage comes with it), and the quarantine of its chunk or merge
+   * paid off. The text is stored as given, with no thinking wrapper read
+   * out of it as out of a model's answer. It carries no reasoning and no
+   * `provenance`, which is a model call's: `external` says who supplied it
+   * and names the request it answers. Without `apply` the work is run to
+   * its request as exportMemoryRequest runs it, the same checks are made,
+   * and nothing is written.
+   */
+  async importExternalMemory(
+    item: MemoryWorkItem,
+    body: string,
+    by: Omit<ExternalMemoryProvenance, 'at'>,
+    ctx: StrategyContext,
+    options: { apply?: boolean } = {},
+  ): Promise<{ item: MemoryWorkItem; applied: boolean; tokens: number; summaryId?: string }> {
+    const work = this.externalWorkFor(item.chunkRecordId !== undefined ? { chunkRecordId: item.chunkRecordId } : { level: item.level }, ctx);
+    const now = work.item;
+    if (
+      now.level !== item.level || now.sourceLevel !== item.sourceLevel ||
+      now.sourceRange.first !== item.sourceRange?.first || now.sourceRange.last !== item.sourceRange?.last ||
+      now.sourceIds.length !== item.sourceIds?.length || now.sourceIds.some((id, i) => id !== item.sourceIds[i])
+    ) {
+      throw new Error(
+        `the work described is not what the strategy would do now, which is an L${now.level} over ` +
+          `[${now.sourceIds.join(', ')}] (${now.sourceRange.first}..${now.sourceRange.last}); export its request again`,
+      );
+    }
+    if (body.trim().length === 0) throw new Error('the memory text is empty');
+
+    const before = new Set(this.summaries.map((s) => s.id));
+    const stamp = options.apply ? { by: by.by, at: Date.now(), ...(by.note !== undefined ? { note: by.note } : {}) } : undefined;
+    /** The first request the work sends now, hashed as the export hashed its own. */
+    let requestHash: string | undefined;
+    await this.runExternalWork(work, ctx, stamp, async (request) => {
+      // One answer: a text the strategy turns down must not answer its next request too.
+      if (requestHash !== undefined) throw new CompressionWithdrawn('external memory text already given');
+      requestHash = sha256Json(request);
+      if (requestHash !== item.requestHash) throw new CompressionWithdrawn('not the request the text was written for');
+      if (!stamp) throw new CompressionWithdrawn('dry run: the text is not given');
+      return { content: [{ type: 'text', text: body }], stopReason: 'end_turn', usage: { inputTokens: 0, outputTokens: 0 } } as unknown as NormalizedResponse;
+    });
+    if (requestHash === undefined) throw new Error('the strategy made no request for this work as it stands; its warnings say why');
+    if (requestHash !== item.requestHash) {
+      throw new Error(
+        `the request the strategy builds for this work now (sha256 ${requestHash}) is not the one exported ` +
+          `(${item.requestHash ?? 'none recorded'}): what it shows has changed since; export its request again`,
+      );
+    }
+    const described = { ...now, requestHash };
+    if (!stamp) return { item: described, applied: false, tokens: Math.ceil(body.length / 3) };
+    const entry = this.summaries.find((s) => !before.has(s.id) && s.external !== undefined);
+    if (!entry) throw new Error('the strategy did not store the text; its warnings say why');
+    return { item: described, applied: true, tokens: entry.tokens, summaryId: entry.id };
+  }
+
+  /**
+   * Replace the text of one summary. Its lineage stays as it is; its tokens
+   * are stamped from the new text; what described the call that wrote the
+   * old text goes, since it no longer matches: the verbatim response blocks
+   * it carried, its `provenance` and its split-stitch record (`stitched`);
+   * and `external` says who supplied the text. The store's history keeps
+   * the entry as it was. Summaries merged over the old text are reported
+   * and left alone. Without `apply` nothing is written.
+   */
+  editSummaryText(id: string, body: string, by: Omit<ExternalMemoryProvenance, 'at'>, options: { apply?: boolean } = {}): SummaryTextEdit {
+    this.requireLoadedBranch('editSummaryText');
+    const entry = this.summaries.find((s) => s.id === id);
+    if (!entry) throw new Error(`no summary ${id}`);
+    if (body.trim().length === 0) throw new Error('the memory text is empty');
+    const parents: SummaryTextEdit['parents'] = [];
+    for (let parent = this.summaryById(getSummaryParentId(entry) ?? ''); parent; parent = this.summaryById(getSummaryParentId(parent) ?? '')) {
+      parents.push({ id: parent.id, level: parent.level });
+    }
+    const edit: SummaryTextEdit = {
+      id,
+      level: entry.level,
+      applied: options.apply === true,
+      prior: { sha256: createHash('sha256').update(entry.content, 'utf8').digest('hex'), length: entry.content.length, tokens: entry.tokens },
+      tokens: Math.ceil(body.length / 3),
+      droppedResponseBlocks: entry.responseContent?.length ?? 0,
+      parents,
+    };
+    if (!options.apply) return edit;
+    entry.content = body;
+    entry.tokens = edit.tokens;
+    delete entry.responseContent;
+    delete entry.provenance;
+    delete entry.stitched;
+    entry.external = { by: by.by, at: Date.now(), ...(by.note !== undefined ? { note: by.note } : {}) };
+    this.writeStoredSummary(entry, 'editSummaryText', 'new text');
+    return edit;
   }
 
   /** Inventory, not solver eligibility: pins, locks, and geometry can prevent using these summaries. */
@@ -14919,13 +17298,17 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    * folds none of them can't shrink it. Every rule above reads the narrowed
    * set as it reads the whole, except a compression in flight with nothing
    * recorded beside it, which counts whatever the prefix holds, since nothing
-   * says what it folds.
+   * says what it folds. `demand` narrows which work can count as progress
+   * for an exact pressure request; it does not change the queue walk.
    */
   protected compressionWorkQueued(
     store: MessageStoreView,
     path: 'adaptive' | 'hierarchical',
     within?: ReadonlySet<MessageId>,
+    demand?: { merges: ReadonlySet<string>; l1: boolean },
   ): boolean {
+    const countsMerge = (ids: readonly string[]): boolean => !demand || demand.merges.has(JSON.stringify(ids));
+    const countsL1 = !demand || demand.l1;
     // Work frees room only where its summary folds a message the selection
     // can fold now: both selectors keep the head and recent windows raw, and
     // a message a pin keeps raw. That's the chunker's own reading of what's
@@ -14961,16 +17344,16 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     const held = this.holdBlockedIds(store);
     if (this.pendingCompression) {
       const work = this.pendingCompressionWork;
-      if (work === null) return true;
-      if ('chunk' in work) {
+      if (work === null && !demand) return true;
+      if (work && 'chunk' in work) {
         // Its result has landed once the chunk is compressed; until then,
         // chunkHasHeldMessage's rule over its messages. A chunk its call
         // skipped for the quarantine makes no model call, so it doesn't count,
         // though tick's hop after the call keeps it in flight.
         const ids = work.chunk.messages.map((m) => m.id);
         const reached = held !== null && ids.some((id) => held.has(id));
-        if (!work.skipped && !work.chunk.compressed && !reached && ids.some((id) => foldable.has(id))) return true;
-      } else if (!this.mergeBlockedByHold([...work.sourceIds], store, held) && mergeFolds(work.sourceIds)) {
+        if (countsL1 && !work.skipped && !work.chunk.compressed && !reached && ids.some((id) => foldable.has(id))) return true;
+      } else if (work && countsMerge(work.sourceIds) && !this.mergeBlockedByHold([...work.sourceIds], store, held) && mergeFolds(work.sourceIds)) {
         return true;
       }
     }
@@ -14995,7 +17378,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     if (this.config.hierarchical && modelled && !this.familyWaitsForTools(this.hostContext?.tools)) {
       for (const merge of this.mergeQueue) {
         if (this.mergeBlockedByHold(merge.sourceIds, store, held)) break;
-        if (mergeFolds(merge.sourceIds)) {
+        if (countsMerge(merge.sourceIds) && mergeFolds(merge.sourceIds)) {
           mergeCounts = true;
           break;
         }
@@ -15032,11 +17415,11 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       if (chunk === undefined || chunk.compressed || this.chunkHasHeldMessage(chunk, held)) continue;
       const adoptable = exactL1.has(this.chunkKey(chunk));
       if (chunk.messages.some((m) => coveredByL1.has(m.id))) {
-        if (adoptionShrinks && adoptable && !foldsNothing(chunk)) return true;
+        if (adoptionShrinks && adoptable && !foldsNothing(chunk) && countsL1) return true;
         continue;
       }
       if (adoptable || this.thinChunkChars(chunk) !== undefined) {
-        if (!foldsNothing(chunk)) return true;
+        if (!foldsNothing(chunk) && countsL1) return true;
         continue;
       }
       // Any other chunk needs a model call. Tick throws at it without a
@@ -15047,7 +17430,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       // model or a readable quarantine the walk stops here whatever it says:
       // going on could count work behind a chunk tick throws at.
       if (!modelled || quarantined === undefined) return false;
-      if (deferredForTools(chunk) || quarantined.has(sha256Json(chunk.messages.map((m) => m.id))) || foldsNothing(chunk)) continue;
+      if (!countsL1 || deferredForTools(chunk) || quarantined.has(sha256Json(chunk.messages.map((m) => m.id))) || foldsNothing(chunk)) continue;
       return true;
     }
     return mergeCounts;
@@ -15061,10 +17444,10 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    * the start and end of the head that request gives (headAsOf, the head as
    * of the chunk, its end clipped at a hold as tick clips it, and 0 with the
    * head window off, headWindowTokens <= 0), that's every message the coverage
-   * leaves uncovered and the compression quarantine doesn't hold
-   * (quarantinedMessageIds), up to the chunk or to that head's end, whichever
-   * is later. Before it, only what pins keep raw and the quarantine doesn't
-   * hold: the messages of an L1 a pin opens, and a pinned message. Tick lays
+   * leaves uncovered and neither quarantine holds
+   * (requestExclusions), up to the chunk or to that head's end, whichever
+   * is later. Before it, only what pins keep raw and neither quarantine
+   * holds: the messages of an L1 a pin opens, and a pinned message. Tick lays
    * its history out without the pins when the raw they add doesn't fit, so the
    * pins can only add raw here that tick leaves out; and tick strips unpaired
    * tool blocks first. So this can say yes where tick's request has none,
@@ -15086,7 +17469,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     // Built at the first head read, so a count that reads none (source-only,
     // or each chunk holding a tool block itself) scans no holds.
     let heads: ((pos: number) => { start: number; end: number }) | undefined;
-    let held: Set<MessageId> | undefined;
+    let held: ReadonlySet<MessageId> | undefined;
     // For each count of pins before a chunk and the start its head's raw
     // reading takes, the index of the first message that request carries raw
     // with a tool block, or all.length for none.
@@ -15106,10 +17489,10 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       if (first === undefined) {
         const pinnedIds = new Set(pinned.map((i) => all[i].id));
         const seen = this.recallCoverage(pinnedIds);
-        // Before `from`, the request carries only what pins keep raw and the
-        // quarantine doesn't hold: an L1 a pin opens, and a pinned message.
+        // Before `from`, the request carries only what pins keep raw and
+        // neither quarantine holds: an L1 a pin opens, and a pinned message.
         // (Either lies before headEnd there, since from is at most headEnd.)
-        const heldIds = (held ??= this.quarantinedMessageIds(quarantined));
+        const heldIds = (held ??= this.requestExclusions(quarantined).messageIds);
         const carried = (message: StoredMessage, i: number): boolean =>
           !seen.coveredMessageIds.has(message.id) && !heldIds.has(message.id)
           && (i >= from || seen.openedMessageIds.has(message.id) || pinnedIds.has(message.id));
@@ -15135,7 +17518,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    * counts none of them, which under-names that work: the safe side for a
    * count, since naming work tick won't do tells a host to wait for nothing.
    * The requests that leave held messages out (quarantinedMessageIds) leave
-   * nothing out when this is undefined.
+   * no quarantined chunk out when this is undefined.
    */
   private quarantinedChunkSources(): Map<string, readonly MessageId[] | undefined> | undefined {
     let projection: Map<string, ActiveCompressionQuarantine>;
@@ -15185,6 +17568,26 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     return ids;
   }
 
+  private requestExclusions(
+    quarantined: ReadonlyMap<string, readonly MessageId[] | undefined> | undefined,
+  ): { messageIds: ReadonlySet<MessageId>; summaryIds: ReadonlySet<string> } {
+    const messageIds = this.quarantinedMessageIds(quarantined);
+    const summaryIds = new Set<string>();
+    const exclude = (id: string | undefined): void => {
+      const summary = id === undefined ? undefined : this.summaryById(id);
+      if (!summary || summaryIds.has(summary.id)) return;
+      summaryIds.add(summary.id);
+      if (summary.sourceLevel === 0) for (const messageId of summary.sourceIds) messageIds.add(messageId);
+      else for (const childId of summary.sourceIds) exclude(childId);
+    };
+    this.refreshMergeQuarantine();
+    for (const record of this.mergeQuarantine.values()) {
+      if (record.refusedAlone !== true) continue;
+      for (const id of record.sourceIds) exclude(unmergedForm(id, (at) => this.summaryById(at))?.id);
+    }
+    return { messageIds, summaryIds };
+  }
+
   /** Attach common metadata; each internal refusal must also declare its count/depth meanings. */
   protected overBudgetError(
     budget: TokenBudget,
@@ -15201,6 +17604,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         configuredBudget: budget.maxTokens,
         reserveForResponse: budget.reserveForResponse,
         inputBudget: budget.maxTokens - budget.reserveForResponse,
+        ...(this.selectPricing?.limitTokens !== undefined ? { requestLimitTokens: this.selectPricing.limitTokens } : {}),
+        ...(this.selectPricing?.allowanceTokens !== undefined ? { requestAllowanceTokens: this.selectPricing.allowanceTokens } : {}),
       },
     });
   }
@@ -15276,19 +17681,23 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     store: MessageStoreView,
     budget: TokenBudget,
     opts?: SelectOptions,
+    mergeView?: MergeOfferView,
   ): ContextEntry[] {
     const dryRun = opts?.dryRun === true;
     phaseChannel.report('context-build'); // liveness-watchdog phase
     this.rsBegin();
     const entries: ContextEntry[] = [];
-    const maxTokens = budget.maxTokens - budget.reserveForResponse;
-    const overBudgetGraceRatio = Math.max(0, this.config.overBudgetGraceRatio ?? 0);
-    const rejectionBudget = Math.floor(maxTokens * (1 + overBudgetGraceRatio));
     // Closed-loop calibration: apply the persisted multiplier BEFORE any
     // estimate is taken this compile.
     const _diag = typeof process !== 'undefined' && !!process.env?.CM_CACHE_DIAG;
     let _t = _diag ? Date.now() : 0;
     this.loadCalibration(store, { dryRun });
+    // kv-unified solves against pre-grace totalBudget: exhaustion need not
+    // mean the plan exceeds the grace-expanded rejectionBudget below.
+    const overBudgetGraceRatio = Math.max(0, this.config.overBudgetGraceRatio ?? 0);
+    const room = budget.maxTokens - budget.reserveForResponse;
+    const { maxTokens, rejectionBudget } = this.boundsUnderRequestLimit(
+      budget, room, Math.floor(room * (1 + overBudgetGraceRatio)), true);
     const messages = store.getAll();
     this.refreshStoreOrder(messages);
     if (_diag) { this.diag.error(`[cm-cache] selectAdaptive: calibration+getAll ${Date.now() - _t}ms`); _t = Date.now(); }
@@ -15546,6 +17955,9 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         l1Id: undefined,
       });
     }
+    // The middle's chunks come first, then the head's, then the recent
+    // window's (thinkingAtStake reads the newest raw run from both ends).
+    const middleCount = pickerChunks.length - head.length;
     for (let i = effectiveRecentStart; i < messages.length; i++) {
       const msg = messages[i];
       const tokens = pse[i] + this.cappedForSend(store, msg, msgCap).extra;
@@ -15621,6 +18033,9 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       ? this.kvUnifiedCacheForSolve(store, messages, { headStart, headEnd, recentStart: effectiveRecentStart, msgCap })
       : null;
     this.kvUnifiedSolveCache = kvUnifiedCheck?.cache ?? null;
+    this.kvUnifiedChangePenalty = this.config.foldingStrategy === 'kv-unified'
+      ? this.thinkingAtStake(store, messages, pickerChunks, middleCount, messages.length - effectiveRecentStart, opts)
+      : 0;
     const picker = this.buildPicker(
       pickerInputs,
       preparedTotal === undefined
@@ -15631,6 +18046,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
           },
       opts?.kvUnifiedImmutablePrefixHash,
       opts?.kvUnifiedContinuityRelaxation,
+      store,
+      mergeView,
     );
     // NOTE: a dry run also writes transition bookkeeping below
     // (`lastFrontierTokens` feeds `prepared` in getHotContextSettings(), so a
@@ -15716,8 +18133,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     // disagree the emitter can overrun a plan that "fit", and the overrun is
     // paid by whatever renders last — the recent window — which is how tail
     // eviction becomes reachable at all. Eviction is therefore a symptom of
-    // plan drift, not of scarce foldable material: the picker either reaches
-    // its target or raises OverBudgetError. Record the plan so rsEnd() can
+    // plan drift, not of scarce foldable material: a plan may miss the soft
+    // target and still pass the hard-budget check. Record the plan so rsEnd() can
     // compare it against what was actually committed (its other figures,
     // `_plannedMeta`, once the changes are staged below).
     this._plannedTokens = result.finalTokens;
@@ -15802,44 +18219,42 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     // slot and the background drain would then spend real LLM tokens on a
     // layout the operator was only looking at.
     if (result.produced.length > 0 && !dryRun) {
-      this.handleProducedOps(result.produced);
+      this.handleProducedOps(result.produced, undefined, mergeView);
     }
 
     // Standing production target (productionBudgetTokens): run a SHADOW pick
     // against the production budget on the same inputs. Pure CPU — no LLM
     // call, no state commit; only its produce ops are enqueued, speculatively,
-    // so the drain keeps the forest deep enough to lower the live budget to
-    // this level at any time without a fold-storm or an OverBudget dead end.
-    // The guarantee holds only while the target is reachable at all — the
-    // exhausted branch below is the standing check for that.
+    // so the drain can prepare the forest for a lower live budget. The
+    // exhausted branch reports what this solver picked, not a proof that
+    // no other frontier could meet the production budget.
     const prodBudget = this.config.productionBudgetTokens;
     if (!dryRun && prodBudget !== undefined && prodBudget > 0 && prodBudget < totalBudget) {
       const liveKvStable = this._lastKvStable;
       const liveKvUnified = this._lastKvUnified;
       try {
-        // With the line a compile at prodBudget refuses above, as the live
-        // pick has its own, so the solver plans as that compile would.
-        const prodLine = Math.floor(prodBudget * (1 + overBudgetGraceRatio));
-        const shadowResult = this.buildPicker(pickerInputs).run(pickerInputs, {
+        // Give the shadow solver a rejection bound, but do not simulate
+        // the compile's reservation gates or rendering at that target.
+        const prodLine = Math.min(Math.floor(prodBudget * (1 + overBudgetGraceRatio)), rejectionBudget);
+        const shadowResult = this.buildPicker(pickerInputs, undefined, undefined, undefined, store, mergeView).run(pickerInputs, {
           totalBudget: prodBudget,
           targetBudget: prodBudget * (1 - slack),
           slack,
           rejectionBudget: prodLine,
         });
         if (shadowResult.produced.length > 0) {
-          this.handleProducedOps(shadowResult.produced, { speculative: true });
+          this.handleProducedOps(shadowResult.produced, { speculative: true }, mergeView);
         } else if (shadowResult.exhausted) {
+          // This pick runs before the live plan gate, which can trigger a
+          // retry at multiplier 1. Describe the pricing of this attempt.
+          const calibration = this._calibrationProvisional !== null
+            ? `under provisional calibration (multiplier ${this._calibration}), ` : '';
           const plan =
-            `the solver's plan for it is ${shadowResult.finalTokens} tokens, over its soft target of ` +
-            `${Math.floor(prodBudget * (1 - slack))}, and it can fold no further with the summaries ` +
-            `the store has now and asks for none`;
+            calibration + `the solver's plan for it is ${shadowResult.finalTokens} tokens, and no production was requested`;
+          const boundStatus = shadowResult.finalTokens > prodLine ? 'exceeds' : 'is within';
           this.diag.warn(
-            shadowResult.finalTokens > prodLine
-              ? `autobio: production target ${prodBudget} unreachable with the summaries the store has ` +
-                  `now: ${plan}; the plan check of a compile at that budget refuses a plan over ` +
-                  `${prodLine} tokens with OverBudgetError`
-              : `autobio: production target ${prodBudget}: ${plan}, but the plan is within the ` +
-                  `${prodLine} tokens the plan check of a compile at that budget refuses above`,
+            `autobio: production target ${prodBudget}: ${plan}; this plan ${boundStatus} the ` +
+              `${prodLine}-token rejection bound`,
           );
         }
       } catch (err) {
@@ -15869,8 +18284,14 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     // Compression shrinks neither the head and the tail nor a system change
     // between them: when those alone exceed the budget, nothing the list
     // names clears it.
-    const planClearedBy = (): OverBudgetClearedBy[] =>
-      headTokens + tailTokens + middleChangeTokens <= rejectionBudget && result.produced.length > 0 && this.compressionWorkQueued(store, 'adaptive') ? ['compression'] : [];
+    const planClearedBy = (): OverBudgetClearedBy[] => {
+      if (headTokens + tailTokens + middleChangeTokens > rejectionBudget || result.produced.length === 0) return [];
+      // An exact pressure request is only evidence of progress if that group
+      // actually made it to the queue (or was there already).
+      const merges = new Set(result.produced.flatMap((op) => op.sourceIds ? [JSON.stringify(op.sourceIds)] : []));
+      const demand = merges.size ? { merges, l1: result.produced.some((op) => op.level === 1) } : undefined;
+      return this.compressionWorkQueued(store, 'adaptive', undefined, demand) ? ['compression'] : [];
+    };
     const planFits = result.finalTokens <= rejectionBudget;
 
     // Record what a dry run needs (select() puts back the transition
@@ -15900,25 +18321,32 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     // Hard-fail whenever the picker's current plan exceeds the hard budget.
     // A `produce` op only schedules a missing summary; it does not make the
     // current raw plan feasible and must never authorize an inference.
-    // A dry run reports infeasibility via `_lastPreview.fits` instead: the
-    // whole point of previewing an aggressive budget is to learn it won't fit
-    // without taking the outage that learning it live would cause. Except
-    // under a provisional multiplier above 1, which a committing select
-    // would drop and retry at (selectPath): the dry run throws the same
-    // refusal so it takes the same fallback, and its preview says what the
-    // real compile will do. If the retry at 1 is still over, it reports.
-    const dryFallback = dryRun && this._calibrationProvisional !== null && this._calibration > 1;
-    if (!planFits && (!dryRun || dryFallback)) {
+    // This gate applies to dry and live attempts. selectPath and
+    // withRoomForStubs handle retries.
+    if (!planFits) {
       // The plan's middle is what's over, priced as the plan priced it, so
       // the pins keeping raw tokens there are named. The refusals after the
       // plan count other things (an emitted prefix, a shard's text alone)
       // and don't name pins.
       const rawPins = this.rawPinsDiagnostics(store, middlePrice);
+      // What was tested is the plan's size, not `result.exhausted`: a solver
+      // can return a plan over the budget while it still has folds to ask
+      // for. Report the normalized exhaustion flag,
+      // not a claim that nothing remains to fold (#496). The fallback flag
+      // identifies a live ceiling fallback (#252), not a reason for refusal.
+      // The shadow pick above put the live pick's strategy back.
+      const solver = picker.solverName;
+      const labelCeilingFallback = solver === 'kv-unified'
+        ? this._lastKvUnified?.lastTimings?.ceiling?.live !== undefined : undefined;
       throw this.overBudgetError(budget, {
         budget: rejectionBudget,
         actual: result.finalTokens,
         clearedBy: planClearedBy(),
+        stage: `Adaptive plan check (${solver})`,
         diagnostics: {
+          solver,
+          pickerExhausted: result.exhausted,
+          ...(labelCeilingFallback === undefined ? {} : { labelCeilingFallback }),
           middleCountUnit: 'picker-chunks',
           deepestLevelKind: 'planned',
           headTokens,
@@ -16245,7 +18673,9 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     // single head marker the cache hit is ~2%; well-placed breakpoints take the
     // real strategy to ~50% (docs/kv-stable-context-control.md — marker
     // placement is the dominant KV lever).
-    const firstChanged = this.placeCacheMarkers(merged, headMessageIds, tailMessageIds);
+    const firstChanged = this.placeCacheMarkers(
+      merged, headMessageIds, tailMessageIds, opts?.kvUnifiedImmutablePrefixHash,
+    );
     // A dry run made no draft of its own (see the draft's creation), so the
     // draft here is the last real compile's, which a dry layout must not
     // re-mark.
@@ -16259,12 +18689,14 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       }
     }
     this.assertMiddleCoverage();
+    this.keepStubsUnderRequestLimit(merged, budget, 'picker-chunks');
 
     // Commit the carried frontier only after EVERY refusal-capable stage has
     // succeeded: plan budget, emission budget, tail reservation, structural
-    // repair, full coverage, tool pairing, and marker placement. A rejected
-    // compile may still enqueue demanded summaries above, but it cannot become
-    // the next compile's presentation state.
+    // repair, full coverage, tool pairing, marker placement, and the stubs
+    // under a request limit. A rejected compile may still enqueue demanded
+    // summaries above, but it cannot become the next compile's presentation
+    // state.
     if (pendingResolutionChanges.length > 0 && !dryRun) {
       for (const [id, level] of pendingResolutionChanges) this.resolutions.set(id, level);
       this.persistResolutions();
@@ -16338,7 +18770,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    * for a request built from the latest compile (fresh + cache_read +
    * cache_creation, as the provider reports it), and what the request sent
    * besides the window and the compile's message-position injections: its
-   * system prompt and tool definitions (#323). The injections are priced at
+   * system prompt and tool definitions (#323), and any other messages it
+   * sent beside the window. The injections are priced at
    * the compile (SelectOptions.messageInjections) and the overhead here, as
    * the store prices the window, and both are added to the estimate, so the
    * sample compares the whole request with the whole request; left out, the
@@ -16349,7 +18782,10 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    */
   reportRealInputTokens(realTotal: number, overhead?: RequestOverhead): void {
     this.requireLoadedBranch('reportRealInputTokens');
-    if (!Number.isFinite(realTotal) || realTotal <= 0) return;
+    if (!Number.isFinite(realTotal) || realTotal <= 0) {
+      this._calibrationArmed = false;
+      return;
+    }
     const window = this._lastCompileEstimate;
     if (!window || window <= 0) return;
 
@@ -16501,7 +18937,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
 
   /** The store's price of what a request sent besides the window: its system
    *  prompt and its tool definitions as sent, priced as a compression request
-   *  prices its own (priceRequest in the compression path), at the current
+   *  prices its own (priceRequest in the compression path), and its other
+   *  messages' blocks as the window prices them sent whole, at the current
    *  multiplier, so it adds to the window estimate in the same units. */
   private priceRequestOverhead(overhead: RequestOverhead): number {
     return this.priceContent(requestOverheadContent(overhead));
@@ -16651,10 +19088,25 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     this.persistKvUnifiedReceipts();
   }
 
-  /** Write the receipt chain snapshot (one entry per leaf: 75k entries, ~5 MB
-   *  of JSON on a long history). */
+  /** A receipt whose leaf base another instance replaced restores as a
+   *  fresh chain; its first persist writes both slots again. */
+  private restoreKvUnifiedReceipts(store: JsStore): KvUnifiedReceiptChain {
+    const receiptState = store.getStateJson(this.kvUnifiedReceiptStateId);
+    if (!receiptState || typeof receiptState !== 'object') return new KvUnifiedReceiptChain();
+    try {
+      return KvUnifiedReceiptChain.restore(receiptState, () => store.getStateJson(this.kvUnifiedLeafBaseStateId));
+    } catch (error) {
+      if (!(error instanceof LeafBaseMismatchError)) throw error;
+      this.diag.error(`[autobiographical] ${error.message}; starting a fresh presentation chain`);
+      return new KvUnifiedReceiptChain();
+    }
+  }
+
+  /** Write the receipt chain; the leaf table goes to its own slot at compaction and when the chain has no base there yet. */
   private persistKvUnifiedReceipts(): void {
-    this.writeStateJson(this.kvUnifiedReceiptStateId, this.kvUnifiedReceipts.serialize());
+    this.kvUnifiedReceipts.persist((target, value) => {
+      this.writeStateJson(target === 'base' ? this.kvUnifiedLeafBaseStateId : this.kvUnifiedReceiptStateId, value);
+    });
   }
 
   /** JSON state write through the byte setter. Handing the native store a
@@ -16762,7 +19214,9 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    * the clamp allows, and says nothing about this release's); otherwise it
    * is kept, but not re-stamped. A provisional multiplier above 1 that puts
    * the first compile over budget is dropped to 1 and the select runs again
-   * (dropProvisionalCalibration). The first sample the band accepts replaces
+   * (dropProvisionalCalibration), unless the request limit made the
+   * refusal: its bound, no room, or the stubs past what it left. The first
+   * sample the band accepts replaces
    * a provisional multiplier outright, instead of stepping the EMA toward it,
    * and writes the stamp (reportRealInputTokens). The 1 a discard restarts
    * from is provisional too, so one sample sets it rather than about ten; it
@@ -17017,7 +19471,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
               this.diag.warn(
                 `[estimator-calibration] kept multiplier ${this._calibration.toFixed(2)} from a record with no ` +
                   `pricing stamp (0.13.0 or earlier) as provisional: the first provider sample replaces it ` +
-                  `outright, and a compile it puts over budget drops it to 1.00 first. Stamped (epoch ` +
+                  `outright, and a compile it puts over budget drops it to 1.00 first, unless the request limit ` +
+                  `made the refusal. Stamped (epoch ` +
                   `${current}) once a sample confirms it.`,
               );
             }
@@ -17050,10 +19505,14 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    *  persists it, a dry one keeps it to itself (select() puts it back).
    *  Returns false when there is nothing to drop: no provisional multiplier,
    *  or one at or below 1, where raising estimates can't help, so the refusal
-   *  stands. The 1 stays provisional: the first sample sets it. */
+   *  stands. Also false when the request limit made the refusal: it set the
+   *  hard bound, left no room, or found the pairing repair's stubs past what
+   *  it left. Each such bound scales with the multiplier as the window's
+   *  price does, so a lower one can't make the window fit. The 1 stays provisional: the
+   *  first sample sets it. */
   protected dropProvisionalCalibration(err: OverBudgetError, dryRun: boolean): boolean {
     const provisional = this._calibrationProvisional;
-    if (!provisional || this._calibration <= 1) return false;
+    if (!provisional || this._calibration <= 1 || this.selectPricing?.limitBound) return false;
     const current = AutobiographicalStrategy.CALIBRATION_PRICING_EPOCH;
     const discarded = this._calibration;
     const reset: CalibrationReset = { discardedMultiplier: discarded, fromEpoch: provisional.fromEpoch, at: Date.now() };
@@ -17159,13 +19618,95 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     return end;
   }
 
+  /** The answer before the first visible source of the next queued merge.
+   * A source can be a carry or an ancestor of several rendered answers.
+   * Before a merge queues, use the planner's groups on the visible roots,
+   * lowest level first. Reuse the listing index, without walking the archive
+   * or running merge authorization during marker placement. */
+  private kvUnifiedMergeBoundary(
+    entries: readonly ContextEntry[], answers: readonly number[], threshold: number,
+  ): number | undefined {
+    const firstAnswer = new Map<SummaryId, number>();
+    const levels = new Map<number, SummaryEntry[]>();
+    for (let i = 0; i < answers.length; i++) {
+      let root = this.summaryById(entries[answers[i]!]!.cacheLayoutKey!);
+      if (!root) continue;
+      for (let parent = getSummaryParentId(root); parent; parent = getSummaryParentId(root)) {
+        const above = this.summaryById(parent);
+        if (!above || above.level <= root.level) break;
+        root = above;
+      }
+      if (firstAnswer.has(root.id) || getSummaryParentId(root)) continue;
+      firstAnswer.set(root.id, i);
+      const roots = levels.get(root.level);
+      if (roots) roots.push(root);
+      else levels.set(root.level, [root]);
+    }
+    for (const merge of this.mergeQueue) {
+      let first = Infinity;
+      for (const id of merge.sourceIds) first = Math.min(first, firstAnswer.get(id) ?? Infinity);
+      if (first !== Infinity) return answers[first - 1];
+    }
+    if (!this._storeOrderSource) return undefined;
+    let input: StoreRunsInput<SummaryEntry> | undefined;
+    for (const [level, roots] of [...levels].sort(([a], [b]) => a - b)) {
+      if (roots.length < threshold) continue;
+      input ??= this.mergeRunsInput(this._storeOrder);
+      const newest = runsAtLevel(input, level, roots).runs.at(-1);
+      const first = newest && runGroups(newest, threshold)[0]?.[0];
+      if (first) return answers[firstAnswer.get(first.id)! - 1];
+    }
+    return undefined;
+  }
+
+  /** A native breakpoint looks back 20 positions including itself.
+   * Count content blocks, with consecutive tool uses or results each
+   * counting as one run. Formatting and host injections can change the
+   * final distance. Only a long append needs another marker at its start. */
+  private kvUnifiedAppendBoundary(
+    entries: readonly ContextEntry[], end: number, immutablePrefixHash: string | undefined,
+  ): number | undefined {
+    const cache = this.kvUnifiedReceipts.cache;
+    if (!immutablePrefixHash || cache?.immutablePrefixHash !== immutablePrefixHash) return undefined;
+    const prefixes = cache.render?.prefixes;
+    if (!Array.isArray(prefixes) || prefixes.length !== cache.markers.length) return undefined;
+    const accepted = prefixes.at(-1);
+    if (typeof accepted?.through !== 'string' || typeof accepted.hash !== 'string') return undefined;
+
+    const lookback = 20;
+    let distance = 0;
+    let previous: ContentBlock['type'] | undefined;
+    for (let i = end; i >= 0; i--) {
+      const entry = entries[i]!;
+      if (this.kvUnifiedIdentity(entry) === accepted.through) {
+        if (distance < lookback) return undefined;
+        // An edit or a fold can leave the old endpoint in place while
+        // changing the prefix. Check the actual emitted entries.
+        const [prefix] = this.kvUnifiedPrefixHashes(entries.slice(0, i + 1), (e) => e === entry);
+        return prefix?.hash === accepted.hash ? i : undefined;
+      }
+      for (let j = entry.content.length - 1; j >= 0 && distance < lookback; j--) {
+        const block = entry.content[j]!;
+        if (block.type === 'text' && !block.text) continue;
+        if (block.type === 'system_change') {
+          distance += (block.addSystem?.length ?? 0) + (block.defineTools?.length ?? 0) + (block.removeTools?.length ?? 0);
+        } else if (block.type !== previous || (block.type !== 'tool_use' && block.type !== 'tool_result')) {
+          distance++;
+        }
+        previous = block.type;
+      }
+    }
+    return undefined;
+  }
+
   /**
    * Place message-level `cache_control` breakpoints across the final ordered
-   * entries. `kv-unified` owns all four provider slots and uses rendered-token
-   * thirds of non-tail history plus the tail end. Other strategies retain the
-   * legacy three-slot contract: first slot, measured stable-prefix boundary,
-   * and end. Their first slot is the end of the deep band (`deepBandEnd`)
-   * when the compile emitted one, else the last head message.
+   * entries. `kv-unified` owns four slots and protects the latest recall,
+   * the prefix before a merge and the accepted endpoint on long appends.
+   * Other strategies retain the legacy three-slot contract: first slot,
+   * measured stable-prefix boundary, and end. Their first slot is the end
+   * of the deep band (`deepBandEnd`) when the compile emitted one, else
+   * the last head message.
    *
    * The trade on membrane's native formatter: native puts a cache marker on
    * the system block only when ZERO message markers arrive. So there the
@@ -17245,14 +19786,14 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     entries: ContextEntry[],
     headMessageIds: ReadonlySet<MessageId>,
     tailMessageIds: ReadonlySet<MessageId>,
+    immutablePrefixHash?: string,
   ): number | null {
     for (const e of entries) if (e.cacheMarker) e.cacheMarker = false;
     const n = entries.length;
     if (n === 0) return null;
 
-    // Measured stable prefix: first index where this compile's entry bytes
-    // diverge from the previous compile's. Measured for every strategy, since
-    // the fold diff reports it; kv-unified places its markers without it.
+    // The fold diff compares compiles. Only an accepted submission can
+    // advance the cache reference used for kv-unified appends.
     const keys = entries.map(
       (e) => `${e.participant}\0${JSON.stringify(e.content)}`,
     );
@@ -17279,13 +19820,6 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     const historyEnd = firstTail - 1; // last non-tail entry
 
     if (this.config.foldingStrategy === 'kv-unified') {
-      // CM owns all four slots of a compile's own request in kv-unified
-      // mode. Place three history
-      // breakpoints at the nearest legal rendered-token boundaries to
-      // 33%/66%/100%, plus one at the end of the tail. There is deliberately
-      // no separate early/system marker: every history prefix already
-      // includes tools, system, and the raw head on the provider wire.
-      //
       // A marker can go only where an entry ends a solved layout unit, since
       // reconcileKvUnifiedMarkerIndices records it as that unit's boundary.
       // The layout renders the head as one unit, so an entry that ends on a
@@ -17308,7 +19842,57 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         return !(last !== undefined && headMessageIds.has(last) && index < lastHeadEntry);
       };
       const marks = new Set<number>();
-      if (historyEnd >= 0) {
+      let end = n - 1;
+      while (end >= 0 && !isBoundary(end)) end--;
+      if (end >= 0) marks.add(end);
+
+      // Raw middle messages can follow the last recall. Replacing those
+      // on a fold invalidates the marker just before the recent window.
+      // Only answers end recall units. Questions have refs but no layout
+      // key, and raw shard runs have a layout key but no summary refs.
+      const history: number[] = [];
+      const answers: number[] = [];
+      for (let i = 0; i <= historyEnd; i++) {
+        if (!isBoundary(i)) continue;
+        history.push(i);
+        const entry = entries[i]!;
+        if (entry.summaries?.some(s => s.id === entry.cacheLayoutKey)) answers.push(i);
+      }
+      const group = this.config.mergeThreshold ?? 6;
+      let mergeBoundary: number | undefined;
+      if (group >= 2 && answers.length > group) {
+        mergeBoundary = this.kvUnifiedMergeBoundary(entries, answers, group);
+        marks.add(answers.at(-1)!);
+        const oldEnd = this.kvUnifiedAppendBoundary(entries, end, immutablePrefixHash);
+        if (oldEnd !== undefined && isBoundary(oldEnd)) marks.add(oldEnd);
+        if (mergeBoundary !== undefined) {
+          marks.add(mergeBoundary);
+        } else {
+          // Without a known group, a new recall moves the estimate. Keep
+          // the accepted first split if it still precedes that estimate:
+          // moving it would change even the first XML conversation block.
+          const estimate = answers.at(-1 - group)!;
+          const cache = this.kvUnifiedSolveCache;
+          const first = cache?.markers[0];
+          const unit = first && cache?.immutablePrefixHash === immutablePrefixHash
+            ? cache.layout.units[first.unitIndex - 1] : undefined;
+          if (unit?.kind === 'recall') {
+            const previous = answers.find(i => entries[i]!.cacheLayoutKey === unit.key);
+            if (previous !== undefined && previous < estimate) marks.add(previous);
+          }
+          if (marks.size < 4) marks.add(estimate);
+        }
+      }
+
+      // XML packs the text between markers into one block. When we know
+      // the pending merge, keep its boundary and the latest answer as the
+      // first two splits across short and long appends. Use a spare slot
+      // after them for any raw history that follows the latest answer.
+      if (mergeBoundary !== undefined && marks.size < 4) {
+        marks.add(history.at(-1)!);
+      } else if (marks.size < 4 && history.length > 0) {
+        // Keep thirds for short histories and a deeper fallback when the
+        // merge boundary is only a positional estimate.
         const cumulative: number[] = [0];
         for (let i = 0; i <= historyEnd; i++) {
           cumulative.push(
@@ -17316,13 +19900,10 @@ export class AutobiographicalStrategy implements ResettableStrategy {
             Math.max(1, this.estimateTokens(entries[i]?.content ?? [])),
           );
         }
-        const legalBoundaries = entries
-          .slice(0, historyEnd + 1)
-          .flatMap((_, index) => (isBoundary(index) ? [index] : []));
         const nearestBoundary = (fraction: number): number => {
           const target = cumulative[cumulative.length - 1]! * fraction;
-          let best = legalBoundaries[0]!;
-          for (const index of legalBoundaries.slice(1)) {
+          let best = history[0]!;
+          for (const index of history.slice(1)) {
             if (
               Math.abs(cumulative[index + 1]! - target) <
               Math.abs(cumulative[best + 1]! - target)
@@ -17330,21 +19911,10 @@ export class AutobiographicalStrategy implements ResettableStrategy {
           }
           return best;
         };
-        if (legalBoundaries.length > 0) {
-          marks.add(nearestBoundary(1 / 3));
-          marks.add(nearestBoundary(2 / 3));
-          marks.add(legalBoundaries.at(-1)!);
-        }
+        marks.add(nearestBoundary(2 / 3));
+        if (marks.size < 4) marks.add(history.at(-1)!);
+        if (marks.size < 4) marks.add(nearestBoundary(1 / 3));
       }
-      let tailEnd = -1;
-      for (let index = entries.length - 1; index >= 0; index--) {
-        const entry = entries[index]!;
-        if (entry.cacheLayoutKey || entry.sourceMessageId || entry.sourceMessageIds?.at(-1)) {
-          tailEnd = index;
-          break;
-        }
-      }
-      if (tailEnd >= 0) marks.add(tailEnd);
       if (marks.size > 4) {
         throw new Error(
           `placeCacheMarkers: ${marks.size} caller-owned markers exceed Anthropic's limit of 4`,
@@ -17899,6 +20469,93 @@ export class AutobiographicalStrategy implements ResettableStrategy {
   }
 
   /**
+   * kv-unified's `thinkingLambda`: what a change of layout would cost this
+   * compile in thinking a binding model drops, in the solver's points
+   * (`KvUnifiedOptions.changePenalty`). 0 unless the option is set, the
+   * select is for a model that binds thinking, and the manager gave what the
+   * branch's record still vouches for (`SelectOptions.thinkingStanding`).
+   *
+   * Counted over the newest run of raw messages: the recent window, then the
+   * middle back to the first chunk carried folded (thinking older than that
+   * has a fold between it and now), or to seven half-lives, where the
+   * weight is under 1%. A reply counts when it is the binding's participant's
+   * own and the record still has its thinking as sent, which a reply stored
+   * past the record's end never has (`ThinkingStanding.recordedThrough`): its
+   * thinking goes whatever this compile selects. Its thinking blocks count at
+   * the store's price, weighted by 2^(-d / half-life), d the raw tokens
+   * between it and the newest message.
+   */
+  private thinkingAtStake(
+    store: MessageStoreView,
+    messages: readonly StoredMessage[],
+    chunks: readonly PickerChunk[],
+    middleCount: number,
+    tailCount: number,
+    opts?: SelectOptions,
+  ): number {
+    const priced = this.thinkingPrice();
+    if (priced === null) return 0;
+    const { lambda, halfLife } = priced;
+    const standing = opts?.thinkingStanding;
+    const participant = opts?.thinkingBinding?.participant;
+    if (opts?.thinkingBinding?.binds !== true || !standing || standing.none || !participant) return 0;
+    const reach = halfLife * 7;
+    let distance = 0;
+    let value = 0;
+    const visit = (chunk: PickerChunk): void => {
+      const msg = messages[chunk.sequence];
+      if (msg && msg.id === chunk.id && msg.participant === participant && !standing.without.has(msg.id) &&
+          (standing.recordedAfter === undefined || msg.sequence > standing.recordedAfter) &&
+          (standing.recordedThrough === undefined || msg.sequence <= standing.recordedThrough)) {
+        const thinking = msg.content.filter(isThinkingBlock);
+        if (thinking.length > 0) {
+          const tokens = store.estimateTokens({ content: thinking } as unknown as StoredMessage);
+          if (Number.isFinite(tokens) && tokens > 0) value += tokens * 2 ** (-distance / halfLife);
+        }
+      }
+      distance += chunk.rawTokens;
+    };
+    // The recent window's chunks are the last ones (after the middle and the
+    // head), oldest first; the middle's are the first ones.
+    for (let k = chunks.length - 1; k >= chunks.length - tailCount && distance < reach; k--) visit(chunks[k]!);
+    for (let k = middleCount - 1; k >= 0 && distance < reach; k--) {
+      const chunk = chunks[k]!;
+      if (chunk.currentResolution > 0) break;
+      visit(chunk);
+    }
+    // A product past what a double holds is still a cost, not none.
+    return Math.min(lambda * value, Number.MAX_VALUE);
+  }
+
+  /**
+   * kv-unified's `thinkingLambda` and `thinkingHalfLifeTokens` as set, or
+   * null where thinking isn't priced (no kv-unified, the lambda absent or
+   * 0). A value that isn't a number the option can take is refused here, at
+   * the compile that would have read it, rather than read as off.
+   */
+  private thinkingPrice(): { lambda: number; halfLife: number } | null {
+    if (this.config.foldingStrategy !== 'kv-unified') return null;
+    const kv = this.config.kvUnified as { thinkingLambda?: unknown; thinkingHalfLifeTokens?: unknown } | undefined;
+    const lambda = kv?.thinkingLambda;
+    const halfLife = kv?.thinkingHalfLifeTokens;
+    if (lambda !== undefined && (typeof lambda !== 'number' || !Number.isFinite(lambda) || lambda < 0)) {
+      throw new Error(`kvUnified.thinkingLambda must be a finite number of 0 or more, got ${JSON.stringify(lambda) ?? String(lambda)}`);
+    }
+    if (lambda === undefined || lambda === 0) return null;
+    // The half-life is read only where thinking is priced, and checked there.
+    if (halfLife !== undefined && (typeof halfLife !== 'number' || !Number.isFinite(halfLife) || halfLife <= 0)) {
+      throw new Error(`kvUnified.thinkingHalfLifeTokens must be a finite number above 0, got ${JSON.stringify(halfLife) ?? String(halfLife)}`);
+    }
+    return { lambda, halfLife: halfLife ?? 50_000 };
+  }
+
+  /** The manager reads the branch's binding record for a select only where
+   *  thinking is priced (`ContextStrategy.readsThinkingStanding`). */
+  readsThinkingStanding(): boolean {
+    return this.thinkingPrice() !== null;
+  }
+
+  /**
    * Build the picker for this compile. Instance folding strategies (kv-stable)
    * need the per-compile `PickerInputs` at construction, so they're built fresh
    * here; stateless ones (flat-profile / oldest-first) reuse the memoized picker.
@@ -17908,6 +20565,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     preparedBudget?: { totalBudget: number; targetBudget: number },
     immutablePrefixHash?: string,
     continuityRelaxation?: SelectOptions['kvUnifiedContinuityRelaxation'],
+    store?: MessageStoreView,
+    mergeView?: MergeOfferView,
   ): Picker {
     // Drift alarm: the live config must still name the solver chosen at
     // construction. Nothing legitimate rewrites foldingStrategy at runtime —
@@ -17946,6 +20605,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
           'foldingStrategy "kv-unified" requires a complete kvUnified configuration; live defaults are forbidden',
         );
       }
+      this.refreshMergeQuarantine();
       const strategy = new KvUnifiedStrategy({
         ...configured,
         // Ages are read in geometric bands unless the recipe's policy says
@@ -17964,14 +20624,35 @@ export class AutobiographicalStrategy implements ResettableStrategy {
           mergeThreshold: this.config.mergeThreshold ?? 6,
           fallbackRecallTokens: Math.max(1, (this.config.summaryTargetTokens ?? 2_000) + 20),
           maxCandidates: 16,
+          pressureMaxCandidates: configured.pressureMergeMaxCandidates,
           // One what-if solve for the whole candidate set unless the recipe
           // asks for the per-candidate ranking; the solver treats an absent
           // mode as individual.
           mode: configured.latentDemandMode ?? 'joint',
-          // A quarantined merge is refused at the queue (enqueueMerge), so
-          // it is not a candidate: measured, it could carry the gain and,
-          // in joint mode, hide the merge the cut would otherwise use.
-          blocked: (sourceIds) => this.mergeQuarantine.has(sha256Json(sourceIds)),
+          // Keep quarantined groups out of welfare what-ifs. In pressure,
+          // the host's current runs already enforce topology and source
+          // holds, so a formerly invalid group can clear an authorization record
+          // in enqueueMerge. Provider-failure records still veto the group.
+          blocked: (sourceIds, fromHostPressureGroups) => {
+            // summariesNotAcross hides parents that cross a window edge.
+            // Skip a range only if every source already has a stored parent.
+            // In a mixed range, enqueueMergeForRange can still merge the
+            // unparented neighbours, even below the usual threshold.
+            if (sourceIds.every((id) => {
+              const source = this.summaryById(id);
+              return source !== undefined && !!getSummaryParentId(source);
+            })) return true;
+            const record = this.mergeQuarantine.get(sha256Json(sourceIds));
+            return record !== undefined && !(fromHostPressureGroups && isMergeAuthorizationRefusal(record.lastOutcome));
+          },
+          ...(store ? { pressureGroups: () => this.pressureMergeGroups(store, mergeView) } : {}),
+          // A select reads an entry that carries a summary up a level as the
+          // summary it carries (pastCarries), so a pressure group naming one
+          // is priced over that summary, at the entry's level.
+          standsFor: (id) => {
+            const entry = this.summaryById(id);
+            return entry && carriesItsSource(entry) ? { id: this.carriedMemory(entry).id, level: entry.level } : undefined;
+          },
         },
         ...(this.kvUnifiedReceipts.head
           ? {
@@ -17983,6 +20664,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
           : {}),
         ...(this.kvUnifiedSolveCache ? { cache: this.kvUnifiedSolveCache } : {}),
         ...(immutablePrefixHash ? { currentImmutablePrefixHash: immutablePrefixHash } : {}),
+        ...(this.kvUnifiedChangePenalty > 0 ? { changePenalty: this.kvUnifiedChangePenalty } : {}),
         requireExplicitPolicy: true,
         // A solve past the label ceiling takes the minimum-token cut (#252),
         // in any pick: the live one, a dry run's, a production-budget shadow
@@ -18499,17 +21181,20 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     phaseChannel.report('context-build'); // liveness-watchdog phase
     this.rsBegin();
     const entries: ContextEntry[] = [];
-    const maxTokens = budget.maxTokens - budget.reserveForResponse;
+    const room = budget.maxTokens - budget.reserveForResponse;
     const messages = store.getAll();
     const msgCap = this.config.maxMessageTokens;
     // Emission grace (coverage invariant, 76e95a0): selection below still
     // TARGETS maxTokens, but emission never silently drops content to fit —
     // it may overshoot up to the grace window, and beyond that the select
     // refuses the turn (OverBudgetError) rather than losing history.
-    // enforceBudget=false disables the ceiling entirely (legacy behavior).
-    const graceLimit = this.config.enforceBudget === false
-      ? Number.POSITIVE_INFINITY
-      : Math.floor(maxTokens * (1 + Math.max(0, this.config.overBudgetGraceRatio ?? 0)));
+    // enforceBudget=false disables the ceiling entirely (legacy behavior),
+    // apart from a request limit's.
+    const { maxTokens, rejectionBudget: graceLimit } = this.boundsUnderRequestLimit(budget, room,
+      this.config.enforceBudget === false
+        ? Number.POSITIVE_INFINITY
+        : Math.floor(room * (1 + Math.max(0, this.config.overBudgetGraceRatio ?? 0))),
+      false);
 
     let totalTokens = 0;
 
@@ -18916,9 +21601,9 @@ export class AutobiographicalStrategy implements ResettableStrategy {
           | { kind: 'pin'; position: number; msg: StoredMessage };
 
         const items: Item[] = [];
-        const summariesById = this.summaryIndex();
+        const byId = new Map(this.summaries.map((s) => [s.id, s] as const));
         for (const s of selectedSummaries) {
-          const start = positionOf.get(s.sourceRange.first) ?? this.summaryStartInStore(s, positionOf, summariesById);
+          const start = positionOf.get(s.sourceRange.first) ?? this.summaryStartInStore(s, positionOf, byId);
           items.push({ kind: 'summary', position: start >= 0 ? start : Number.MAX_SAFE_INTEGER, summary: s });
         }
         for (const p of middleRaw) {
@@ -19116,6 +21801,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     this.assertFullCoverage(entries, messages, { headStart, headEnd, recentStart: effectiveRecentStart });
     this.assertMiddleCoverage();
     this.postProcessToolEntries(entries);
+    this.keepStubsUnderRequestLimit(entries, budget, 'selection-items');
     // Strip stale images (this path places no cache markers). Its emission
     // priced every message at the store's full estimate of the form it sends,
     // plus what a maxMessageTokens cut changes, which leaves its images at
@@ -19187,13 +21873,19 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     return reminder ? `${instruction}\n\n${reminder}` : instruction;
   }
 
+  protected getCompressionOpening(): string {
+    return compressionInstruction(this.config.compressionInstructions, 'opening', {}) ?? COMPRESSION_MARKER;
+  }
+
   protected getCompressionInstruction(chunk: Chunk, targetTokens: number): string {
     if (this.chunkIsWitnessed(chunk)) {
       const custom = this.config.witnessedInstruction;
       if (custom) return custom.replace('{targetTokens}', String(targetTokens));
-      return formatWitnessedInstruction(targetTokens);
+      return compressionInstruction(this.config.compressionInstructions, 'witnessedChunk', { targetTokens })
+        ?? formatWitnessedInstruction(targetTokens);
     }
-    return formatInstruction(targetTokens);
+    return compressionInstruction(this.config.compressionInstructions, 'chunk', { targetTokens })
+      ?? formatInstruction(targetTokens);
   }
 
   /**
@@ -19211,7 +21903,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     totalTokens: number,
     targetTokens: number,
   ): string {
-    return formatReadingChunkInstruction(totalTokens, targetTokens);
+    return compressionInstruction(this.config.compressionInstructions, 'readingChunk', { totalTokens, targetTokens })
+      ?? formatReadingChunkInstruction(totalTokens, targetTokens);
   }
 
   /**
@@ -19336,15 +22029,35 @@ export class AutobiographicalStrategy implements ResettableStrategy {
   protected getMergeInstruction(
     targetLevel: SummaryLevel,
     sources: SummaryEntry[],
-    targetTokens: number
+    targetTokens: number,
+    shownLevel?: number,
   ): string {
     const sourceLevelShown = sources.length > 0 ? Math.max(0, sources[0].level - 1) : 0;
     // Witnessed pin propagation: consolidating all-witnessed sources must keep
     // the witnessed voice, or the merge re-first-persons inherited lives.
     if (sources.length > 0 && sources.every((s) => s.witnessed)) {
-      return formatWitnessedMergeInstruction(targetLevel, sourceLevelShown, targetTokens);
+      return compressionInstruction(this.config.compressionInstructions, 'witnessedMerge', { targetLevel, sourceLevelShown: shownLevel ?? sourceLevelShown, targetTokens })
+        ?? formatWitnessedMergeInstruction(targetLevel, sourceLevelShown, targetTokens);
     }
-    return formatMergeInstruction(targetLevel, sourceLevelShown, targetTokens);
+    return compressionInstruction(this.config.compressionInstructions, 'merge', { targetLevel, sourceLevelShown: shownLevel ?? sourceLevelShown, targetTokens })
+      ?? formatMergeInstruction(targetLevel, sourceLevelShown, targetTokens);
+  }
+
+  /** Source-only merge retry. Existing retries use base wording, not the
+   * ordinary merge override. This separate hook preserves that contract while
+   * allowing an override that knows the actual payload level. Reading mode is
+   * ignored: this request shows summaries, not the raw shards they narrate. */
+  protected getSourceMergeInstruction(
+    targetLevel: SummaryLevel,
+    sources: SummaryEntry[],
+    targetTokens: number,
+  ): string {
+    const sourceLevelShown = sources[0].level;
+    const witnessed = sources.every(s => s.witnessed);
+    const selected = compressionInstruction(this.config.compressionInstructions, witnessed ? 'witnessedMerge' : 'merge', { targetLevel, sourceLevelShown, targetTokens });
+    return selected ?? (witnessed
+      ? formatWitnessedMergeInstruction(targetLevel, sourceLevelShown, targetTokens)
+      : formatMergeInstruction(targetLevel, sourceLevelShown, targetTokens));
   }
 
   /**
@@ -19358,9 +22071,11 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     sources: SummaryEntry[],
     totalTokens: number,
     targetTokens: number,
+    shownLevel?: number,
   ): string {
     const sourceLevelShown = sources.length > 0 ? Math.max(0, sources[0].level - 1) : 0;
-    return formatReadingMergeInstruction(targetLevel, sourceLevelShown, totalTokens, targetTokens);
+    return compressionInstruction(this.config.compressionInstructions, 'readingMerge', { targetLevel, sourceLevelShown: shownLevel ?? sourceLevelShown, totalTokens, targetTokens })
+      ?? formatReadingMergeInstruction(targetLevel, sourceLevelShown, totalTokens, targetTokens);
   }
 
   /**
@@ -19385,28 +22100,33 @@ export class AutobiographicalStrategy implements ResettableStrategy {
 
   /**
    * True if `projectedTotal` exceeds `max` AND the strategy is configured
-   * to enforce budget. When `enforceBudget: false`, always returns false
-   * — the rendering pipeline emits the full ideal context regardless of
-   * budget overage. Caller's API will reject if it exceeds the model's
-   * context window; the philosophy is "surface overage, don't hide it."
+   * to enforce budget. When `enforceBudget: false`, false unless a request
+   * limit (`SelectOptions.requestLimitTokens`) applies, and then true only
+   * past what that limit leaves the window — the rendering pipeline emits
+   * the full ideal context regardless of budget overage, within the limit.
+   * Caller's API will reject if it exceeds the model's context window; the
+   * philosophy is "surface overage, don't hide it."
    */
   protected isOverBudget(projectedTotal: number, max: number): boolean {
-    if (this.config.enforceBudget === false) return false;
+    if (this.config.enforceBudget === false) {
+      const allowance = this.selectPricing?.allowance;
+      return allowance !== undefined && projectedTotal > allowance;
+    }
     return projectedTotal > max;
   }
 
   /**
-   * Sort selected summaries by where each starts, its sourceRange.first while
-   * that is listed, else its first message still in the store
-   * (summaryStartInStore), so they appear in chronological order.
-   * Summaries with neither go after the rest, by created timestamp.
+   * Sort selected summaries by source-range start position, so per-pair
+   * recall emission appears in chronological order. A summary whose first
+   * message is no longer in the store sorts by its first message still there,
+   * and by its created timestamp after the rest when none is.
    */
   protected sortSummariesChronologically(
     summaries: SummaryEntry[],
     messages: StoredMessage[],
   ): SummaryEntry[] {
     const positionOf = this.positionIndex(messages);
-    const summariesById = this.summaryIndex();
+    const summariesById = new Map(this.summaries.map((s) => [s.id, s] as const));
     const start = new Map(summaries.map((s) => {
       const at = positionOf.get(s.sourceRange.first) ?? this.summaryStartInStore(s, positionOf, summariesById);
       return [s.id, at >= 0 ? at : Number.MAX_SAFE_INTEGER] as const;
@@ -19449,7 +22169,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
 
   /**
    * Generate a transition summary from the current head window + top summaries.
-   * Used when `/newtopic` is called without explicit context.
+   * Used when `/newtopic` is called without explicit context. Throws, with no
+   * call made, where leaving out a refused merge's summaries leaves nothing.
    */
   async generateTransitionSummary(ctx: StrategyContext): Promise<string> {
     const sourceBranch = this.requireLoadedBranch('generateTransitionSummary');
@@ -19460,8 +22181,10 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     const messages = ctx.messageStore.getAll();
     const headStart = this.getHeadWindowStartIndex(ctx.messageStore);
     const headEnd = Math.min(this.getHeadWindowEnd(ctx.messageStore), this.holdBoundary(ctx.messageStore));
-    const held = this.quarantinedMessageIds(this.quarantinedChunkSources());
-    const headMessages = messages.slice(headStart, headEnd).filter((m) => !held.has(m.id));
+    const chunkSources = this.quarantinedChunkSources();
+    const { messageIds: held, summaryIds: heldSummaryIds } = this.requestExclusions(chunkSources);
+    const headRange = messages.slice(headStart, headEnd);
+    const headMessages = headRange.filter((m) => !held.has(m.id));
 
     // Format head content, truncated to ~2000 tokens (~8000 chars)
     const MAX_HEAD_CHARS = 8000;
@@ -19486,13 +22209,26 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     }
 
     // Gather top summaries for broader context
-    const topSummaries = this.summaries
-      .filter(s => s.level >= 2)
+    // A carried entry repeats the text of the summary it carries, so it
+    // isn't one of these.
+    const upper = this.summaries.filter(s => s.level >= 2 && !carriesItsSource(s));
+    const topSummaries = upper
+      .filter(s => !heldSummaryIds.has(s.id))
       .slice(-3)
       .map(s => s.content)
       .join('\n\n---\n\n');
 
-    const instruction = [
+    if (!headContent && !topSummaries) {
+      const quarantined = this.quarantinedMessageIds(chunkSources);
+      if (upper.length > 0 || headRange.some((m) => held.has(m.id) && !quarantined.has(m.id))) {
+        throw new Error('No transition summary was asked for: the head window and the higher-level summaries are all left out as refused; pass the transition text yourself');
+      }
+    }
+
+    const instruction = compressionInstruction(this.config.compressionInstructions, 'transition', {
+      targetTokens: 1500,
+      context: headContent + (topSummaries ? `\nHigher-level summaries:\n${topSummaries}` : ''),
+    }) ?? [
       'Summarize the prior conversation context in 2-3 paragraphs, focusing on:',
       '- What was the original objective and what was accomplished',
       '- Key findings, decisions, and unresolved questions',
@@ -19605,24 +22341,6 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     this.compressionQueueGeneration++;
     this.toolsDeferredChunks.clear();
     this.toolsDeferredMerge = undefined;
-  }
-
-  /**
-   * Rebuild the chunks over `store`, then refresh the store order merge
-   * placement reads (mergePositionIndex) to the store's listing if the
-   * rebuild didn't, whatever a subclass's rebuildChunks does. Placement takes
-   * a summary's range end that the last listing doesn't hold for one that
-   * left the view (placeRangeEnds), which holds only while no chunk, and so
-   * no L1, is newer than that listing: a rebuildChunks that doesn't refresh
-   * it (KnowledgeStrategy's) would leave every L1 written since unplaceable,
-   * and never merged. The base rebuildChunks refreshes the order from the
-   * listing it chunks, so it lists the store no more than before. Every
-   * rebuild goes through here.
-   */
-  private rechunk(store: MessageStoreView): void {
-    const refreshes = this._storeOrderRefreshes;
-    this.rebuildChunks(store);
-    if (this._storeOrderRefreshes === refreshes) this.refreshStoreOrder(store.getAll());
   }
 
   /**
@@ -19872,8 +22590,31 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     this.orderCompressionQueue();
   }
 
+  /** heldBackChunks' last answer, while the chunk list and store order it
+   *  read are the same objects at the same sizes (rebuildChunks replaces the
+   *  list, a listing that isn't an append replaces the order, and an append
+   *  grows it). /healthz asks on every call, through getCompressionDebt. */
+  private _heldBackMemo: {
+    chunks: readonly Chunk[]; chunkCount: number; order: Map<MessageId, number>; orderSize: number;
+    holdback: number; value: Set<number>;
+  } | null = null;
+
   protected heldBackChunks(holdback: number): Set<number> {
     if (!(holdback > 0)) return new Set();
+    const memo = this._heldBackMemo;
+    if (memo && memo.chunks === this.chunks && memo.chunkCount === this.chunks.length && memo.order === this._storeOrder
+      && memo.orderSize === this._storeOrder.size && memo.holdback === holdback) {
+      return new Set(memo.value);
+    }
+    const value = this.heldBackChunksUncached(holdback);
+    this._heldBackMemo = {
+      chunks: this.chunks, chunkCount: this.chunks.length, order: this._storeOrder, orderSize: this._storeOrder.size,
+      holdback, value: new Set(value),
+    };
+    return value;
+  }
+
+  private heldBackChunksUncached(holdback: number): Set<number> {
     const order = this._storeOrder;
     const listed = order.size > 0;
     const edge: Array<{ index: number; at: number }> = [];
@@ -20054,9 +22795,11 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    *  repair keep each block's images in order, copying a block at most. A
    *  result the repair drops, such as a second one for a call, leaves its
    *  verdicts unused, so its images took slots the window could have used.
-   *  Two results for one call id in a single message share a group, which
-   *  pairing repair, taking ids to be unique, doesn't expect: where it moves
-   *  one, they can take each other's verdicts. A verdict whose image had
+   *  Two results for one call id in a single message share a group, and
+   *  pairing repair can send them apart: in a message holding its own tool
+   *  cycle, a result before a later call with its id goes up to an earlier
+   *  call, and the result after that call stays. They can then take each
+   *  other's verdicts. A verdict whose image had
    *  another payload (imagePayload) isn't this image's, so the image is
    *  replaced, as is one with no verdict at all, such as an entry with no
    *  source would send: both err under the budget. Only the same image in
@@ -20494,9 +23237,10 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     verdicts: ReadonlyMap<number, ReadonlyMap<unknown, ReadonlyArray<ImageVerdict>>>;
   } | null = null;
 
-  /** Byte wall default: 20 MiB of base64, under the default image byte
-   *  ceiling (24 MiB), which leaves room under membrane's 28 MiB cap. */
-  protected static readonly DEFAULT_MAX_LIVE_IMAGE_BYTES = 20 * 1024 * 1024;
+  /** Byte wall default: none of its own (0), so the window keeps images up
+   *  to the image byte ceiling (24 MiB by default), which leaves room under
+   *  membrane's 28 MiB cap. */
+  protected static readonly DEFAULT_MAX_LIVE_IMAGE_BYTES = 0;
 
   /** Which ceilings have been said to strip the live window (once each per instance). */
   private readonly ceilingBoundReported = { images: false, bytes: false };
@@ -20540,7 +23284,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    *  layer gave or no layer gave, and those the host gave as undefined or
    *  null where configuredImageLimits then applies a default. For
    *  maxLiveImages it applies none: an explicit undefined erases the default
-   *  6 and reads as no limit, which is the host's doing. */
+   *  layer's value and reads as no limit, which is the host's doing. */
   private imageLimitsDefaulted(): ReadonlySet<string> {
     const keys = ['maxLiveImages', 'maxLiveImageBytes', 'imageCeiling', 'imageByteCeiling', 'maxCompressionImageBytes'] as const;
     return new Set(keys.filter((key) => {
@@ -21049,7 +23793,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    */
   onCompressionHoldsReleased(ctx: StrategyContext): void {
     this.requireLoadedBranch('onCompressionHoldsReleased');
-    this.rechunk(ctx.messageStore);
+    this.rebuildChunks(ctx.messageStore);
     if (this.config.autoTickOnNewMessage && !this.pendingCompression) {
       this.driveSpeculativeDrain(ctx);
     }
@@ -21067,46 +23811,96 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     return chunk.messages.some((m) => blocked.has(m.id));
   }
 
-  private hasLeftView(id: MessageId, store: MessageStoreView): boolean {
-    return store.get(id) === null;
-  }
-
+  /**
+   * Index of the first message of the recent window, before compression
+   * holds (clampRecentStartToHolds).
+   *
+   * The token-derived boundary is priced with the live calibration multiplier
+   * and with what the strips leave of each message (postStripEstimates), so a
+   * fall of either moves it back. See anchorRecentToCoverage.
+   */
   protected getUnheldRecentWindowStart(store: MessageStoreView): number {
     const messages = store.getAll();
     const pse = this.postStripEstimates(store);
     let tokens = 0;
+    let boundary = 0;
 
     for (let i = messages.length - 1; i >= 0; i--) {
       tokens += pse[i];
       if (tokens > this.config.recentWindowTokens) {
-        let boundary = i + 1;
+        boundary = i + 1;
         // Don't split a tool_use/tool_result pair: if the message at the boundary
         // is a tool_result, include the preceding tool_use with it (retreat by 1).
         if (boundary > 0 && boundary < messages.length && this.hasToolResult(messages[boundary])) {
           boundary--;
         }
-        return boundary;
+        break;
       }
     }
 
-    return 0;
+    return this.anchorRecentToCoverage(messages, pse, boundary);
+  }
+
+  /**
+   * Whether a window whose token boundary went over messages a chunk owns
+   * holds its edge at them instead (headHoldsAtCoverage,
+   * anchorRecentToCoverage). A subclass that wants each window by its token
+   * count alone returns false; the head still extends to coverage it fell
+   * short of (anchorHeadToCoverage).
+   */
+  protected windowsHoldAtCoverage(): boolean {
+    return true;
+  }
+
+  /**
+   * Recent-window guard, the mirror of the head's (anchorHeadToCoverage). A
+   * chunk closes only over messages outside the recent window, so the last
+   * message a chunk owns records where the window started when that chunk
+   * was laid. When the token boundary falls back over it, the price of the
+   * window's messages fell (a calibration fall, a strip) and the window's
+   * count now reaches messages the middle already has. Taking them back
+   * leaves out every summary over them (summariesAcross): the chunk they are
+   * in goes out raw, and each summary above it gives way to the ones it
+   * merged, for a few tokens' difference in a count. Keep them in the
+   * middle: start the window after the last owned message.
+   *
+   * The hold is bounded as the head's is. A window that was really widened
+   * (recentWindowTokens raised, or a store chunked with a smaller window)
+   * takes what its count says: when the messages after the last owned one
+   * come to less than half of recentWindowTokens, the stock boundary stands.
+   * So does one that would start the window on a tool_result whose call the
+   * middle has.
+   */
+  private anchorRecentToCoverage(messages: StoredMessage[], pse: ArrayLike<number>, boundary: number): number {
+    if (!this.windowsHoldAtCoverage()) return boundary;
+    const owned = this.ownedMessageIds();
+    if (owned.size === 0) return boundary;
+    let tokens = 0;
+    for (let i = messages.length - 1; i >= boundary; i--) {
+      if (owned.has(messages[i].id)) {
+        const start = i + 1;
+        if (tokens * 2 < this.config.recentWindowTokens) return boundary;
+        if (start < messages.length && this.hasToolResult(messages[start])) return boundary;
+        return start;
+      }
+      tokens += pse[i];
+    }
+    return boundary;
   }
 
   /**
    * Index of the first message in the head window.
    * When headWindowStartId is set, the head window starts from that message
-   * instead of message 0 — old messages before it become compressible. When
-   * that message is no longer in the view (removed, or hidden by the filter),
-   * it starts where a restart starts it: at the latest topic transition still
-   * there, or at message 0.
+   * instead of message 0 — old messages before it become compressible.
    */
   protected getHeadWindowStartIndex(store: MessageStoreView): number {
     if (!this.headWindowStartId) return 0;
     const messages = store.getAll();
     // Cache to avoid repeated O(n) scans within the same select/rebuild pass
-    const cached = this._cachedHeadStartIndex;
-    if (cached && cached.id === this.headWindowStartId && cached.listing === messages) {
-      return cached.result;
+    if (this._cachedHeadStartIndex
+      && this._cachedHeadStartIndex.id === this.headWindowStartId
+      && this._cachedHeadStartIndex.listing === messages) {
+      return this._cachedHeadStartIndex.result;
     }
     const idx = messages.findIndex(m => m.id === this.headWindowStartId);
     const result = idx >= 0 ? idx : Math.max(0, this.latestTopicTransitionIndex(messages));
@@ -21117,7 +23911,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
   /** The position of the latest topic transition message in `messages`, or -1 when there is none. */
   protected latestTopicTransitionIndex(messages: readonly StoredMessage[]): number {
     for (let i = messages.length - 1; i >= 0; i--) {
-      if (this.isTopicTransitionMessage(messages[i])) return i;
+      if (this.isTopicTransitionMessage(messages[i]!)) return i;
     }
     return -1;
   }
@@ -21130,7 +23924,12 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    * on; -1 means nothing in the store says when that history happened.
    */
   protected startInStore(ids: Iterable<MessageId>, position: ReadonlyMap<MessageId, number>): number {
-    return spanInStore(ids, position)?.[0] ?? -1;
+    let start = -1;
+    for (const id of ids) {
+      const at = position.get(id);
+      if (at !== undefined && (start < 0 || at < start)) start = at;
+    }
+    return start;
   }
 
   /**
@@ -21261,7 +24060,10 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    * one-message L1s that sit at the start of the chronicle but are created
    * late, so they merge with whatever frontier is open (merge adjacency follows
    * chunk-record order), yielding L2/L3s that mix the opening with weeks-later
-   * material (issue #122). See anchorHeadToCoverage.
+   * material (issue #122). Moving it UP takes messages a chunk owns into the
+   * head, which sends them raw and leaves out every summary over them
+   * (summariesAcross). The guard holds the head at coverage against both.
+   * See anchorHeadToCoverage.
    */
   protected getHeadWindowEnd(store: MessageStoreView): number {
     return this.headWindowEndFrom(store, store.getAll(), this.getHeadWindowStartIndex(store));
@@ -21274,9 +24076,26 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    */
   protected headWindowEndFrom(store: MessageStoreView, messages: StoredMessage[], startIdx: number): number {
     if (this.config.headWindowTokens <= 0) return 0;
+    const owned = this.ownedMessageIds();
     let tokens = 0;
+    // The first message a chunk owns from the start on, and the tokens
+    // before it: where coverage begins (anchorHeadToCoverage). And the
+    // messages after it that no chunk owns, which a head ending there would
+    // hand to the chunker (headHoldsAtCoverage).
+    let covered = -1;
+    let tokensBeforeCovered = 0;
+    const unownedAfterCovered: number[] = [];
 
     for (let i = startIdx; i < messages.length; i++) {
+      if (owned.size > 0) {
+        const isOwned = owned.has(messages[i].id);
+        if (covered < 0 && isOwned) {
+          covered = i;
+          tokensBeforeCovered = tokens;
+        } else if (covered >= 0 && !isOwned) {
+          unownedAfterCovered.push(i);
+        }
+      }
       tokens += store.estimateTokens(messages[i]);
       if (tokens > this.config.headWindowTokens) {
         let boundary = i;
@@ -21286,27 +24105,84 @@ export class AutobiographicalStrategy implements ResettableStrategy {
           boundary--;
           tokens -= store.estimateTokens(messages[i]);
         }
+        if (covered >= 0 && covered < boundary &&
+            this.headHoldsAtCoverage(messages, startIdx, covered, tokensBeforeCovered, unownedAfterCovered, boundary)) return covered;
         return this.anchorHeadToCoverage(store, messages, boundary, tokens);
       }
     }
 
+    if (covered >= 0 &&
+        this.headHoldsAtCoverage(messages, startIdx, covered, tokensBeforeCovered, unownedAfterCovered, messages.length)) return covered;
     return messages.length;
   }
 
   /**
-   * Head-boundary ratchet guard. When the token boundary lands on an UNOWNED
-   * message and chunk coverage resumes later, the messages in between are the
-   * head's own tail that a calibration rise pushed out. They were never
-   * chunked, and chunking them now would mint out-of-order L1s. Keep them in
-   * the head: extend the boundary to the first owned message after it.
+   * The other direction of the head-boundary guard (anchorHeadToCoverage):
+   * whether a head whose token boundary passed the first message a chunk
+   * owns ends at that message instead. It does while the head that remains
+   * is at least half of headWindowTokens, and doesn't end between a tool_use
+   * and what follows it.
    *
-   * Only this direction is touched. A boundary already on an owned message,
-   * a store with no coverage after the boundary (fresh session, or the
-   * uncovered run is the live frontier), and a head that grew over owned
-   * messages ("ownership wins", issue #42) all keep the stock boundary. The
-   * extension is bounded: the head is a hard reservation in selectAdaptive,
-   * so if reaching coverage would take more than 2× headWindowTokens, the
-   * gap is not the head's tail and the stock boundary stands.
+   * And only while every message from there to the token boundary is owned,
+   * or kept raw by a pin: a message there that no chunk owns would leave the
+   * head for the middle, where the chunker cuts it into a chunk of its own,
+   * late and at the opening, which is the ratchet the guard is there to stop
+   * (issue #122). Ownership with such a gap (records an import or a store
+   * repair left) keeps the stock boundary.
+   */
+  private headHoldsAtCoverage(
+    messages: StoredMessage[],
+    startIdx: number,
+    covered: number,
+    tokensBeforeCovered: number,
+    unownedAfterCovered: readonly number[],
+    boundary: number,
+  ): boolean {
+    if (covered <= startIdx || !this.windowsHoldAtCoverage()) return false;
+    if (tokensBeforeCovered * 2 < this.config.headWindowTokens) return false;
+    if (this.hasToolUse(messages[covered - 1])) return false;
+    const released = unownedAfterCovered.filter((at) => at < boundary);
+    if (released.length === 0) return true;
+    const keptRaw = this.forceRawPinPositions(messages);
+    return released.every((at) => keptRaw.has(at));
+  }
+
+  /**
+   * Head-boundary guard: the head ends where chunk coverage begins. A chunk
+   * closes only over messages outside the head, so the first message a chunk
+   * owns records where the head ended when the chunks were laid, and a
+   * token boundary that the live multiplier has moved off it is put back.
+   *
+   * A boundary that lands on an UNOWNED message, with chunk coverage resuming
+   * later: the messages in between are the head's own tail that a calibration
+   * rise pushed out. They were never chunked, and chunking them now would
+   * mint out-of-order L1s (the ratchet of issue #122). Keep them in the head:
+   * extend the boundary to the first owned message after it.
+   *
+   * A boundary that passed the first owned message (headWindowEndFrom reads
+   * this before it gets here, headHoldsAtCoverage): a calibration fall let
+   * the head's count reach messages the middle already has. Sending them raw
+   * from the head leaves out every summary over them (summariesAcross), from
+   * their L1 up to the summary the whole opening merged into, and what those
+   * recalled goes out some other way from the first tokens of the request
+   * on. Keep them in the middle: end the head at the first owned message.
+   *
+   * Both are bounded, by a factor of two of headWindowTokens. The head is a
+   * hard reservation in selectAdaptive, so if reaching coverage would take
+   * more than 2× headWindowTokens, the gap is not the head's tail and the
+   * stock boundary stands. And a head that was really widened
+   * (headWindowTokens raised, a reset onto owned messages) takes what its
+   * count says: when the messages before the first owned one come to less
+   * than half of headWindowTokens, the stock boundary stands, and a message
+   * of the head that a summary covers goes out raw, once (summariesAcross).
+   * The multiplier stays within 0.6 and CALIBRATION_CEILING, so for chunks
+   * cut at a multiplier of 1 a recalibration alone moves the boundary across
+   * neither bound. Chunks cut at another multiplier have less room on one
+   * side: cut at 1.6, a fall below 0.8 lets the head by its count again.
+   *
+   * A boundary already on an owned message and a store with no coverage
+   * after the boundary (fresh session, or the uncovered run is the live
+   * frontier) keep the stock boundary.
    */
   private anchorHeadToCoverage(
     store: MessageStoreView,
@@ -21401,6 +24277,44 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     this.enforceToolPairing(entries);
   }
 
+  private keepStubsUnderRequestLimit(
+    entries: readonly ContextEntry[],
+    budget: TokenBudget,
+    middleCountUnit: 'picker-chunks' | 'selection-items',
+  ): void {
+    const pricing = this.selectPricing;
+    if (pricing?.allowance === undefined || pricing.limitTokens === undefined || !this._rs) return;
+    const stubs = entries.flatMap((entry) => entry.content.filter((block) => this.generatedToolResultStubs.has(block)));
+    if (stubs.length === 0) return;
+    const stubTokens = this.priceContent(stubs);
+    pricing.stubTokens = stubTokens;
+    const window = this.rsTokens(this._rs);
+    if (window + stubTokens <= pricing.allowance) return;
+    pricing.limitBound = true;
+    pricing.allowanceTokens = pricing.allowance;
+    const error = this.overBudgetError(budget, {
+      stage: 'Request limit',
+      budget: pricing.allowance,
+      actual: window + stubTokens,
+      clearedBy: [],
+      diagnostics: {
+        middleCountUnit,
+        deepestLevelKind: 'attempted',
+        headTokens: this._rs.head.tokens,
+        tailTokens: this._rs.tail.tokens,
+        middleTokens: window - this._rs.head.tokens - this._rs.tail.tokens,
+        middleChunkCount: 0,
+        deepestLevel: 0,
+      },
+    });
+    error.message = `The tool-result stubs the pairing repair added, ${stubTokens} tokens, take the window of ${window} ` +
+      `past the ${pricing.allowance} the request limit of ${pricing.limitTokens} leaves it`;
+    this.stubRefusals.add(error);
+    throw error;
+  }
+
+  private readonly stubRefusals = new WeakSet<OverBudgetError>();
+
   /**
    * Remove trailing entries that contain tool_use without a following tool_result.
    * This prevents orphaned tool_use blocks when a budget break cuts between
@@ -21481,7 +24395,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    * paths — `selectHierarchical` (downstream of `selectL1Summaries`, so
    * subclass overrides like KnowledgeStrategy are covered) and
    * `selectAdaptive` (the path FKM defaults onto). It's a no-op on
-   * already-valid output.
+   * already-valid output in which each call has one result.
    */
   protected enforceToolPairing(entries: ContextEntry[]): void {
     const originOf = new Map<ContextEntry, ContextEntry>();
@@ -21489,7 +24403,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       const cut = cycleParts(entry.content);
       if (cut.length < 2) return [entry];
       return cut.map((content) => {
-        const part: ContextEntry = { ...entry, content, relocatedResults: undefined };
+        const part: ContextEntry = { ...entry, content, relocatedResults: undefined, relocatedBlocks: undefined };
         originOf.set(part, entry);
         return part;
       });
@@ -21519,6 +24433,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       }
       open.origin.content.push(...part.content);
       if (part.relocatedResults?.length) open.origin.relocatedResults = [...(open.origin.relocatedResults ?? []), ...part.relocatedResults];
+      if (part.relocatedBlocks?.length) open.origin.relocatedBlocks = [...(open.origin.relocatedBlocks ?? []), ...part.relocatedBlocks];
     });
     entries.splice(0, entries.length, ...folded);
     for (let i = 0; i < entries.length; i++) entries[i]!.index = i;
@@ -21526,17 +24441,20 @@ export class AutobiographicalStrategy implements ResettableStrategy {
 
   private repairToolPairing(entries: ContextEntry[], unitOf: (entry: ContextEntry) => ContextEntry = (entry) => entry): void {
     let prevUseIds = new Set<string>();
+    let prevRunIds = new Set<string>();
+    const stubbed = new Set<string>();
 
     for (let i = 0; i < entries.length; i++) {
       const entry = entries[i];
 
       // --- Rule A: every tool_result must answer a tool_use in the
-      // immediately-preceding entry (and only once). Drop orphans/dupes. ---
+      // immediately-preceding entry, and only once, but for an id in
+      // prevRunIds, whose every result there answers it. Drop the rest. ---
       if (entry.content.some(b => b.type === 'tool_result')) {
         const seen = new Set<string>();
         const filtered = entry.content.filter(b => {
           if (b.type !== 'tool_result') return true;
-          if (!prevUseIds.has(b.toolUseId) || seen.has(b.toolUseId)) return false;
+          if (!prevUseIds.has(b.toolUseId) || (seen.has(b.toolUseId) && !prevRunIds.has(b.toolUseId))) return false;
           seen.add(b.toolUseId);
           return true;
         });
@@ -21555,20 +24473,22 @@ export class AutobiographicalStrategy implements ResettableStrategy {
           if (b.type === 'tool_result') answered.add(b.toolUseId);
         }
         const missing = [...prevUseIds].filter(id => !answered.has(id));
-        if (missing.length > 0) {
-          // Look-ahead relocation: the genuine result for a "missing" id is
-          // often sitting a few entries down, displaced by an interleaved
-          // recall pair / pin (it will otherwise be dropped as an orphan by
-          // Rule A when we reach it). Move the real block up into position and
-          // only stub the ids for which no real result exists — so tool output
-          // is preserved, not silently replaced by a placeholder.
-          const results = this.relocateOrDropMissingResults(entries, i, missing, unitOf);
+        // Look-ahead relocation: the genuine result for a "missing" id is
+        // often sitting a few entries down, displaced by an interleaved
+        // recall pair / pin (it will otherwise be dropped as an orphan by
+        // Rule A when we reach it). Move the real block up into position and
+        // only stub the ids for which no real result exists — so tool output
+        // is preserved, not silently replaced by a placeholder.
+        const results = missing.length > 0 ? this.relocateOrDropMissingResults(entries, i, missing, unitOf, stubbed) : [];
+        const further = this.gatherRunResults(entries, i, [...prevRunIds].filter((id) => !entry.content.some((b) => b.type === 'tool_use' && b.id === id)), unitOf);
+        if (results.length > 0 || further.length > 0) {
           if (answered.size > 0) {
             // This entry already carries results for the cycle — prepend the
             // relocated/stub results so all results for the preceding tool_use
             // sit together (the API wants tool_result blocks at the head of
             // the message).
-            entry.content = [...results, ...entry.content];
+            const last = entry.content.reduce((at, b, k) => (b.type === 'tool_result' ? k : at), -1);
+            entry.content = [...results, ...entry.content.slice(0, last + 1), ...further, ...entry.content.slice(last + 1)];
           } else {
             // Not a results entry at all — insert a synthetic user entry
             // between the tool_use entry and this one.
@@ -21576,7 +24496,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
               index: i,
               participant: 'user',
               sourceRelation: 'derived',
-              content: results,
+              content: [...results, ...further],
             });
             // The stub entry (no tool_use blocks) is now at index i; the
             // current entry moved to i+1 and is re-processed next iteration
@@ -21584,10 +24504,17 @@ export class AutobiographicalStrategy implements ResettableStrategy {
             // already filtered above and none survived — Rule A matched
             // against the same prevUseIds and answered.size === 0).
             prevUseIds = new Set();
+            prevRunIds = new Set();
             continue;
           }
         }
       }
+
+      const later = (b: ContentBlock, p: number): boolean =>
+        b.type === 'tool_use' && entry.content.some((c, k) => k > p && c.type === 'tool_use' && c.id === b.id);
+      prevRunIds = new Set(entry.content.flatMap((b, p) => (b.type === 'tool_use' && later(b, p) ? [b.id] : [])));
+      if (prevRunIds.size > 0) entry.content = releaseEditedRawForms(entry.content, entry.content.filter((b, p) => !later(b, p)));
+      for (const b of entry.content) if (b.type === 'tool_use' && stubbed.delete(b.id)) prevRunIds.add(b.id);
 
       prevUseIds = new Set();
       for (const b of entry.content) {
@@ -21611,8 +24538,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
   }
 
   /** The message each tool result pairing repair moved was moved from, by
-   *  the block it placed (relocateOrDropMissingResults), where the entry it
-   *  came from has an id. */
+   *  the block it placed (moveResult), where the entry it came from has an
+   *  id. */
   private readonly _movedFrom = new WeakMap<ContentBlock, MessageId>();
 
   /**
@@ -21626,18 +24553,62 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    *     survives the repair;
    *   - otherwise emit a stub.
    *
-   * tool_use ids are unique, so the single result carrying a given id is
-   * unambiguously the answer to that use — relocating it cannot break any
-   * other pairing. Results for `missing` ids never sit at or before
-   * `afterIndex` (that entry's results are already matched), so the search
-   * starts at `afterIndex + 1`.
+   * The genuine result is the first one in the window that answers the call
+   * (resultsAnswering). A later call can reuse an id: a provider that leaves
+   * a streamed call's id out can get the same id in every response.
    */
   private relocateOrDropMissingResults(
     entries: ContextEntry[],
     afterIndex: number,
     missing: string[],
     unitOf: (entry: ContextEntry) => ContextEntry,
+    stubbed: Set<string>,
   ): ContentBlock[] {
+    const end = this.lookAheadEnd(entries, afterIndex, unitOf);
+    return missing.map(id => {
+      const [first] = this.resultsAnswering(entries, afterIndex - 1, afterIndex, end, [id]);
+      if (first) return this.moveResult(first.entry, first.entry.content.indexOf(first.block), unitOf);
+      stubbed.add(id);
+      return this.createToolResultStub(id);
+    });
+  }
+
+  /**
+   * The results in `entries[from, end)` that answer the last call with one of
+   * `ids` in `entries[callsAt]`, in send order, by the one pairing rule
+   * (answeredCallIndexes) over `entries[callsAt, end)`. Read again after each
+   * move, since a move can rewrite its entry's blocks (raw-forms.ts).
+   */
+  private resultsAnswering(
+    entries: ContextEntry[],
+    callsAt: number,
+    from: number,
+    end: number,
+    ids: readonly string[],
+  ): Array<{ entry: ContextEntry; block: ContentBlock }> {
+    const blocks: ContentBlock[] = [];
+    const owners: number[] = [];
+    for (let j = callsAt; j < end; j++) {
+      for (const block of entries[j]!.content) {
+        blocks.push(block);
+        owners.push(j);
+      }
+    }
+    const calls = new Set<number>();
+    for (const id of ids) {
+      for (let k = entries[callsAt]!.content.length - 1; k >= 0; k--) {
+        const block = blocks[k]!;
+        if (block.type === 'tool_use' && block.id === id) {
+          calls.add(k);
+          break;
+        }
+      }
+    }
+    return answeredCallIndexes(blocks).flatMap((call, k) =>
+      call !== undefined && calls.has(call) && owners[k]! >= from ? [{ entry: entries[owners[k]!]!, block: blocks[k]! }] : []);
+  }
+
+  private lookAheadEnd(entries: ContextEntry[], afterIndex: number, unitOf: (entry: ContextEntry) => ContextEntry): number {
     const LOOKAHEAD = 6;
     let end = afterIndex + 1;
     for (let units = 0, unit = unitOf(entries[afterIndex]!); end < entries.length; end++) {
@@ -21646,33 +24617,39 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       if (++units > LOOKAHEAD) break;
       unit = next;
     }
-    return missing.map(id => {
-      for (let j = afterIndex + 1; j < end; j++) {
-        const src = entries[j];
-        const bi = src.content.findIndex(
-          b => b.type === 'tool_result' && b.toolUseId === id,
-        );
-        if (bi === -1) continue;
-        const source = src.content;
-        const real = source[bi];
-        const rest = source.filter((_, k) => k !== bi);
-        // A raw replay form shared with the results left behind (one
-        // <function_results> holding several) is true of neither side once
-        // they're apart; each gives it up (see raw-forms.ts).
-        src.content = rest.length > 0
-          ? releaseEditedRawForms(source, rest)
-          : unitOf(src) !== src ? [] : [{ type: 'text', text: '[tool result moved during context repair]' }];
-        // The result still reaches the request, next to its tool_use:
-        // provenance credits the source body with it there.
-        (src.relocatedResults ??= []).push(id);
-        const moved = releaseSharedRawFormsOnMove(real, source);
-        // Where it came from, for the image strip (applyImageStripping's
-        // asEstimated).
-        if (src.sourceMessageId !== undefined) this._movedFrom.set(moved, src.sourceMessageId);
-        return moved;
-      }
-      return this.createToolResultStub(id);
-    });
+    return end;
+  }
+
+  private moveResult(src: ContextEntry, bi: number, unitOf: (entry: ContextEntry) => ContextEntry): ContentBlock {
+    const source = src.content;
+    const real = source[bi]!;
+    const rest = source.filter((_, k) => k !== bi);
+    // A raw replay form shared with the results left behind (one
+    // <function_results> holding several) is true of neither side once
+    // they're apart; each gives it up (see raw-forms.ts).
+    src.content = rest.length > 0
+      ? releaseEditedRawForms(source, rest)
+      : unitOf(src) !== src ? [] : [{ type: 'text', text: '[tool result moved during context repair]' }];
+    // The result still reaches the request, next to its tool_use:
+    // provenance credits the source body with it there.
+    (src.relocatedResults ??= []).push((real as { toolUseId: string }).toolUseId);
+    const moved = { ...releaseSharedRawFormsOnMove(real, source) };
+    (src.relocatedBlocks ??= []).push(moved);
+    // Where it came from, for the image strip (applyImageStripping's
+    // asEstimated).
+    if (src.sourceMessageId !== undefined) this._movedFrom.set(moved, src.sourceMessageId);
+    return moved;
+  }
+
+  private gatherRunResults(entries: ContextEntry[], afterIndex: number, ids: string[], unitOf: (entry: ContextEntry) => ContextEntry): ContentBlock[] {
+    if (ids.length === 0) return [];
+    const end = this.lookAheadEnd(entries, afterIndex, unitOf);
+    const gathered: ContentBlock[] = [];
+    for (;;) {
+      const [next] = this.resultsAnswering(entries, afterIndex - 1, afterIndex + 1, end, ids);
+      if (!next) return gathered;
+      gathered.push(this.moveResult(next.entry, next.entry.content.indexOf(next.block), unitOf));
+    }
   }
 
   /**
@@ -21682,14 +24659,14 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    *  - `replaced`: each `tool_result` that `toolResultMaxLastN` replaces, by
    *    its message's id and its place in that message's content, with the
    *    marker its content becomes. The count is of calls. A result answers
-   *    the earliest call with its id before it, in its own message or an
-   *    earlier one, that no result has answered yet, the order pairing
-   *    repair's look-ahead pairs them in where it reaches: a result beyond
-   *    its reach still answers its call and keeps the slot, as a folded one
-   *    does. A result with no such call goes with the call its id last
-   *    answered, as a further result, and takes no slot. A result with
-   *    neither, before any call with its id, answers none and is left as it
-   *    is: pairing repair drops it. Each tool's answered calls are ordered by
+   *    the nearest call with its id before it, in its own message or an
+   *    earlier one (answeredToolCalls), the call pairing repair's look-ahead
+   *    pairs it with where it reaches: a result beyond its reach still
+   *    answers its call and keeps the slot, as a folded one does. A result
+   *    whose call a result has already answered goes with that call, as a
+   *    further result, and takes no slot. A result with no call before it
+   *    with its id answers none and is left as it is: pairing repair drops
+   *    it. Each tool's answered calls are ordered by
    *    their call's message, and calls made in one message by where the
    *    results that answer them are stored, the order the render sends a
    *    batch the repair leaves alone. All but the last N have every result
@@ -21705,11 +24682,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    * content, since it can change in place. The store's listing is a new array
    * after each write, so a compile computes this once. A merged view lists
    * afresh at every read (mergeMessageStoreViews), so whatever prices every
-   * raw message holds the decision while it does (withToolPruning). Calls
-   * are matched by id, which pairing repair takes to be unique: where a host
-   * reuses an id, the repair can pair a result, or a further one, with a
-   * different call with that id than this count does, and so send more than
-   * N whole. A decision isn't changed once returned, by this method or an
+   * raw message holds the decision while it does (withToolPruning). A
+   * decision isn't changed once returned, by this method or an
    * override: a different decision is a new object, which is what the
    * prices kept per decision (postStripEstimates) rely on.
    */
@@ -21886,16 +24860,24 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    * two together. Splitting and collapsing don't change which tool blocks are
    * paired, so they're stripped here as the request will strip them. Any
    * other sequence comes back with the same messages.
+   *
+   * Only a pair whose answer lies before `recallHeadersEnd` counts. The L1
+   * prompt passes the opening's index when the opening is custom (an
+   * explicitly configured opening slot, or a getCompressionOpening override
+   * returning other text), since custom text there may be shaped like a
+   * header, or follow a raw header-shaped turn as if it were its answer;
+   * every other call reads the whole sequence.
    */
   protected separateRecallAnswers(
     messages: Array<{ participant: string; content: ContentBlock[] }>,
+    recallHeadersEnd = messages.length,
   ): Array<{ participant: string; content: ContentBlock[] }> {
     const carried = stripUnpairedToolBlocks(messages);
     const hasContent = (i: number): boolean => stripEmptyTextBlocks(carried[i]!.content).length > 0;
     const separated: Array<{ participant: string; content: ContentBlock[] }> = [];
     messages.forEach((message, i) => {
       separated.push(message);
-      if (i === 0 || recallHeaderId(messages[i - 1]!) === undefined) return;
+      if (i === 0 || i >= recallHeadersEnd || recallHeaderId(messages[i - 1]!) === undefined) return;
       let withContent = i + 1;
       while (withContent < messages.length && !hasContent(withContent)) withContent++;
       if (messages[i + 1]?.participant === message.participant || messages[withContent]?.participant === message.participant) {
@@ -22055,10 +25037,27 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    * envelope the result, rather than truncating an already-enveloped body.
    */
   protected summaryAnswerProse(summary: SummaryEntry): ContentBlock[] {
-    if (summary.responseContent && summary.responseContent.length > 0) {
-      return [...summary.responseContent];
+    const memory = this.carriedMemory(summary);
+    if (memory.responseContent && memory.responseContent.length > 0) {
+      return [...memory.responseContent];
     }
-    return [{ type: 'text', text: summary.content }];
+    return [{ type: 'text', text: memory.content }];
+  }
+
+  /**
+   * The summary whose text answers for `entry`: the entry itself, or, for
+   * one that carries a summary up a level (`carryStrandedSummaries`), the
+   * summary a summarizer wrote under it, through each entry that carries
+   * it. A compile reads that summary in the entry's place (pastCarries), and
+   * a summarizer request that names the entry (a merge over it, a recall
+   * before a chunk or a merge) answers with the same text, as it stands
+   * now: a repair that rewrites a summary in place reaches every entry that
+   * carries it, and the copy an entry was written with stands only where
+   * this instance doesn't hold the summary under it.
+   */
+  private carriedMemory(entry: SummaryEntry): SummaryEntry {
+    for (let under: SummaryEntry | undefined; carriesItsSource(entry) && (under = this.summaryById(entry.sourceIds[0]!)); ) entry = under;
+    return entry;
   }
 
   /**
@@ -22467,7 +25466,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    * What a dry select puts back on every path out (see the dry branch in
    * `select`), saved now: the returned function puts it back. A dry select
    * and `renderAsNewest` share it, so a render leaves what the next compile
-   * reads as it found it.
+   * reads as it found it. Dry floor-warning dedup persists separately from
+   * this snapshot and never touches the live warning record.
    */
   private saveDryRunState(store: MessageStoreView): () => void {
     const saved = {
@@ -22596,6 +25596,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
   renderAsNewest(store: MessageStoreView, ids: readonly MessageId[]): Array<ContentBlock[] | null> {
     this.requireLoadedBranch('renderAsNewest');
     const restore = this.saveDryRunState(store);
+    const dryBefore = this._dryRunSelect;
     this._dryRunSelect = true;
     try {
       if (this.config.adaptiveResolution) this.loadCalibration(store, { dryRun: true });
@@ -22638,7 +25639,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         return first === undefined ? null : rendered.get(first) ?? null;
       });
     } finally {
-      this._dryRunSelect = false;
+      this._dryRunSelect = dryBefore;
       restore();
     }
   }

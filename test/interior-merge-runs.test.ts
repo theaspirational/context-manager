@@ -7,18 +7,25 @@ import { ContextManager } from '../src/index.js';
 import { AutobiographicalStrategy, type Chunk } from '../src/strategies/autobiographical.js';
 import type { StrategyContext } from '../src/types/index.js';
 import type { SummaryEntry } from '../src/types/strategy.js';
-import { planTopologyRepair, strandedInStore } from '../src/repair/topology.js';
-import { mergeRunsByLevel, placeOf, placeRangeEnds, queuedMergeRuns, runGroups, runsAtLevel, strandedIn } from '../src/strategies/merge-runs.js';
+import { strandedInStore } from '../src/repair/topology.js';
+import { mergeRunsByLevel, queuedMergeRuns, runGroups, runsAtLevel, strandedIn } from '../src/strategies/merge-runs.js';
 
 class Probe extends AutobiographicalStrategy {
   constructor(config: ConstructorParameters<typeof AutobiographicalStrategy>[0]) {
     super(config);
     (this as unknown as { requireBranchMutation: () => void }).requireBranchMutation = () => {};
     (this as unknown as { requireLoadedBranch: () => void }).requireLoadedBranch = () => {};
-    (this as unknown as { store: unknown }).store = { getStateJson: () => null, setStateJson: () => {}, currentBranch: () => ({ name: 'main' }) };
+    const state = new Map<string, unknown>();
+    (this as unknown as { store: unknown }).store = {
+      getStateJson: (id: string) => state.get(id) ?? null,
+      setStateJson: (id: string, value: unknown) => state.set(id, structuredClone(value)),
+      currentBranch: () => ({ name: 'main' }),
+    };
   }
   quarantineGroup(key: string, sourceIds: string[], lastOutcome = 'refusal'): void {
-    (this as unknown as { mergeQuarantine: Map<string, unknown> }).mergeQuarantine.set(key, { key, level: 2, sourceIds, attempts: 3, lastOutcome, quarantinedAt: 1 });
+    const ledger = this as unknown as { mergeQuarantine: Map<string, unknown>; persistMergeQuarantine(): void };
+    ledger.mergeQuarantine.set(key, { key, level: 2, sourceIds, attempts: 3, lastOutcome, quarantinedAt: 1 });
+    ledger.persistMergeQuarantine();
   }
   setChunks(messageIds: string[]): void {
     (this as unknown as { chunks: unknown[] }).chunks = [{ messages: messageIds.map((id) => ({ id })), compressed: true }];
@@ -29,7 +36,8 @@ class Probe extends AutobiographicalStrategy {
     }));
   }
   setQueue(queue: Array<{ level: number; sourceIds: string[] }>): void {
-    (this as unknown as { mergeQueue: unknown[] }).mergeQueue = queue;
+    this.mergeQueue = queue;
+    this.store?.setStateJson(this.mergeQueueStateId, queue);
   }
   queued(): string[][] {
     return (this as unknown as { mergeQueue: Array<{ sourceIds: string[] }> }).mergeQueue.map((m) => m.sourceIds);
@@ -38,7 +46,11 @@ class Probe extends AutobiographicalStrategy {
     this.handleProducedOps([{ level, range: { firstChunkId: first, lastChunkId: last } }] as never);
   }
   setSummaries(summaries: SummaryEntry[]): void {
-    (this as unknown as { summaries: SummaryEntry[] }).summaries = summaries;
+    // Give geometry-only fixture parents the children their pointers name.
+    this.summaries = summaries.map((s) => s.sourceIds[0] === `x-${s.id}`
+      ? { ...s, sourceIds: summaries.filter((child) => child.mergedInto === s.id).map((child) => child.id) }
+      : s);
+    this.store?.setStateJson(this.summariesStateId, this.summaries);
   }
   pick(unmerged: SummaryEntry[], threshold: number): SummaryEntry[] | null {
     return this.contiguousMergeCandidates(unmerged, threshold);
@@ -466,7 +478,7 @@ describe('the runtime and the rebuild planner', () => {
     const p = new Probe({ adaptiveResolution: true, autoTickOnNewMessage: false, speculativeProduction: true, ...config });
     p.setChunks(Array.from({ length: 220 }, (_, i) => `m-${i}`));
     p.setSummaries(summaries);
-    (p as unknown as { mergeQuarantine: Map<string, unknown> }).mergeQuarantine.set('qq', record);
+    p.quarantineGroup(record.key, record.sourceIds);
     p.setQueue(queue);
     const runtime = p.getStrandedSummaries().summaries!.map((s) => ({ id: s.id, level: s.level }));
 
@@ -508,96 +520,6 @@ describe('parent pointers, read alike by the runtime and the planner', () => {
     assert.deepEqual(settled(['b0', 'b1']), [], 'P lists b0, so it is its parent');
     assert.deepEqual(settled(['b1']), ['b0'], 'control: listed by nothing and pointing nowhere, b0 stands alone');
   });
-});
-
-describe('a summary whose first message was removed, read alike by the runtime and the planner (#321)', () => {
-  it('places it at its first message still listed, so neither reads its neighbour as stranded', () => {
-    const owned = Array.from({ length: 40 }, (_, i) => `m-${i}`);
-    const messages = owned.filter((id) => id !== 'm-10').map((id) => ({ id }));
-    const summaries = run('s', 4, 0);
-    const p = probe({ mergeThreshold: 2 });
-    p.setChunks(owned);
-    p.setSummaries(summaries);
-    (p as unknown as { refreshStoreOrder(listing: unknown[]): void }).refreshStoreOrder(messages);
-    const runtime = p.getStrandedSummaries().summaries!.map((s) => s.id);
-    const planner = strandedInStore({
-      summaries: summaries as never, records: [{ id: 'c', sourceIds: owned, compressed: true }], messages,
-    }, { mergeThreshold: 2 }).map((s) => s.id);
-    assert.deepEqual(runtime, []);
-    assert.deepEqual(planner, runtime);
-    const rebuild = planTopologyRepair({
-      summaries: summaries as never, records: [{ id: 'c', sourceIds: owned, compressed: true }], messages,
-    }, { mode: 'rebuild', runs: { mergeThreshold: 2 } });
-    assert.deepEqual(rebuild.strandedLeft.map((x) => x.id), [], 'a rebuild finds nothing stranded either');
-  });
-});
-
-describe('a rebuild that dissolves a parent with a child that has no message left (#321)', () => {
-  it('places the child as the runtime does once the parent is gone: nowhere, so nothing is left stranded', () => {
-    const owned = Array.from({ length: 31 }, (_, i) => `m-${i}`);
-    const messages = owned.filter((id) => id !== 'm-10').map((id) => ({ id }));
-    const summaries = [
-      summary('lone', 0, 9),
-      summary('e', 10, 10, 1, 'P'), summary('f', 11, 20, 1, 'P'), { ...summary('P', 10, 20, 2), sourceIds: ['e', 'f'] },
-      summary('n', 21, 30),
-    ];
-    const plan = planTopologyRepair({
-      summaries: summaries as never, records: [{ id: 'c', sourceIds: owned, compressed: true }], messages,
-    }, { mode: 'rebuild', runs: { mergeThreshold: 2 } });
-    assert.deepEqual(plan.partnered.map((x) => [x.id, x.dissolved]), [['lone', 'P']], 'premise: lone is partnered by dissolving P');
-    assert.deepEqual(plan.strandedLeft, [], 'e, whose one message is gone, was placed where P had placed its end');
-  });
-});
-
-describe('placeRangeEnds (#321)', () => {
-  const tree = (): SummaryEntry[] => {
-    const l1 = (id: string, from: number, parent: string) => ({ ...summary(id, from, from + 1), mergedInto: parent }) as SummaryEntry;
-    const up = (id: string, level: number, sources: string[], first: number, last: number, parent?: string) =>
-      ({ ...summary(id, first, last, level), sourceIds: sources, ...(parent ? { mergedInto: parent } : {}) }) as SummaryEntry;
-    return [l1('a', 0, 'x'), l1('b', 2, 'x'), l1('c', 4, 'y'), l1('d', 6, 'y'),
-      up('x', 2, ['a', 'b'], 0, 3, 't'), up('y', 2, ['c', 'd'], 4, 7, 't'), up('t', 3, ['x', 'y'], 0, 7)];
-  };
-  const place = (summaries: SummaryEntry[], listedIds: string[], live: string[]) => {
-    const listed = new Map(listedIds.map((id, i) => [id, i] as const));
-    const position = new Map(listed);
-    const byId = new Map(summaries.map((s) => [s.id, s] as const));
-    const leaves = (s: SummaryEntry): string[] => s.level === 1 ? s.sourceIds : s.sourceIds.flatMap((id) => leaves(byId.get(id)!));
-    placeRangeEnds(position, listed, live.map((id) => byId.get(id)!), byId, (s) => s.mergedInto, leaves);
-    return (id: string) => placeOf(byId.get(id)!, position);
-  };
-
-  it('places a parent whose last child lost every message by its other children, whatever order its L1s come in', () => {
-    const listed = ['m-0', 'm-1', 'm-2', 'm-3'];
-    for (const live of [['a', 'b', 'c', 'd'], ['c', 'd', 'a', 'b']]) {
-      const at = place(tree(), listed, live);
-      assert.deepEqual(at('t'), [0, 3], live.join(','));
-      assert.equal(at('y'), undefined, 'y has no message left');
-    }
-  });
-
-  it('places only the live L1s and their ancestors', () => {
-    const apart = (): SummaryEntry[] => tree().filter((s) => s.id !== 't').map((s) => {
-      const { mergedInto, ...rest } = s;
-      return (mergedInto === 't' ? rest : s) as SummaryEntry;
-    });
-    const listed = ['m-1', 'm-2', 'm-3', 'm-4', 'm-5', 'm-6', 'm-7'];
-    assert.deepEqual(place(apart(), listed, ['a', 'b', 'c', 'd'])('x'), [0, 2]);
-    assert.equal(place(apart(), listed, ['c', 'd'])('x'), undefined);
-  });
-
-  for (const end of ['first', 'last'] as const) {
-    it(`leaves a child whose range's ${end} end isn't its own unplaced, and the parent that shares it`, () => {
-      const summaries = tree();
-      const byId = new Map(summaries.map((s) => [s.id, s] as const));
-      const [child, parent] = end === 'first' ? [byId.get('a')!, byId.get('x')!] : [byId.get('b')!, byId.get('x')!];
-      child.sourceRange = { ...child.sourceRange, [end]: 'no-such-message' };
-      parent.sourceRange = { ...parent.sourceRange, [end]: 'no-such-message' };
-      const at = place(summaries, ['m-0', 'm-1', 'm-2', 'm-3', 'm-4', 'm-5', 'm-6', 'm-7'], ['a', 'b', 'c', 'd']);
-      assert.equal(at(child.id), undefined, `${child.id} is placed`);
-      assert.equal(at(parent.id), undefined, `${parent.id} is placed`);
-      assert.deepEqual(at('y'), [4, 7], 'premise: the healthy parent is placed');
-    });
-  }
 });
 
 describe('which summaries a merge-quarantine record holds out of merges', () => {
@@ -841,9 +763,8 @@ describe('the stray list, getStrandedSummaries()', () => {
       ...under('a', 0, 'P1'), summary('P1', 0, 59, 2), summary('lone', 60, 69), summary('q0', 70, 79), summary('q1', 80, 89),
       summary('mid', 90, 99), ...under('b', 100, 'P2'), summary('P2', 100, 159, 2), summary('newest', 160, 169),
     ]);
-    const quarantine = (p as unknown as { mergeQuarantine: Map<string, unknown> }).mergeQuarantine;
-    quarantine.set('stale', { key: 'stale', level: 2, sourceIds: ['q0', 'q1'], attempts: 1, lastOutcome: 'topology_violation', quarantinedAt: 1 });
-    quarantine.set('live', { key: 'live', level: 2, sourceIds: ['q0', 'q1'], attempts: 3, lastOutcome: 'refusal', quarantinedAt: 2 });
+    p.quarantineGroup('stale', ['q0', 'q1'], 'topology_violation');
+    p.quarantineGroup('live', ['q0', 'q1']);
     const debt = p.getStrandedSummaries();
     assert.deepEqual(debt.summaries?.find((x) => x.id === 'lone'), { id: 'lone', level: 1, tokens: 100, beside: [{ kind: 'merge-quarantine', id: 'live', side: 'after', level: 1 }] },
       'the record that holds q0, not the first that names it');
@@ -938,7 +859,12 @@ describe('the stray list, getStrandedSummaries()', () => {
   });
 
   it('reads only the levels the merge check reads, L1 and L2 without speculative production', () => {
-    const layout = [summary('L3a', 0, 59, 3), summary('L2a', 60, 69, 2), summary('L3b', 70, 129, 3), summary('L2b', 130, 139, 2)];
+    const tower = (id: string, first: number, last: number, level: number, parent?: string): SummaryEntry[] => [
+      ...(level > 1 ? tower(`${id}.child`, first, last, level - 1, id) : []),
+      summary(id, first, last, level, parent),
+    ];
+    const layout = [...tower('L3a', 0, 59, 3), ...tower('L2a', 60, 69, 2),
+      ...tower('L3b', 70, 129, 3), ...tower('L2b', 130, 139, 2)];
     const without = probe({ speculativeProduction: false });
     without.setSummaries(layout);
     assert.deepEqual(without.getStrandedSummaries().summaries?.map((s) => s.id), ['L2a'], 'L3s never merge there, so none is stranded');
