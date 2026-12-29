@@ -103,7 +103,7 @@ describe('removed messages (#321)', () => {
     try {
       await tickUntil(manager, () => requests.length >= 2);
       assert.deepStrictEqual(summarized(requests[0]!), ['M0', 'M1', 'M2', 'M3']);
-      assert.ok(!summarized(requests[1]!).includes('M4'), `the second request summarizes ${summarized(requests[1]!)}`);
+      assert.ok(!carries(requests[1]!, 'M4'), 'the second request carries M4');
       assert.strictEqual(summarized(requests[1]!)[0], 'M5');
       const second = strategy.all()[1]!;
       assert.deepStrictEqual(named(ids, second.sourceIds), ['M5', 'M6', 'M7']);
@@ -160,7 +160,7 @@ describe('removed messages (#321)', () => {
       await tickUntil(manager, () => strategy.all().some((s) => s.sourceIds.includes(ids[0]!)));
       assert.deepStrictEqual(summarized(requests[0]!), ['M0', 'M1', 'M2', 'M3']);
       for (const [i, request] of requests.entries()) {
-        if (i > 0) assert.ok(!summarized(request).includes('M1'), `request ${i + 1} summarizes ${summarized(request)}`);
+        if (i > 0) assert.ok(!carries(request, 'M1'), `request ${i + 1} carries M1`);
       }
       const first = strategy.all().find((s) => s.sourceIds.includes(ids[0]!))!;
       assert.deepStrictEqual(named(ids, first.sourceIds), ['M0', 'M2', 'M3']);
@@ -347,7 +347,7 @@ describe('removed messages (#321)', () => {
       assert.ok(requests[1]!.includes('carried reasoning'), 'premise: the second chunk\'s request carried reasoning');
       assert.deepStrictEqual(summarized(requests[1]!), ['M4', 'M5', 'M6', 'M7']);
       for (const [i, request] of requests.entries()) {
-        if (i > 1) assert.ok(!summarized(request).includes('M5'), `request ${i + 1} summarizes ${summarized(request)}`);
+        if (i > 1) assert.ok(!carries(request, 'M5'), `request ${i + 1} carries M5`);
       }
       const second = strategy.all().find((s) => s.sourceIds.includes(ids[4]!))!;
       assert.deepStrictEqual(named(ids, second.sourceIds), ['M4', 'M6', 'M7']);
@@ -578,7 +578,7 @@ describe('removed messages (#321)', () => {
     }
   });
 
-  it('the attempt log names the messages each request was sent with', async () => {
+  it('the attempt log lists the chunk\'s messages still in the store as its compression began', async () => {
     const logPath = `${freshPath()}.log`;
     const before = process.env.CONTEXT_MANAGER_COMPRESSION_LOG;
     process.env.CONTEXT_MANAGER_COMPRESSION_LOG = logPath;

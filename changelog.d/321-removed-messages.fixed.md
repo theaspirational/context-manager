@@ -16,8 +16,9 @@
     summaries beside it. The work `exportMemoryRequest()` describes for such a
     chunk names the same messages. A chunk with none left gets no summary and
     is no longer pending.
-  - A request the transport already holds, such as one membrane sends again
-    after a rate limit, goes out with the messages it was built with.
+  - A request already handed to membrane goes out with the messages it was
+    built with: during the host's `beforeRequest` hook, which membrane awaits
+    before it sends, and when membrane sends it again, as after a rate limit.
 - A compile in the hierarchical strategy, and the label of a combined recall
   pair, place a summary whose first message was removed at its first message
   still in the store. Where the host never calls `presentRows`, such a summary

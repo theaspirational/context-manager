@@ -3815,8 +3815,10 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    *
    * Every request the strategy sends goes out here, so here is where a row it
    * `carries` is looked up once more: nothing of the host's runs between that
-   * and the call but its viewFilter. Throws CarriedRowLeft, sending nothing,
-   * when one has left.
+   * and complete() but its viewFilter. What membrane does with the request
+   * after that isn't checked: it awaits the host's beforeRequest hook before
+   * it sends, and can send again, and a row that leaves meanwhile still goes
+   * out. Throws CarriedRowLeft, sending nothing, when one has left.
    */
   private async callProvider(
     membrane: Membrane, request: NormalizedRequest, carries: CarriedRows, ctx: StrategyContext,
