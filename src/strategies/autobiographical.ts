@@ -22732,11 +22732,17 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       const messages = this.chunks[pos]!.messages;
       let at = pos;
       if (listed) {
-        at = -1;
-        const first = messages[0];
-        const last = messages[messages.length - 1];
-        if (first) { const p = order.get(first.id) ?? Number.MAX_SAFE_INTEGER; if (p > at) at = p; }
-        if (last && last !== first) { const p = order.get(last.id) ?? Number.MAX_SAFE_INTEGER; if (p > at) at = p; }
+        const first = messages[0] && order.get(messages[0].id);
+        const last = messages[0] && order.get(messages[messages.length - 1]!.id);
+        at = Math.max(first ?? -1, last ?? -1);
+        if (messages.length > 0 && (first === undefined || last === undefined)) {
+          // A message the order lacks was removed, or appended since the
+          // listing: the chunk stands where its others do. With none listed,
+          // it's the newest, unless it's done: it was listed then, and what
+          // it held was removed since.
+          for (const m of messages) at = Math.max(at, order.get(m.id) ?? -1);
+          if (at < 0 && !this.chunks[pos]!.compressed) at = Number.MAX_SAFE_INTEGER;
+        }
       }
       let i = edge.length;
       while (i > 0 && edge[i - 1]!.at <= at) i--;

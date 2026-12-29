@@ -498,6 +498,28 @@ describe('removed messages (#321)', () => {
     });
   }
 
+  for (const lost of ['its first message', 'every message'] as const) {
+    it(`a chunk that lost ${lost} and is done doesn't take the holdback's place at the live edge`, async () => {
+      const { manager, strategy, ids, path } = await chunked(12, () => undefined, {}, { l1HoldbackChunks: 1 });
+      try {
+        const debt = () => {
+          const { state, pendingChunks } = strategy.getCompressionDebt(Date.now() + 2 * 60 * 60 * 1000);
+          return [state, pendingChunks];
+        };
+        if (lost === 'its first message') manager.removeMessage(ids[4]! as never);
+        else manager.removeMessages(ids[4]! as never, ids[7]! as never);
+        assert.deepStrictEqual(debt(), ['degraded', 2], 'premise: two chunks wait, and the third is held back');
+        for (let i = 0; i < 4; i++) await manager.tick();
+        assert.deepStrictEqual(strategy.all().map((s) => named(ids, s.sourceIds)),
+          [['M0', 'M1', 'M2', 'M3'], ...(lost === 'its first message' ? [['M5', 'M6', 'M7']] : [])]);
+        assert.deepStrictEqual(debt(), ['healthy', 0]);
+      } finally {
+        await manager.close();
+        rmSync(path, { recursive: true, force: true });
+      }
+    });
+  }
+
   it('a waiting chunk that lost messages, the rest covered by summaries under other boundaries, is dropped without a request', async () => {
     const { manager, strategy, ids, requests, path } = await chunked(8, () => undefined);
     try {

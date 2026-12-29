@@ -22,6 +22,9 @@
   pair, place a summary whose first message was removed at its first message
   still in the store. Where the host never calls `presentRows`, such a summary
   used to go after every newer one.
+- `getCompressionDebt()` no longer counts the chunk the holdback keeps at the
+  live edge (`l1HoldbackChunks`) as pending because an older chunk, already
+  done, lost its first or last message.
 - After `resetHeadWindow()`, removing one message and adding another between
   two compiles no longer starts the head one message late (#299). Where the
   message the head starts at is itself removed, the head starts at the latest
