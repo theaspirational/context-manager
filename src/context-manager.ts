@@ -178,8 +178,10 @@ interface ContextManagerBaseConfig {
    * In legacy mode `open` then refuses the store under `topologyPolicy:
    * 'reject'`. The store opens with `'report'`, and where no
    * `auxiliaryMessageViews` are merged, `scripts/repair-topology.ts` plans a
-   * repair. Once a host presents rows, `open` lets go of the summary instead,
-   * and its messages are compressed again.
+   * repair. Once a host presents rows, `open` under `'reject'` lets go of the
+   * summary instead, and its messages are compressed again, unless the open is
+   * `auditOnly`. Under `'report'` it keeps the summary and reports the
+   * violation, as in legacy mode.
    *
    * NOT retroactive, and NOT a confidentiality boundary. The filter governs
    * what the strategy sees from now on. Derived state a strategy persisted

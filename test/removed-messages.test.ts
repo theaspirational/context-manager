@@ -1112,6 +1112,14 @@ describe('removed messages (#321)', () => {
           } as never);
         };
         if (refused) await assert.rejects(open('reject'), { name: 'StoreTopologyError' });
+        if (mode === 'presented' && route !== 'while it stays hidden') {
+          // 'report' keeps the summary as it is; only 'reject' lets go of it.
+          reopened = await open('report');
+          const { strategy: kept } = reopened as unknown as { strategy: Probe };
+          assert.deepStrictEqual(kept.all().map((s) => named(ids, s.sourceIds).join(',')), ['M0,M1,M2,M3', 'M4,M6,M7']);
+          assert.strictEqual(kept.getTopologyViolations().length, 1);
+          await reopened.close();
+        }
         reopened = await open(refused ? 'report' : 'reject');
         assert.strictEqual(carries(JSON.stringify(await reopened.compile()), 'M5'), route !== 'while it stays hidden');
       } finally {
