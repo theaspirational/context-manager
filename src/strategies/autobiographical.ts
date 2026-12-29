@@ -12497,6 +12497,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
      */
     const markDone = (): void => {
       chunk.compressed = true;
+      this._heldBackMemo = null; // an emptied chunk stands elsewhere once it's done
       if (asked !== chunk) this.refreshStoreOrder(ctx.messageStore.getAll());
     };
     const exactExisting = exactL1();
@@ -22724,7 +22725,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
   /** heldBackChunks' last answer, while the chunk list and store order it
    *  read are the same objects at the same sizes (rebuildChunks replaces the
    *  list, a listing that isn't an append replaces the order, and an append
-   *  grows it). /healthz asks on every call, through getCompressionDebt. */
+   *  grows it). A chunk being done clears it (markDone in compressChunkOnce).
+   *  /healthz asks on every call, through getCompressionDebt. */
   private _heldBackMemo: {
     chunks: readonly Chunk[]; chunkCount: number; order: Map<MessageId, number>; orderSize: number;
     holdback: number; value: Set<number>;
