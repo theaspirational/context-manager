@@ -171,9 +171,15 @@ interface ContextManagerBaseConfig {
    * confuse strategies that persist per-message bookkeeping. Nor may it
    * change the store: it runs while a request is checked for messages that
    * left, and a removal it makes there can be missed. A predicate that
-   * changes its answer anyway can hide a message while its chunk waits: the
-   * summary written then leaves its text out but covers it all the same, so
-   * the message stays out of the context when it is shown again.
+   * changes its answer anyway can hide a message while its chunk waits, and
+   * the summary written meanwhile leaves it out. Suppose the message is shown
+   * again, by the predicate or by a later open whose predicate hides less,
+   * while the view still shows that summary's messages on both sides of it.
+   * In legacy mode `open` then refuses the store under `topologyPolicy:
+   * 'reject'`. The store opens with `'report'`, and where no
+   * `auxiliaryMessageViews` are merged, `scripts/repair-topology.ts` plans a
+   * repair. Once a host presents rows, `open` lets go of the summary instead,
+   * and its messages are compressed again.
    *
    * NOT retroactive, and NOT a confidentiality boundary. The filter governs
    * what the strategy sees from now on. Derived state a strategy persisted

@@ -373,6 +373,18 @@ describe('split-stitch L1 fallback', () => {
     });
   }
 
+  it('the pieces of a chunk whose one lived message was removed get the witnessed reminder', async () => {
+    const { calls, membrane } = cumulativeMembrane({ refuseAt: 2 });
+    const fx = await build(membrane, { split: true });
+    Object.assign((fx.strategy as unknown as { config: Record<string, unknown> }).config, {
+      witnessedBeforeSequence: Number(fx.manager.getMessage(fx.ids[3]! as never)!.sequence), identityReminder: 'LIVED', witnessedIdentityReminder: 'INHERITED',
+    });
+    fx.manager.removeMessage(fx.ids[3]! as never);
+    await fx.strategy.run(fx.target, managerContext(fx.manager));
+    assert.deepEqual([fx.strategy.entries()[0]!.sourceIds, fx.strategy.entries()[0]!.witnessed], [fx.ids.slice(0, 3), true]);
+    for (const call of calls) assert.ok(texts(call).some((t) => t.includes('INHERITED')) && !texts(call).some((t) => t.includes('LIVED')));
+  });
+
   it('a piece a branch move stops before its call takes no window slot', async () => {
     const calls: NormalizedRequest[] = [];
     let checksLeft = Infinity;

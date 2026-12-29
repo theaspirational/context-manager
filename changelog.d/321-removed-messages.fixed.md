@@ -11,8 +11,11 @@
     built again without it. Each such discard of a compression writes a
     `compression:removed-message-discarded` entry to the compression log
     (`CONTEXT_MANAGER_COMPRESSION_LOG`).
-  - The summary of a chunk that lost messages still covers the whole chunk.
-    A chunk with none left gets no summary and is no longer pending.
+  - The summary of a chunk that lost messages names as its sources only
+    those still there when its compression began, and it merges with the
+    summaries beside it. The work `exportMemoryRequest()` describes for such a
+    chunk names the same messages. A chunk with none left gets no summary and
+    is no longer pending.
   - A request the transport already holds, such as one membrane sends again
     after a rate limit, goes out with the messages it was built with.
 - A compile in the hierarchical strategy, and the label of a combined recall
