@@ -4895,17 +4895,21 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     return value;
   }
 
-  private findExactL1(chunkIdKey: string): SummaryEntry | undefined {
-    const held = this.heldExactL1(chunkIdKey);
+  /** The L1 whose sources join to `chunkIdKey`, or, with none held, one whose sources `orNames` accepts. */
+  private findExactL1(chunkIdKey: string, orNames?: (sourceIds: readonly string[]) => boolean): SummaryEntry | undefined {
+    const find = (): SummaryEntry | undefined => this.heldExactL1(chunkIdKey) ??
+      (orNames && this.summaries.find((summary) => summary.level === 1 && isIdList(summary.sourceIds) && orNames(summary.sourceIds)));
+    const held = find();
     if (held) return held;
     const persisted = this.readPersistedSummariesShared();
     if (!Array.isArray(persisted)) return undefined;
     const written = (persisted as Array<SummaryEntry | null>).some(
-      (summary) => summary?.level === 1 && isIdList(summary.sourceIds) && summary.sourceIds.join(':') === chunkIdKey,
+      (summary) => summary?.level === 1 && isIdList(summary.sourceIds) &&
+        (summary.sourceIds.join(':') === chunkIdKey || orNames?.(summary.sourceIds)),
     );
     if (!written) return undefined;
     this.takeUpStoreState();
-    return this.heldExactL1(chunkIdKey);
+    return find();
   }
 
   /** First held L1 per joined source-id key, rebuilt only when the summary
@@ -12470,23 +12474,36 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     // still hold the message. The chunk stays as it is, since its ids are what
     // its record, queue place, failure runs and quarantine go by. A request is
     // written from `asked`, its messages the store still holds, and so is the
-    // summary, as after a rebuild. So an L1 over the chunk can name either
-    // set: another instance on the store may have written it.
-    const left = chunk.messages.filter((m) => ctx.messageStore.get(m.id) !== null);
+    // summary, as after a rebuild. Another instance on the store may have
+    // written the L1 when fewer messages were gone than now, so exactL1 looks
+    // for one that names every message still there and otherwise only
+    // messages of the chunk, in its order.
+    const stillThere = (): StoredMessage[] => chunk.messages.filter((m) => ctx.messageStore.get(m.id) !== null);
+    const left = stillThere();
     const asked: Chunk = left.length === chunk.messages.length ? chunk : { ...chunk, messages: left };
     const chunkIdKey = this.chunkKey(chunk);
-    const exactL1 = (): SummaryEntry | undefined =>
-      this.findExactL1(chunkIdKey) ?? (asked === chunk || left.length === 0 ? undefined : this.findExactL1(this.chunkKey(asked)));
-    /** Marks the chunk done. The merges beside one that lost messages then read a listing without them. */
+    const exactL1 = (): SummaryEntry | undefined => {
+      const now = stillThere();
+      if (now.length === chunk.messages.length) return this.findExactL1(chunkIdKey);
+      return this.findExactL1(chunkIdKey, (sourceIds) => {
+        const names = new Set(sourceIds);
+        return names.size > 0 && now.every((m) => names.has(m.id)) &&
+          chunk.messages.filter((m) => names.has(m.id)).map((m) => m.id).join(':') === sourceIds.join(':');
+      });
+    };
+    /**
+     * Marks the chunk done, after its record, since the listing can throw.
+     * The merges beside one that lost messages then read a listing without them.
+     */
     const markDone = (): void => {
       chunk.compressed = true;
       if (asked !== chunk) this.refreshStoreOrder(ctx.messageStore.getAll());
     };
     const exactExisting = exactL1();
     if (exactExisting) {
-      markDone();
       chunk.summaryId = exactExisting.id;
       this.markChunkRecordCompressed(chunk.recordId, exactExisting.id);
+      markDone();
       // The span is covered: its ladder progress and quarantine debt are paid
       // off, as at a mint (the paid-off sweep judges by the persisted mark,
       // which a store without chunk persistence doesn't keep).
@@ -12591,9 +12608,9 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         ...(this.chunkIsWitnessed(asked) ? { witnessed: true } : {}),
       };
       this.pushSummary(stub);
-      markDone();
       chunk.summaryId = stub.id;
       this.markChunkRecordCompressed(chunk.recordId, stub.id);
+      markDone();
       this._compressionCount++;
       // The span is covered, so its progress and quarantine debt are paid
       // off. A stub made no call, so it is no landing (noteCompressionLanded).
@@ -15292,9 +15309,9 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         );
       }
       this.pushSummary(entry);
-      markDone();
       chunk.summaryId = entry.id;
       this.markChunkRecordCompressed(chunk.recordId, entry.id);
+      markDone();
       if (extraction.recoveredWholeWrapper) {
         logCompressionCall({
           event: 'compression:literal-thinking-wrapper-recovered',
