@@ -14534,7 +14534,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
           const requestHash = sha256Json(sourceOnlyFallbackRequest);
           const result = await ladderStep(curveLabel, requestHash, () => runAttempt(
             sourceOnlyFallbackRequest!, curveLabel, [], [],
-            sha256Json(chunk.messages.map((message) => message.id)), undefined, undefined, chunkCarried,
+            sha256Json(left.map((message) => message.id)), undefined, undefined, chunkCarried,
           ));
           if (result.kind === 'decided') {
             sourceOnlyOutcome = result.outcome.outcome;
@@ -14578,7 +14578,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
               { request: sourceOnlyFallbackRequest, curveLabel: 'source-only-final', providerInputTokens: progressSourceOnlyInputTokens },
               'source-only-tool-prose-hoist',
               [], [],
-              sha256Json(chunk.messages.map((message) => message.id)),
+              sha256Json(left.map((message) => message.id)),
               chunkCarried,
             );
           }
@@ -14694,7 +14694,9 @@ export class AutobiographicalStrategy implements ResettableStrategy {
             metadata: { quarantine_key: quarantineRecord.key, curveLabel: 'split-stitch', requestHash: splitLeafHash, outcome: knownSplit.outcome },
           }, this.ns, quarantineRecord.chunkSourceHash);
         } else if (!fallbackResponse && !canonicalRejection && this.config.compressionSplitFallback === true && sourceOnlyFallbackRequest) {
-          const leafHash = splitLeafHash;
+          // What the pieces cover, which their ranges index: the L1's sources.
+          // The rung's outcome is kept under the chunk's own hash, above.
+          const leafHash = sha256Json(left.map((message) => message.id));
           const textOf = (m: { content: ContentBlock[] }): string =>
             m.content.filter((b) => b.type === 'text').map((b) => (b as { text: string }).text).join('\n');
           const hasType = (m: { content: ContentBlock[] }, t: string): boolean => m.content.some((blk) => blk.type === t);
@@ -14921,7 +14923,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
             // A piece's block sends the chunk to the fallback: the rung's
             // outcome (cyber_policy) is recorded as where there is none.
             if (error instanceof CompressionModelBlocked) {
-              noteOutcome({ curveLabel: 'split-stitch', requestHash: leafHash, outcome: 'refusal', errorType: abortReason ?? 'cyber_policy' });
+              noteOutcome({ curveLabel: 'split-stitch', requestHash: splitLeafHash, outcome: 'refusal', errorType: abortReason ?? 'cyber_policy' });
               throw error;
             }
             if (compressionFailureKind(error) === 'abort') throw error;
@@ -14930,7 +14932,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
             // whole rung runs again on a later tick, its per-attempt caps
             // applying again. When the failures decide the request
             // (COMPRESSION_PERSISTENT_FAILURES), the rung ends here instead.
-            const decision = interrupt(error, 'split-stitch', leafHash);
+            const decision = interrupt(error, 'split-stitch', splitLeafHash);
             traceFailedAttempt(decision.errorType);
             abortReason = `provider-error:${decision.errorType ?? 'persistent'}`;
           } finally {
@@ -15008,7 +15010,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
             const rejectedAs = reason.startsWith('provider-error:') ? reason.slice('provider-error:'.length) : undefined;
             const splitOutcome: CompressionRefusalOutcomeRecord = {
               curveLabel: 'split-stitch',
-              requestHash: leafHash,
+              requestHash: splitLeafHash,
               outcome: rejectedAs !== undefined ? 'provider_error' : 'refusal',
               ...(abortReason ? { errorType: rejectedAs ?? abortReason } : {}),
             };

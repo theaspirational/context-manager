@@ -373,6 +373,27 @@ describe('split-stitch L1 fallback', () => {
     });
   }
 
+  it('the pieces\' ranges index the summary\'s sources when the chunk lost a message before', async () => {
+    const { membrane } = cumulativeMembrane({ refuseAt: 2, alwaysRefuse: 'raw-3 ' });
+    const fx = await build(membrane, { split: true, placeholder: true });
+    fx.manager.removeMessage(fx.ids[1]! as never);
+    await fx.strategy.run(fx.target, managerContext(fx.manager));
+    const [entry] = fx.strategy.entries();
+    assert.deepEqual(entry!.sourceIds, [fx.ids[0], fx.ids[2], fx.ids[3]]);
+    const { parts, placeholders, compositeHash } = entry!.stitched as {
+      parts: Array<{ range: [number, number]; kind: string; requestHash?: string; responseContentHash?: string; contentHash: string }>;
+      placeholders: Array<{ messageId: string }>; compositeHash: string;
+    };
+    assert.deepEqual(parts.map((p) => [p.kind, ...p.range.map((i) => entry!.sourceIds[i])]),
+      [['fold', fx.ids[0], fx.ids[0]], ['fold', fx.ids[2], fx.ids[2]], ['placeholder', fx.ids[3], fx.ids[3]]]);
+    assert.deepEqual(placeholders.map((p) => p.messageId), [fx.ids[3]]);
+    const sha256Json = (x: unknown) => createHash('sha256').update(JSON.stringify(x)).digest('hex');
+    const composite = (ids: readonly string[]) => sha256Json({ leafHash: sha256Json(ids), parts: parts.map((p) => ({
+      range: p.range, kind: p.kind, requestHash: p.requestHash ?? null, responseContentHash: p.responseContentHash ?? null, contentHash: p.contentHash,
+    })) });
+    assert.equal(compositeHash, composite(entry!.sourceIds), 'the composite hash is over the summary\'s sources');
+  });
+
   it('the pieces of a chunk whose one lived message was removed get the witnessed reminder', async () => {
     const { calls, membrane } = cumulativeMembrane({ refuseAt: 2 });
     const fx = await build(membrane, { split: true });
