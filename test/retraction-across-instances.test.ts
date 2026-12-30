@@ -682,10 +682,7 @@ describe('a retraction through another instance sharing the store', () => {
       });
       assert.equal(A.getCompressionQuarantineStatus().count, 0, `no quarantine record was written for the obsolete span: ${lines.join('\n')}`);
       assert.deepEqual(lines.filter((line) => line.includes('"compression:quarantine-alert"')), [], 'no alert was sent');
-      // The row was presented again since the request read it, so the discard
-      // before the ladder's next call (#321) is what stops the ladder.
-      assert.ok(lines.some((line) => line.includes(`message ${row}, which its request carries`) && line.includes('was presented again')), lines.join('\n'));
-      assert.equal(gate.calls(), 1, 'no second call was made');
+      assert.ok(lines.some((line) => line.includes('quarantines nothing') && line.includes(row)), lines.join('\n'));
     } finally {
       gate.release();
       b?.close();

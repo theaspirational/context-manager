@@ -3839,7 +3839,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    * and complete() but its viewFilter. What membrane does with the request
    * after that isn't checked: it awaits the host's beforeRequest hook before
    * it sends, and can send again, and a row that leaves meanwhile still goes
-   * out. Throws CarriedRowLeft, sending nothing, when one has left.
+   * out. Throws CarriedRowLeft, sending nothing, when one has left. A strategy
+   * with leavesOutRemovedMessages off sends the request unchecked.
    */
   private async callProvider(
     membrane: Membrane, request: NormalizedRequest, carries: CarriedRows, ctx: StrategyContext,
@@ -3857,6 +3858,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
 
   /** The first of the rows a request carries that has left since the request read it (CarriedRowLeft), if any. */
   private carriedRowLeft(carries: CarriedRows, ctx: StrategyContext): MessageId | undefined {
+    if (!this.leavesOutRemovedMessages) return undefined;
     const ordinals = ctx.window?.ordinals();
     for (const [id, readAt] of carries) {
       if (ctx.messageStore.get(id) === null || (readAt !== undefined && ordinals && ordinals.get(id) !== readAt)) return id;
@@ -3945,6 +3947,28 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    */
   protected get chunkPersistenceEnabled(): boolean {
     return true;
+  }
+
+  /**
+   * Whether a message that left the store or the view is kept out of what is
+   * summarized after it (#321): the check before each request, and a summary
+   * and its merges over the messages that are left.
+   *
+   * Only for a strategy whose chunks have records. Without them the chunks
+   * are cut anew at every rebuild and open, and a summary is a chunk's only
+   * where the cut finds exactly its messages again. There a summary over what
+   * is left joins merges it stayed out of, and after another removal or a pin
+   * an open can refuse the merged summary, or kv-unified every compile (#566).
+   * So until such a strategy finds its summaries again, it keeps what it did
+   * before #321, and a removed message can still be summarized.
+   */
+  protected get leavesOutRemovedMessages(): boolean {
+    return this.chunkPersistenceEnabled;
+  }
+
+  /** The messages of a chunk still in the store and the view: what is asked about, and what the L1 names. All of them where leavesOutRemovedMessages is off. */
+  private messagesLeft(chunk: Chunk, store: MessageStoreView): StoredMessage[] {
+    return this.leavesOutRemovedMessages ? chunk.messages.filter((m) => store.get(m.id) !== null) : chunk.messages;
   }
 
   /**
@@ -4966,7 +4990,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    * names just its messages.
    */
   private l1NamesWhatIsLeft(chunk: Chunk, store: MessageStoreView): ((sourceIds: readonly MessageId[]) => boolean) | undefined {
-    const left = chunk.messages.filter((m) => store.get(m.id) !== null);
+    const left = this.messagesLeft(chunk, store);
     if (left.length === chunk.messages.length) return undefined;
     return (sourceIds) => {
       const names = new Set(sourceIds);
@@ -8481,6 +8505,32 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       regroup.checkDurable = checkDurable;
     }
     return problem !== null;
+  }
+
+  /**
+   * Whether removals alone keep a group from merging: a source's range ends at
+   * a message of its own that is gone, and what is left of the sources still
+   * stands in one unbroken run, each in its place. The group is then as whole
+   * as when it was queued, so refusing it is no sign of crossed ownership.
+   */
+  private onlyLostEnds(sources: readonly SummaryEntry[]): boolean {
+    if (!this.leavesOutRemovedMessages) return false;
+    let lost = false;
+    let last: number | undefined;
+    for (const source of sources) {
+      const rows = this.leafRowsOf([source]);
+      for (const end of [source.sourceRange?.first, source.sourceRange?.last]) {
+        if (end === undefined || !rows.includes(end)) return false;
+        lost ||= !this._storeOrder.has(end);
+      }
+      for (const id of rows) {
+        const at = this._storeOrder.get(id);
+        if (at === undefined) continue;
+        if (last !== undefined && at !== last + 1) return false;
+        last = at;
+      }
+    }
+    return lost;
   }
 
   /** The merge never lands: the group stays unmerged, the entry moves
@@ -12681,7 +12731,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     // its record, queue place, failure runs and quarantine go by. A request is
     // written from `asked`, its messages the store still holds, and so is the
     // summary, as after a rebuild.
-    const left = chunk.messages.filter((m) => ctx.messageStore.get(m.id) !== null);
+    const left = this.messagesLeft(chunk, ctx.messageStore);
     const asked: Chunk = left.length === chunk.messages.length ? chunk : { ...chunk, messages: left };
     const chunkIdKey = this.chunkKey(chunk);
     const exactL1 = (): SummaryEntry | undefined => this.findExactL1(chunkIdKey, this.l1NamesWhatIsLeft(chunk, ctx.messageStore));
@@ -15897,7 +15947,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    * also runs as a store loads, where such a listing mustn't fail the open.
    */
   private checkMergesAfterChunk(ctx: StrategyContext): void {
-    this.refreshStoreOrder(ctx.messageStore.getAll());
+    if (this.leavesOutRemovedMessages) this.refreshStoreOrder(ctx.messageStore.getAll());
     this.checkMergeThreshold();
   }
 
@@ -16304,6 +16354,14 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         return false;
       }
       const problem = this.liveMergeProblem(targetLevel, sources, lineage);
+      if (problem?.outcome === 'topology_violation' && this.onlyLostEnds(sources)) {
+        // Stale work, not crossed ownership: the merge check, which leaves
+        // such a source out and records nothing, would no longer offer it.
+        logDiscardReason = 'source_end_removed';
+        this.diag.warn(`executeMerge: the first or last message of a source of the L${targetLevel} merge left the store or the view (${problem.reason}); ${outcome}`);
+        if (this.discardQueuedMerge(targetLevel, sourceIds) !== false) this.checkMergeThreshold();
+        return false;
+      }
       if (problem) {
         logDiscardReason = problem.outcome;
         this.refuseCrossedMerge(targetLevel, sourceIds, problem.reason, problem.outcome);
@@ -17230,7 +17288,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       const chunk = this.chunks.find((c) => c.recordId === target.chunkRecordId);
       if (!chunk) throw new Error(`no chunk record ${target.chunkRecordId}`);
       // The L1 is written over the chunk's messages still in the store (compressChunkOnce).
-      const messages = chunk.messages.filter((m) => ctx.messageStore.get(m.id) !== null);
+      const messages = this.messagesLeft(chunk, ctx.messageStore);
       if (messages.length === 0) throw new Error(`no message of chunk ${target.chunkRecordId} is in the store any more`);
       const covered = new Set(this.summaries.filter((s) => s.level === 1).flatMap((s) => s.sourceIds));
       if (chunk.compressed || messages.some((m) => covered.has(m.id))) {
@@ -17701,16 +17759,16 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     if (this.compressionQueue.length === 0 || this.speculativeCapHolds()) return mergeCounts;
     const adoptionShrinks = path === 'hierarchical' && this.chunkPersistenceEnabled;
     const coveredByL1 = new Set<string>();
-    const exactL1 = new Map<string, readonly MessageId[]>();
+    const exactL1 = new Set<string>();
     for (const summary of this.summaries) {
       if (summary.level !== 1 || !Array.isArray(summary.sourceIds)) continue;
       for (const id of summary.sourceIds) coveredByL1.add(id);
-      exactL1.set(summary.sourceIds.join(':'), summary.sourceIds);
+      exactL1.add(summary.sourceIds.join(':'));
     }
     // tick adopts an exact L1 the store holds too (findExactL1).
     const persisted = this.storedSummaries();
     for (const summary of Array.isArray(persisted) ? (persisted as SummaryEntry[]) : []) {
-      if (summary?.level === 1 && isIdList(summary.sourceIds)) exactL1.set(summary.sourceIds.join(':'), summary.sourceIds);
+      if (summary?.level === 1 && isIdList(summary.sourceIds)) exactL1.add(summary.sourceIds.join(':'));
     }
     // Until the host has declared its tools, tick defers a chunk it would
     // call the model for when its request carries tool blocks, or every such
@@ -17727,8 +17785,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     for (const index of this.compressionQueue) {
       const chunk = this.chunks[index];
       if (chunk === undefined || chunk.compressed || this.chunkHasHeldMessage(chunk, held)) continue;
-      const namesLeft = this.l1NamesWhatIsLeft(chunk, store);
-      const adoptable = exactL1.has(this.chunkKey(chunk)) || (namesLeft !== undefined && [...exactL1.values()].some(namesLeft));
+      const adoptable = exactL1.has(this.chunkKey(chunk));
       if (chunk.messages.some((m) => coveredByL1.has(m.id))) {
         if (adoptionShrinks && adoptable && !foldsNothing(chunk) && countsL1) return true;
         continue;
@@ -22626,7 +22683,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
 
   /** Empty the chunk list and its queue for a rebuild: an attempt in flight finds its queue superseded. */
   protected resetChunks(): void {
-    this.windowLengthAsChunked = this.hostContext?.window?.length();
+    this.windowLengthAsChunked = this.leavesOutRemovedMessages ? this.hostContext?.window?.length() : undefined;
     this.chunks = [];
     this.compressionQueue = [];
     this.compressionQueueGeneration++;
@@ -24209,14 +24266,18 @@ export class AutobiographicalStrategy implements ResettableStrategy {
   protected getHeadWindowStartIndex(store: MessageStoreView): number {
     if (!this.headWindowStartId) return 0;
     const messages = store.getAll();
+    // Another head start is another cut, so a strategy with
+    // leavesOutRemovedMessages off keeps the one it had: the cache by the
+    // listing's length alone, and the opening once the start message is gone.
+    const exact = this.leavesOutRemovedMessages;
     // Cache to avoid repeated O(n) scans within the same select/rebuild pass
-    if (this._cachedHeadStartIndex
-      && this._cachedHeadStartIndex.id === this.headWindowStartId
-      && this._cachedHeadStartIndex.listing === messages) {
-      return this._cachedHeadStartIndex.result;
+    const cached = this._cachedHeadStartIndex;
+    if (cached && cached.id === this.headWindowStartId
+      && (exact ? cached.listing === messages : cached.listing.length === messages.length)) {
+      return cached.result;
     }
     const idx = messages.findIndex(m => m.id === this.headWindowStartId);
-    const result = idx >= 0 ? idx : Math.max(0, this.latestTopicTransitionIndex(messages));
+    const result = idx >= 0 ? idx : exact ? Math.max(0, this.latestTopicTransitionIndex(messages)) : 0;
     this._cachedHeadStartIndex = { id: this.headWindowStartId, listing: messages, result };
     return result;
   }

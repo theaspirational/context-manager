@@ -6,6 +6,7 @@ import { ContextManager, AutobiographicalStrategy, KnowledgeStrategy } from '../
 import type { StoredMessage, SummaryEntry } from '../src/types/index.js';
 import type { StrategyContext } from '../src/types/strategy.js';
 import type { ContentBlock, NormalizedRequest } from '@animalabs/membrane';
+import { FOLDING_MODES } from './_harness/folding-modes.js';
 
 const ROOT = './test-removed-messages';
 let counter = 0;
@@ -690,15 +691,36 @@ describe('removed messages (#321)', () => {
   const overFirst = (strategy: AutobiographicalStrategy, ids: string[]): string[] =>
     (strategy as unknown as { summaries: SummaryEntry[] }).summaries
       .filter((s) => s.level === 1 && s.sourceIds.some((id) => ids.indexOf(id) < 4)).map((s) => named(ids, s.sourceIds).join(','));
+  const ordinary = (config: never) => new AutobiographicalStrategy(config);
+  /** Two instances whose calls aren't joined, since each asks another model. */
+  const apartModels = (made: (config: never) => AutobiographicalStrategy) => {
+    let model = 0;
+    return (config: never) => made({ ...(config as object), compressionModel: `m${model++}` } as never);
+  };
   const knowledge = (config: never) => new KnowledgeStrategy({ ...(config as object), maxSynthesisChunkTokens: 80 });
+  /** Runs `work` with every write of the chunk records failing, and returns how many failed. */
+  async function chunkWritesFail(manager: ContextManager, work: () => unknown): Promise<number> {
+    const store = manager.getStore() as unknown as Record<string, (...args: unknown[]) => unknown>;
+    const own = ['setStateJson', 'editStateItem', 'appendToStateJson'].map((method) => [method, store[method]!] as const);
+    let failed = 0;
+    for (const [method, write] of own) store[method] = (...args) => {
+      if (!String(args[0]).includes('chunks')) return write.apply(store, args);
+      failed++;
+      throw new Error('the write failed');
+    };
+    await logged(async () => { try { await work(); } catch { /* the failed write's */ } });
+    for (const [method, write] of own) store[method] = write;
+    return failed;
+  }
   const firstChunk = (ids: string[], waiting: string[][]): void =>
     assert.deepStrictEqual(named(ids, waiting[0]!), ['M0', 'M1', 'M2', 'M3'], 'premise: the first chunk that waits');
 
-  it('a chunk that lost another message since another instance summarized it is not summarized again', () =>
-    shared(knowledge, 12, () => {}, async ({ a, b, second, ids, requests, waiting }) => {
+  for (const marked of [true, false]) it(`a chunk that lost another message since another instance summarized it${marked ? '' : ', but failed to mark its record,'} is not summarized again`, () =>
+    shared(ordinary, 12, () => {}, async ({ a, b, second, ids, requests, waiting }) => {
       firstChunk(ids, waiting());
       a.removeMessage(ids[1]! as never);
-      await a.tick();
+      if (marked) await a.tick();
+      else assert.ok(await chunkWritesFail(a, () => a.tick()) > 0, 'premise: the record was not marked');
       a.removeMessage(ids[2]! as never);
       await b.tick();
       assert.deepStrictEqual(overFirst(second, ids), ['M0,M2,M3']);
@@ -726,17 +748,14 @@ describe('removed messages (#321)', () => {
     }, (call) => { if (call === 1) fail = true; });
   });
 
-  it('a chunk another instance summarized with a message fewer while this one\'s request was out is not summarized twice', () => {
+  for (const marked of [true, false]) it(`a chunk another instance summarized with a message fewer while this one's request was out${marked ? '' : ', but failed to mark,'} is not summarized twice`, () => {
     let during: (() => Promise<void>) | undefined;
-    return shared(knowledge, 12, () => {}, async ({ a, b, second, ids, requests, waiting }) => {
+    return shared(apartModels(ordinary), 12, () => {}, async ({ a, b, second, ids, requests, waiting }) => {
       firstChunk(ids, waiting());
       during = async () => {
         a.removeMessage(ids[1]! as never);
-        // Not awaited without a bound: an instance that joined this request would wait on it for good.
-        let done = false;
-        const ticking = a.tick().finally(() => { done = true; });
-        for (let i = 0; i < 1000 && !done; i++) await new Promise((resolve) => setImmediate(resolve));
-        if (done) await ticking;
+        if (marked) await a.tick();
+        else assert.ok(await chunkWritesFail(a, () => a.tick()) > 0, 'premise: the record was not marked');
       };
       await b.tick();
       assert.deepStrictEqual(requests.map(summarized), [['M0', 'M1', 'M2', 'M3'], ['M0', 'M2', 'M3']], 'premise: both asked');
@@ -789,7 +808,7 @@ describe('removed messages (#321)', () => {
 
   it('a listing that fails once a refused chunk is summarized under a new prompt leaves no quarantine behind', () => {
     let refuse = true;
-    return shared(knowledge, 12, () => {}, async ({ a, b, first, second, ids, waiting }) => {
+    return shared(ordinary, 12, () => {}, async ({ a, b, first, second, ids, waiting }) => {
       firstChunk(ids, waiting());
       const all = () => (first as unknown as { summaries: SummaryEntry[] }).summaries;
       await logged(async () => { await a.tick(); });
@@ -805,6 +824,72 @@ describe('removed messages (#321)', () => {
       assert.strictEqual(second.getCompressionQuarantineStatus().count, 0, 'the store still holds the quarantine');
       await b.compile();
     }, () => (refuse ? { stopReason: 'refusal', content: [] } : undefined));
+  });
+
+  describe('a queued merge whose source loses a message at its end', () => {
+    /** Three summaries, their merge queued, and `lose` run before it or during its call; ten more chunks follow. */
+    async function queued(make: (config: never) => AutobiographicalStrategy, lose: (manager: ContextManager, ids: string[]) => void, during = false) {
+      const path = freshPath();
+      const ids: string[] = [];
+      let onCall: (() => void) | undefined;
+      let calls = 0;
+      const membrane = { complete: async () => {
+        const run = onCall;
+        onCall = undefined;
+        run?.();
+        return { stopReason: 'end_turn', content: text(`MEM[${++calls}]`) };
+      } } as never;
+      const strategy = make({
+        compressionModel: 'm', headWindowTokens: 1, recentWindowTokens: 0, l1HoldbackChunks: 0, targetChunkTokens: 60,
+        autoTickOnNewMessage: false, minChunkCharsForLLM: 0, mergeThreshold: 3,
+      } as never);
+      const manager = await ContextManager.open({ path, strategy, membrane });
+      const add = (count: number) => { for (; count > 0; count--) ids.push(manager.addMessage(ids.length % 2 ? 'assistant' : 'user', text(body(`M${ids.length}`)))); };
+      const all = () => (strategy as unknown as { summaries: SummaryEntry[] }).summaries;
+      try {
+        add(12);
+        for (let i = 0; i < 3; i++) await manager.tick();
+        assert.deepStrictEqual([strategy.getCompressionDebt().mergeQueueDepth, calls], [1, 3], 'premise: the merge is queued');
+        if (during) onCall = () => lose(manager, ids);
+        else lose(manager, ids);
+        const { errors } = await logged(async () => { for (let i = 0; i < 4; i++) await manager.tick(); });
+        const { state, topologyRefusals, mergeQueueDepth } = strategy.getCompressionDebt();
+        const early = all().filter((s) => s.level === 2).length;
+        add(24);
+        await logged(async () => { for (let i = 0; i < 24; i++) await manager.tick(); });
+        return {
+          state, topologyRefusals, mergeQueueDepth, early, refused: errors.some((line) => line.includes('[merge-topology]')),
+          later: all().filter((s) => s.level === 2).length, end: strategy.getCompressionDebt().state,
+        };
+      } finally {
+        await manager.close();
+        rmSync(path, { recursive: true, force: true });
+      }
+    }
+    const fine = { state: 'healthy', topologyRefusals: 0, mergeQueueDepth: 0, early: 0, refused: false, later: 2, end: 'healthy' };
+    for (const at of [4, 7]) for (const during of [false, true]) {
+      it(`leaves the queue without an alarm when ${at === 4 ? 'the first' : 'the last'} goes ${during ? 'during its call' : 'before it runs'} (#510)`, async () => {
+        assert.deepStrictEqual(await queued(ordinary, (manager, ids) => manager.removeMessage(ids[at]! as never), during), fine);
+      });
+    }
+    it('leaves the queue without an alarm when a source loses every message, and the rest merge', async () => {
+      const { early, later, ...rest } = await queued(ordinary, (manager, ids) => { for (const id of ids.slice(4, 8)) manager.removeMessage(id as never); });
+      assert.deepStrictEqual(rest, { state: 'healthy', topologyRefusals: 0, mergeQueueDepth: 0, refused: false, end: 'healthy' });
+      assert.ok(early === 1 && later >= 2, `${early} and ${later} merged`);
+    });
+    it('is still refused as crossed when a message no source covers also stands between them', async () => {
+      const { state, topologyRefusals, refused } = await queued(ordinary, (manager, ids) => {
+        // A damaged summary: it no longer names M6, which is still listed inside its span.
+        const second = (manager as unknown as { strategy: { summaries: SummaryEntry[] } }).strategy.summaries[1]!;
+        second.sourceIds = second.sourceIds.filter((id) => id !== ids[6]);
+        manager.removeMessage(ids[4]! as never);
+      });
+      assert.deepStrictEqual([state, topologyRefusals, refused], ['critical', 1, true]);
+    });
+    it('raises the alarm in a strategy without chunk records, as before', async () => {
+      const { state, topologyRefusals, refused } = await queued(knowledge, (manager, ids) => manager.removeMessage(ids[4]! as never));
+      assert.deepStrictEqual([state, topologyRefusals, refused], ['critical', 1, true]);
+    });
   });
 
   /** A KnowledgeStrategy agent's own store, reopened with the same options after `then`. */
@@ -849,6 +934,107 @@ describe('removed messages (#321)', () => {
   const merged = (strategy: KnowledgeStrategy): number =>
     (strategy as unknown as { summaries: SummaryEntry[] }).summaries.filter((s) => s.level === 2).length;
 
+  /**
+   * KnowledgeStrategy keeps no chunk records, so it does as it did before #321
+   * (leavesOutRemovedMessages): a removed message is still summarized with its
+   * chunk, and the store opens and compiles.
+   */
+  describe('a strategy without chunk records keeps what it did', () => {
+    const strict = FOLDING_MODES.find(([name]) => name === 'kv-unified')![1];
+    /** Runs `steps` on a new store and reopens it: the sources of its L1s, and the texts of its requests and of a compile before and after. */
+    async function kept(config: Record<string, unknown>, steps: (manager: ContextManager, ids: string[], add: (who: string, content: ContentBlock[]) => void) => Promise<void>) {
+      const path = freshPath();
+      const ids: string[] = [];
+      const requests: string[] = [];
+      const membrane = { complete: async (request: unknown) => ({ stopReason: 'end_turn', content: text(`MEM[${requests.push(JSON.stringify(request))}]`) }) } as never;
+      const open = async () => {
+        const strategy = new KnowledgeStrategy({
+          compressionModel: 'm', headWindowTokens: 1, recentWindowTokens: 0, l1HoldbackChunks: 0, targetChunkTokens: 60,
+          maxSynthesisChunkTokens: 45, autoTickOnNewMessage: false, minChunkCharsForLLM: 0, mergeThreshold: 3, ...config,
+        } as never);
+        const manager = await ContextManager.open({ path, strategy, membrane });
+        manager.setToolDefinitions([{ name: 'mcpl:search', description: 'search', inputSchema: { type: 'object', properties: {} } }]);
+        return { strategy, manager };
+      };
+      const compiled = async (manager: ContextManager) => JSON.stringify(await manager.compile({ maxTokens: 1_000_000, reserveForResponse: 0 }));
+      let side = await open();
+      try {
+        await steps(side.manager, ids, (who, content) => { ids.push(side.manager.addMessage(who, content)); });
+        const l1s = (side.strategy as unknown as { summaries: SummaryEntry[] }).summaries
+          .filter((s) => s.level === 1).map((s) => named(ids, s.sourceIds).join(','));
+        const before = await compiled(side.manager);
+        await side.manager.close();
+        side = await open();
+        return { l1s, requests, before, after: await compiled(side.manager) };
+      } finally {
+        await side.manager.close();
+        rmSync(path, { recursive: true, force: true });
+      }
+    }
+    const ticks = async (manager: ContextManager, count: number): Promise<void> => { for (let i = 0; i < count; i++) await manager.tick(); };
+    const addTexts = (add: (who: string, content: ContentBlock[]) => void, from: number, to: number): void => {
+      for (let i = from; i < to; i++) add(i % 2 ? 'assistant' : 'user', text(body(`M${i}`)));
+    };
+
+    it('a message removed while its chunk waits is in its request, and its summary names it', async () => {
+      const { l1s, requests } = await kept({}, async (manager, ids, add) => {
+        addTexts(add, 0, 6);
+        await manager.tick();
+        manager.removeMessage(ids[2]! as never);
+        await manager.tick();
+      });
+      assert.ok(carries(requests[1]!, 'M2'));
+      assert.strictEqual(l1s[1], 'M2,M3');
+    });
+
+    for (const [selector, config] of [['hierarchical', {}], ['kv-unified', strict]] as const) for (const then of ['removed', 'pinned'] as const) {
+      it(`a message removed before compression and another ${then} after it leave a store that opens (${selector})`, async () => {
+        const { l1s, after } = await kept(config, async (manager, ids, add) => {
+          addTexts(add, 0, 6);
+          manager.removeMessage(ids[0]! as never);
+          await ticks(manager, 6);
+          if (then === 'removed') manager.removeMessage(ids[2]! as never);
+          else manager.pinRange(ids[2]! as never, ids[2]! as never);
+        });
+        assert.deepStrictEqual(l1s, ['M0,M1', 'M2,M3', 'M4,M5']);
+        assert.ok(carries(after, 'M3'));
+      });
+    }
+
+    it('a call removed before compression, its results left, leaves a store that opens', async () => {
+      const { l1s } = await kept({ maxResearchChunkTokens: 2_000 }, async (manager, ids, add) => {
+        const call = (id: string): ContentBlock => ({ type: 'tool_use', id, name: 'mcpl:search', input: { q: id } });
+        const result = (id: string): ContentBlock[] => [{ type: 'tool_result', toolUseId: id, content: 'found' }];
+        addTexts(add, 0, 2);
+        add('assistant', [call('c1'), call('c2')]);
+        add('user', result('c1'));
+        add('user', result('c2'));
+        add('assistant', [call('c3')]);
+        add('user', result('c3'));
+        addTexts(add, 7, 9);
+        manager.removeMessage(ids[2]! as never);
+        await ticks(manager, 6);
+      });
+      assert.deepStrictEqual(l1s, ['M0,M1', 'M2,M3,M4,M5,M6', 'M7,M8']);
+    });
+
+    it('a pin placed and lifted between the ticks after a removal leaves a store that strict kv-unified compiles', async () => {
+      const { l1s, before, after } = await kept({ ...strict, mergeThreshold: 6 }, async (manager, ids, add) => {
+        addTexts(add, 0, 4);
+        manager.removeMessage(ids[0]! as never);
+        await manager.tick();
+        const pin = manager.pinRange(ids[3]! as never, ids[3]! as never);
+        addTexts(add, 4, 5);
+        await manager.tick();
+        manager.unpin(pin);
+        addTexts(add, 5, 6);
+        await ticks(manager, 9);
+      });
+      assert.deepStrictEqual(l1s, ['M0,M1', 'M2,M3', 'M4,M5']);
+      for (const context of [before, after]) assert.ok(['M1', 'M2', 'M3', 'M4', 'M5'].every((name) => carries(context, name)));
+    });
+  });
+
   it('a merged summary beside a pin, its first message removed, still opens in a strategy without chunk records', () =>
     reopened({ maxSynthesisChunkTokens: 45, mergeThreshold: 3 }, (add) => says(add, 0, 6), 6, (manager, ids, l1s) => {
       assert.deepStrictEqual(l1s, ['M0,M1', 'M2,M3', 'M4,M5'], 'premise');
@@ -881,16 +1067,11 @@ describe('removed messages (#321)', () => {
       }
     }(config)));
 
-  /** Two instances whose calls aren't joined, since each asks another model. */
-  const apartModels = (made: (config: never) => AutobiographicalStrategy) => {
-    let model = 0;
-    return (config: never) => made({ ...(config as object), compressionModel: `m${model++}` } as never);
-  };
   for (const between of [false, true]) {
     it(`a chunk whose messages all left while two instances' requests for it were out gets one summary${between ? ', where one left between the requests' : ''}`, () => {
       let release!: () => void;
       const gate = new Promise<void>((resolve) => { release = resolve; });
-      return shared(apartModels(knowledge), 12, () => {}, async ({ a, b, first, ids, requests, waiting }) => {
+      return shared(apartModels(ordinary), 12, () => {}, async ({ a, b, first, ids, requests, waiting }) => {
         firstChunk(ids, waiting());
         const out = a.tick();
         while (requests.length < 1) await new Promise((resolve) => setImmediate(resolve));
@@ -907,7 +1088,7 @@ describe('removed messages (#321)', () => {
     });
   }
 
-  for (const [name, make] of [['autobiographical', (config: never) => new AutobiographicalStrategy(config)], ['knowledge', knowledge]] as const) {
+  for (const [name, make] of [['autobiographical', ordinary], ['knowledge', knowledge]] as const) {
     it(`an instance that waited on another's request for a chunk whose messages all left has nothing pending (${name})`, () => {
       let release!: () => void;
       const gate = new Promise<void>((resolve) => { release = resolve; });
@@ -966,37 +1147,48 @@ describe('removed messages (#321)', () => {
     }
   });
 
-  it('a refused compile names compression where the next tick adopts the summary of a chunk that lost a message, whose record failed to be marked', async () => {
-    const { manager, strategy, ids, requests, path } = await chunked(4, () => undefined, {}, { headWindowTokens: 0 });
-    try {
-      manager.removeMessage(ids[1]! as never);
-      const store = manager.getStore() as unknown as { editStateItem(...args: unknown[]): unknown };
-      const own = store.editStateItem;
-      let failed = false;
-      store.editStateItem = function (...args: unknown[]) {
-        if (failed || !String(args[0]).includes('chunks')) return own.apply(store, args);
-        failed = true;
-        throw new Error('the edit failed');
+  for (const by of ['the agent opened again', 'an instance beside it'] as const) {
+    it(`where a summary's chunk record failed to be marked, a compile of ${by} that doesn't fit names compression, and fits after a tick without a call`, async () => {
+      const path = freshPath();
+      const store = JsStore.openOrCreate({ path });
+      let calls = 0;
+      const membrane = { complete: async () => ({ stopReason: 'end_turn', content: text(`MEM[${++calls}]`) }) } as never;
+      const opened: ContextManager[] = [];
+      const open = async () => {
+        const strategy = new Probe({
+          compressionModel: 'm', headWindowTokens: 0, recentWindowTokens: 0, l1HoldbackChunks: 0, targetChunkTokens: 60,
+          autoTickOnNewMessage: false, minChunkCharsForLLM: 0, mergeThreshold: 99,
+        } as never);
+        const manager = await ContextManager.open({ store, strategy, membrane });
+        opened.push(manager);
+        return { strategy, manager };
       };
-      await logged(async () => { await manager.tick().catch(() => {}); });
-      assert.ok(failed, 'premise: the record\'s write failed');
-      assert.deepStrictEqual(overFirst(strategy, ids), ['M0,M2,M3'], 'premise: its summary is there');
-      const queue = strategy as unknown as {
-        chunks: Array<{ compressed: boolean }>; compressionQueue: number[];
-        compressionWorkQueued(store: unknown, path: string): boolean;
-      };
-      queue.chunks[0]!.compressed = false;
-      queue.compressionQueue = [0];
-      endPause(strategy);
-      assert.strictEqual(queue.compressionWorkQueued(context(manager).messageStore, 'hierarchical'), true);
-      await manager.tick();
-      assert.strictEqual(requests.length, 1, 'the tick asked again');
-      assert.strictEqual(queue.chunks[0]!.compressed, true);
-    } finally {
-      await manager.close();
-      rmSync(path, { recursive: true, force: true });
-    }
-  });
+      try {
+        const first = await open();
+        const ids = Array.from({ length: 4 }, (_, i) => first.manager.addMessage(i % 2 ? 'assistant' : 'user', text(body(`M${i}`))));
+        const beside = by === 'an instance beside it' ? await open() : undefined;
+        first.manager.removeMessage(ids[1]! as never);
+        assert.ok(await chunkWritesFail(first.manager, () => first.manager.tick()) > 0, 'premise: the record was not marked');
+        assert.deepStrictEqual(overFirst(first.strategy, ids), ['M0,M2,M3'], 'premise: its summary is there');
+        if (!beside) first.manager.close();
+        const { manager } = beside ?? await open();
+        const tight = () => manager.compile({ maxTokens: 80, reserveForResponse: 0 });
+        await assert.rejects(tight(), (error: Error & { clearedBy?: readonly string[] }) => {
+          assert.deepStrictEqual([error.name, error.clearedBy], ['OverBudgetError', ['compression']]);
+          return true;
+        });
+        await manager.tick();
+        const compiled = JSON.stringify(await tight());
+        assert.ok(compiled.includes('MEM[1]'), 'the summary is sent');
+        assert.ok(['M0', 'M2', 'M3'].every((name) => !carries(compiled, name)), 'its messages are not sent beside it');
+        assert.strictEqual(calls, 1);
+      } finally {
+        for (const manager of opened) manager.close();
+        store.close();
+        rmSync(path, { recursive: true, force: true });
+      }
+    });
+  }
 
   it('an instance that waited on another\'s request takes up its summary where the chunk lost a message of thinking alone since', () => {
     let release!: () => void;
@@ -1023,19 +1215,21 @@ describe('removed messages (#321)', () => {
     }, () => gate);
   });
 
-  it('a message another instance retracted, edited and presented again while its chunk waits is not sent as it was', () =>
-    shared((config) => new KnowledgeStrategy(config), 12, (a, ids) => a.presentRows(ids as never), async ({ a, b, ids, requests, waiting }) => {
+  for (const written of [true, false]) it(`a message another instance retracted, edited and presented again while its chunk waits is not sent as it was${written ? '' : ', where that instance failed to write the chunk without it'}`, () =>
+    shared(ordinary, 12, (a, ids) => a.presentRows(ids as never), async ({ a, b, ids, requests, waiting }) => {
       const row = waiting()[0]!.at(-1)!;
       const name = named(ids, [row])[0]!;
       a.holdCompression(row as never);
-      a.retractRows([row as never]);
+      const retract = () => a.retractRows([row as never]);
+      if (written) retract();
+      else assert.ok(await chunkWritesFail(a, retract) > 0, 'premise: the chunk was not written without the row');
       a.editMessage(row as never, text(body('EDITED')));
       a.presentRows([row as never]);
       a.releaseCompression(row as never);
       assert.strictEqual(waiting()[0]!.at(-1), row, 'premise: the waiting chunk still ends with the row');
       for (let i = 0; i < 30 && waiting().length > 0; i++) await b.tick();
       assert.deepStrictEqual(waiting(), [], 'the queue drains');
-      assert.ok(requests.some((request) => carries(request, 'EDITED')), 'the row is sent as it is now');
+      assert.ok(requests.some((request) => summarized(request).includes('M0')), 'premise: the rest of the chunk was sent');
       for (const request of requests) assert.ok(!carries(request, name), `a request carries ${name} as it was`);
     }));
 
