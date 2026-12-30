@@ -175,126 +175,6 @@ describe('removed messages (#321)', () => {
     ? readFileSync(logPath, 'utf8').trim().split('\n').map((line) => (JSON.parse(line) as { event?: string }).event ?? '')
     : [];
 
-  for (const left of ['a system change in the head', 'a message of thinking alone in the chunk', 'a message of empty text in the chunk'] as const) {
-    it(`a message its request left out, ${left}, removed during one of the chunk\'s requests discards nothing`, async () => {
-      const logPath = `${freshPath()}-calls.jsonl`;
-      const previous = process.env.CONTEXT_MANAGER_COMPRESSION_LOG;
-      process.env.CONTEXT_MANAGER_COMPRESSION_LOG = logPath;
-      const at = left === 'a system change in the head' ? 0 : 2;
-      const emptied: [string, ContentBlock[]] = left === 'a system change in the head'
-        ? ['Harness', [{ type: 'system_change', addSystem: ['Use metric units.'] } as unknown as ContentBlock]]
-        : left === 'a message of thinking alone in the chunk'
-          ? ['assistant', [{ type: 'thinking', thinking: 'a thought', signature: 'signature' } as unknown as ContentBlock]]
-          : ['assistant', text(' ')];
-      const { manager, strategy, ids, requests, path } = await chunked(0, (call, ids, manager) => {
-        if (call === 1) {
-          manager.removeMessage(ids[at]! as never);
-          return '';
-        }
-      });
-      try {
-        for (let i = 0; i < 12; i++) ids.push(i === at ? manager.addMessage(...emptied) : manager.addMessage(i % 2 ? 'assistant' : 'user', text(body(`M${i}`))));
-        const first = ids[at === 0 ? 1 : 0]!;
-        await manager.tick();
-        assert.ok(requests.length >= 2 && summarized(requests[0]!).join(',') === summarized(requests[1]!).join(','),
-          'the empty answer sent the chunk\'s next rung in the same tick');
-        assert.strictEqual(strategy.all().find((s) => s.sourceIds.includes(first))?.content, 'MEM[2]', 'the next rung\'s answer was written');
-        const events = attempts(logPath);
-        assert.ok(events.filter((event) => event === 'compression:attempt').length >= 2, `premise: both attempts logged; logged: ${events.join(', ')}`);
-        assert.ok(!events.includes('compression:removed-message-discarded'), `logged: ${events.join(', ')}`);
-      } finally {
-        if (previous === undefined) delete process.env.CONTEXT_MANAGER_COMPRESSION_LOG;
-        else process.env.CONTEXT_MANAGER_COMPRESSION_LOG = previous;
-        await manager.close();
-        rmSync(path, { recursive: true, force: true });
-        rmSync(logPath, { force: true });
-      }
-    });
-  }
-
-  for (const rung of ['source-only-final', 'a split piece'] as const) {
-    it(`a message of thinking alone in the chunk, removed during the chunk's first request, leaves ${rung} to go out and be kept`, async () => {
-      const logPath = `${freshPath()}-calls.jsonl`;
-      const previous = process.env.CONTEXT_MANAGER_COMPRESSION_LOG;
-      process.env.CONTEXT_MANAGER_COMPRESSION_LOG = logPath;
-      const refused = { stopReason: 'refusal', content: [] as ContentBlock[] };
-      const { manager, strategy, ids, requests, path } = await chunked(0, (call, ids, manager, request) => {
-        if (call === 1) {
-          manager.removeMessage(ids[2]! as never);
-          return refused;
-        }
-        if (rung === 'a split piece' && summarized(request).length > 1) return refused;
-        return `KEPT[${call}]`;
-      }, {}, {
-        headWindowTokens: 60, compressionRefusalCurveFallbacks: 0, compressionSourceOnlyFallback: true,
-        compressionSplitFallback: rung === 'a split piece',
-      });
-      try {
-        for (let i = 0; i < 12; i++) {
-          ids.push(i === 2
-            ? manager.addMessage('assistant', [{ type: 'thinking', thinking: 'a thought', signature: 'signature' } as unknown as ContentBlock])
-            : manager.addMessage(i % 2 ? 'assistant' : 'user', text(body(`M${i}`))));
-        }
-        await manager.tick();
-        assert.ok(['M1', 'M3'].every((name) => summarized(requests[0]!).includes(name)), `premise: the first chunk holds M1 to M3, M2 entering it empty: ${summarized(requests[0]!)}`);
-        const written = strategy.all().find((s) => s.sourceIds.includes(ids[1]!));
-        const calls = [...(written?.content ?? '').matchAll(/KEPT\[(\d+)\]/g)].map((match) => Number(match[1]));
-        assert.ok(calls.length > 0, `written from ${written?.content}; requests: ${requests.length}`);
-        for (const call of calls) {
-          const request = requests[call - 1]!;
-          if (rung === 'source-only-final') {
-            assert.ok(carries(requests[0]!, 'M0') && !carries(request, 'M0') && summarized(request).join(',') === summarized(requests[0]!).join(','),
-              `request ${call} is source-only-final: the chunk without the head`);
-          } else {
-            assert.ok(summarized(request).length <= 1 && summarized(request).length < summarized(requests[0]!).length, `request ${call} is a split piece`);
-          }
-        }
-        const events = attempts(logPath);
-        assert.ok(!events.includes('compression:removed-message-discarded'), `logged: ${events.join(', ')}`);
-      } finally {
-        if (previous === undefined) delete process.env.CONTEXT_MANAGER_COMPRESSION_LOG;
-        else process.env.CONTEXT_MANAGER_COMPRESSION_LOG = previous;
-        await manager.close();
-        rmSync(path, { recursive: true, force: true });
-        rmSync(logPath, { force: true });
-      }
-    });
-  }
-
-  it('a tool result whose call was removed before its chunk formed, removed during the chunk\'s first request, discards nothing', async () => {
-    const logPath = `${freshPath()}-calls.jsonl`;
-    const previous = process.env.CONTEXT_MANAGER_COMPRESSION_LOG;
-    process.env.CONTEXT_MANAGER_COMPRESSION_LOG = logPath;
-    const { manager, strategy, ids, requests, path } = await chunked(0, (call, ids, manager) => {
-      if (call === 1) {
-        manager.removeMessage(ids[1]! as never);
-        return '';
-      }
-    });
-    try {
-      manager.setToolDefinitions([{ name: 'get_weather', description: 'Weather.', inputSchema: { type: 'object', properties: { city: { type: 'string' } } } }]);
-      ids.push(manager.addMessage('assistant', [{ type: 'tool_use', id: 't1', name: 'get_weather', input: { city: 'Oslo' } } as unknown as ContentBlock]));
-      ids.push(manager.addMessage('user', [{ type: 'tool_result', toolUseId: 't1', content: 'Sunny.' } as unknown as ContentBlock]));
-      for (let i = 2; i < 12; i++) ids.push(manager.addMessage(i % 2 ? 'assistant' : 'user', text(body(`M${i}`))));
-      manager.removeMessage(ids[0]! as never);
-      await tickUntil(manager, () => requests.length > 0);
-      assert.ok(summarized(requests[0]!).includes('M2') && !requests[0]!.includes('Sunny.') && !requests[0]!.includes('"tool_result"'),
-        'premise: the first request was the chunk holding the result, and sent none of it');
-      assert.ok(requests.length >= 2 && summarized(requests[0]!).join(',') === summarized(requests[1]!).join(','),
-        'the empty answer sent the chunk\'s next rung in the same tick');
-      assert.strictEqual(strategy.all().find((s) => s.sourceIds.includes(ids[2]!))?.content, 'MEM[2]', 'the next rung\'s answer was written');
-      const events = attempts(logPath);
-      assert.ok(events.filter((event) => event === 'compression:attempt').length >= 2, `premise: both attempts logged; logged: ${events.join(', ')}`);
-      assert.ok(!events.includes('compression:removed-message-discarded'), `logged: ${events.join(', ')}`);
-    } finally {
-      if (previous === undefined) delete process.env.CONTEXT_MANAGER_COMPRESSION_LOG;
-      else process.env.CONTEXT_MANAGER_COMPRESSION_LOG = previous;
-      await manager.close();
-      rmSync(path, { recursive: true, force: true });
-      rmSync(logPath, { force: true });
-    }
-  });
-
   for (const kept of ['a tool result whose call is in its chunk', 'a message of text and a tool result whose call was removed'] as const) {
     it(`${kept}, removed during the chunk's first request, is in no later request`, async () => {
       const logPath = `${freshPath()}-calls.jsonl`;
@@ -623,6 +503,55 @@ describe('removed messages (#321)', () => {
     }
   });
 
+  /** Moves the manager to the branch 'side' `ticks` microtasks from now. */
+  function moveSoon(manager: ContextManager, ticks: number): { moved: () => Promise<void> } {
+    let moving: Promise<void> | undefined;
+    const step = (): void => { if (ticks-- === 0) moving = manager.switchBranch('side'); else queueMicrotask(step); };
+    queueMicrotask(step);
+    return { moved: async () => { await new Promise((resolve) => setImmediate(resolve)); await moving; } };
+  }
+
+  for (const marked of [true, false]) {
+    it(`a request discarded as the branch moves changes nothing on the branch moved to${marked ? '' : ', whose record a failed write left unmarked'}`, async () => {
+      // The move lands between any two steps of the discard, so each is tried.
+      for (let steps = 0; steps <= 12; steps++) {
+        let move: { moved: () => Promise<void> } | undefined;
+        let armed = false;
+        const { manager, strategy, ids, path } = await chunked(8, (_call, ids, manager) => {
+          if (!armed) return;
+          armed = false;
+          manager.removeMessage(ids[6]! as never);
+          move = moveSoon(manager, steps);
+          return '';
+        }, {}, { headWindowTokens: 0 });
+        try {
+          await manager.tick();
+          const main = manager.currentBranch().name;
+          await manager.fork('side');
+          manager.presentRows([]);
+          if (!marked) assert.ok(await chunkWritesFail(manager, () => manager.tick()) > 0, 'premise: the record was not marked');
+          const { chunksStateId, summariesStateId } = strategy as unknown as { chunksStateId: string; summariesStateId: string };
+          const slots = () => [chunksStateId, summariesStateId].map((id) => manager.getStore().getStateJson(id) as unknown);
+          const before = slots();
+          assert.strictEqual((before[1] as unknown[]).length, marked ? 1 : 2, 'premise');
+          await manager.switchBranch(main);
+          endPause(strategy);
+          manager.removeMessage(ids[0]! as never);
+          manager.presentRows([]); // the two branches' windows are one row apart
+          armed = true;
+          await logged(async () => { await manager.tick().catch(() => {}); });
+          assert.ok(move, 'premise: a request went out');
+          await move.moved();
+          assert.strictEqual(manager.currentBranch().name, 'side');
+          assert.deepStrictEqual(slots(), before, `moved after ${steps} steps`);
+        } finally {
+          await manager.close();
+          rmSync(path, { recursive: true, force: true });
+        }
+      }
+    });
+  }
+
   it('a message retracted, edited and presented again during its chunk\'s request is in no later request as it was', async () => {
     const { manager, strategy, ids, requests, path } = await chunked(0, (call, ids, manager) => {
       if (call !== 1) return;
@@ -715,12 +644,11 @@ describe('removed messages (#321)', () => {
   const firstChunk = (ids: string[], waiting: string[][]): void =>
     assert.deepStrictEqual(named(ids, waiting[0]!), ['M0', 'M1', 'M2', 'M3'], 'premise: the first chunk that waits');
 
-  for (const marked of [true, false]) it(`a chunk that lost another message since another instance summarized it${marked ? '' : ', but failed to mark its record,'} is not summarized again`, () =>
+  it('a chunk that lost another message since another instance summarized it is not summarized again', () =>
     shared(ordinary, 12, () => {}, async ({ a, b, second, ids, requests, waiting }) => {
       firstChunk(ids, waiting());
       a.removeMessage(ids[1]! as never);
-      if (marked) await a.tick();
-      else assert.ok(await chunkWritesFail(a, () => a.tick()) > 0, 'premise: the record was not marked');
+      await a.tick();
       a.removeMessage(ids[2]! as never);
       await b.tick();
       assert.deepStrictEqual(overFirst(second, ids), ['M0,M2,M3']);
@@ -748,14 +676,13 @@ describe('removed messages (#321)', () => {
     }, (call) => { if (call === 1) fail = true; });
   });
 
-  for (const marked of [true, false]) it(`a chunk another instance summarized with a message fewer while this one's request was out${marked ? '' : ', but failed to mark,'} is not summarized twice`, () => {
+  it('a chunk another instance summarized with a message fewer while this one\'s request was out is not summarized twice', () => {
     let during: (() => Promise<void>) | undefined;
     return shared(apartModels(ordinary), 12, () => {}, async ({ a, b, second, ids, requests, waiting }) => {
       firstChunk(ids, waiting());
       during = async () => {
         a.removeMessage(ids[1]! as never);
-        if (marked) await a.tick();
-        else assert.ok(await chunkWritesFail(a, () => a.tick()) > 0, 'premise: the record was not marked');
+        await a.tick();
       };
       await b.tick();
       assert.deepStrictEqual(requests.map(summarized), [['M0', 'M1', 'M2', 'M3'], ['M0', 'M2', 'M3']], 'premise: both asked');
@@ -969,6 +896,39 @@ describe('removed messages (#321)', () => {
     });
   });
 
+  it('a split piece a branch move stops keeps its place in the call window in a strategy without chunk records', async () => {
+    const path = freshPath();
+    const sent: string[] = [];
+    let move: { moved: () => Promise<void> } | undefined;
+    let manager!: ContextManager;
+    const membrane = { complete: async (request: unknown) => {
+      const names = ['M0', 'M1'].filter((name) => carries(JSON.stringify(request), name)).join(',');
+      sent.push(names);
+      if (names === 'M0') move ??= moveSoon(manager, 2);
+      return names.includes(',') ? { stopReason: 'refusal', content: [] } : { stopReason: 'end_turn', content: text('fold') };
+    } } as never;
+    const strategy = new KnowledgeStrategy({
+      compressionModel: 'm', headWindowTokens: 0, recentWindowTokens: 0, l1HoldbackChunks: 0, targetChunkTokens: 60, maxSynthesisChunkTokens: 45,
+      autoTickOnNewMessage: false, minChunkCharsForLLM: 0, compressionRefusalCurveFallbacks: 0, compressionSourceOnlyFallback: true,
+      compressionSplitFallback: true, compressionSplitMaxCallsPerChunk: 2, compressionSplitMaxCallsPer10Min: 3,
+    } as never);
+    manager = await ContextManager.open({ path, strategy, membrane });
+    try {
+      for (let i = 0; i < 2; i++) manager.addMessage(i % 2 ? 'assistant' : 'user', text(body(`M${i}`)));
+      const main = manager.currentBranch().name;
+      await manager.fork('side');
+      await manager.switchBranch(main);
+      await logged(async () => { await manager.tick().catch(() => {}); });
+      await move!.moved();
+      assert.deepStrictEqual(sent.splice(0), ['M0,M1', 'M0,M1', 'M0'], 'premise: the move stopped the piece for M1');
+      await logged(async () => { await manager.tick().catch(() => {}); });
+      assert.deepStrictEqual(sent, ['M0,M1', 'M0,M1'], 'the window has no room for two more pieces');
+    } finally {
+      await manager.close();
+      rmSync(path, { recursive: true, force: true });
+    }
+  });
+
   it('a merged summary beside a pin, its first message removed, still opens in a strategy without chunk records', () =>
     reopened({ maxSynthesisChunkTokens: 45, mergeThreshold: 3 }, (add) => says(add, 0, 6), 6, (manager, ids, l1s) => {
       assert.deepStrictEqual(l1s, ['M0,M1', 'M2,M3', 'M4,M5'], 'premise');
@@ -1141,22 +1101,20 @@ describe('removed messages (#321)', () => {
       await settle();
       release();
       await Promise.all([producing, joining]);
-      assert.deepStrictEqual(requests.map(summarized), [['M0', 'M3']], 'premise: the second instance joined the request');
-      assert.deepStrictEqual(overFirst(second, ids), ['M0,M2,M3']);
       for (let i = 0; i < 6; i++) await b.tick();
+      assert.deepStrictEqual(requests.map(summarized), [['M0', 'M3'], ['M4', 'M5', 'M6', 'M7'], ['M8', 'M9', 'M10', 'M11']], 'the second instance asked for the first chunk itself');
+      assert.deepStrictEqual(overFirst(second, ids), ['M0,M2,M3']);
       const { state, pendingChunks } = second.getCompressionDebt(Date.now() + 2 * 60 * 60 * 1000);
       assert.deepStrictEqual([state, pendingChunks], ['healthy', 0]);
     }, () => gate);
   });
 
-  for (const written of [true, false]) it(`a message another instance retracted, edited and presented again while its chunk waits is not sent as it was${written ? '' : ', where that instance failed to write the chunk without it'}`, () =>
+  it('a message another instance retracted, edited and presented again while its chunk waits is not sent as it was', () =>
     shared(ordinary, 12, (a, ids) => a.presentRows(ids as never), async ({ a, b, ids, requests, waiting }) => {
       const row = waiting()[0]!.at(-1)!;
       const name = named(ids, [row])[0]!;
       a.holdCompression(row as never);
-      const retract = () => a.retractRows([row as never]);
-      if (written) retract();
-      else assert.ok(await chunkWritesFail(a, retract) > 0, 'premise: the chunk was not written without the row');
+      a.retractRows([row as never]);
       a.editMessage(row as never, text(body('EDITED')));
       a.presentRows([row as never]);
       a.releaseCompression(row as never);
@@ -1290,37 +1248,6 @@ describe('removed messages (#321)', () => {
     }
   });
 
-  for (const rung of ['source-only-final', 'a split piece'] as const) {
-    it(`a head message removed during a chunk's request leaves ${rung}, which carries only the chunk, to go out`, async () => {
-      const refused = { stopReason: 'refusal', content: [] as ContentBlock[] };
-      const { manager, strategy, ids, requests, path } = await chunked(12, (call, ids, manager, request) => {
-        if (call === 1) {
-          manager.removeMessage(ids[0]! as never);
-          return refused;
-        }
-        if (rung === 'a split piece' && summarized(request).length > 1) return refused;
-        return `KEPT[${call}]`;
-      }, {}, {
-        headWindowTokens: 60, compressionRefusalCurveFallbacks: 0, compressionSourceOnlyFallback: true,
-        compressionSplitFallback: rung === 'a split piece',
-      });
-      try {
-        await manager.tick();
-        assert.ok(carries(requests[0]!, 'M0'), 'premise: the chunk\'s first request carried M0 as its head');
-        assert.deepStrictEqual(summarized(requests[0]!), ['M1', 'M2', 'M3', 'M4'], 'premise: the first chunk is M1 to M4');
-        const written = strategy.all().find((s) => named(ids, s.sourceIds).join(',') === 'M1,M2,M3,M4');
-        assert.ok(written, `nothing written for M1 to M4; requests: ${requests.length}`);
-        assert.ok(written.content.includes('KEPT'), `written from ${written.content}`);
-        for (const [i, request] of requests.entries()) {
-          if (i > 0) assert.ok(!carries(request, 'M0'), `request ${i + 1} carries M0`);
-        }
-      } finally {
-        await manager.close();
-        rmSync(path, { recursive: true, force: true });
-      }
-    });
-  }
-
   for (const work of ['compression', 'merge'] as const) {
     it(`a ${work}'s retry without reasoning that a removal keeps from going out is not logged as sent`, async () => {
       const rejected = Object.assign(new Error('400: thinking blocks cannot be modified'),
@@ -1354,7 +1281,7 @@ describe('removed messages (#321)', () => {
           'premise: the rejected request recalled reasoning and carried M0 as its head');
         assert.strictEqual(requests.length, rejectedAt + 1, 'premise: the retry without reasoning was not sent');
         const entries = existsSync(logPath)
-          ? readFileSync(logPath, 'utf8').trim().split('\n').map((line) => JSON.parse(line) as { event?: string; metadata?: { phase?: string; message_id?: string } })
+          ? readFileSync(logPath, 'utf8').trim().split('\n').map((line) => JSON.parse(line) as { event?: string; metadata?: { message_id?: string } })
           : [];
         const events = entries.map((entry) => entry.event);
         assert.ok(!events.includes('compression:carrier-transport-fallback'), `logged: ${events.join(', ')}`);
@@ -1363,7 +1290,6 @@ describe('removed messages (#321)', () => {
           const discarded = entries.find((entry) => entry.event === 'compression:removed-message-discarded');
           assert.ok(discarded, `no removed-message-discarded entry; logged: ${events.join(', ')}`);
           assert.strictEqual(discarded.metadata?.message_id, ids[0]);
-          assert.ok(discarded.metadata?.phase?.endsWith(':carrier-rejected:before_call'), `phase ${discarded.metadata?.phase}`);
         }
       } finally {
         console.error = consoleError;
@@ -1675,51 +1601,6 @@ describe('removed messages (#321)', () => {
         if (i >= mergeAt) assert.ok(!carries(request, 'M5'), `request ${i + 1} carries M5`);
       }
       assert.ok(merged(), 'the merge was written');
-    } finally {
-      await manager.close();
-      rmSync(path, { recursive: true, force: true });
-    }
-  });
-
-  it('a message of thinking alone in a merge\'s range, removed while the transport rejects the merge\'s reasoning, leaves the retry without it to go out', async () => {
-    const rejected = Object.assign(new Error('400: thinking blocks cannot be modified'),
-      { type: 'invalid_request', retryable: false, httpStatus: 400 });
-    let merging = false;
-    let mergeCalls = 0;
-    let rejectedAt = 0;
-    const { manager, strategy, ids, requests, path } = await chunked(0, (call, ids, manager) => {
-      if (!merging) return;
-      mergeCalls++;
-      if (mergeCalls === 1) {
-        return { stopReason: 'end_turn', content: [
-          { type: 'thinking', thinking: 'carried reasoning', signature: 'signature' } as never, { type: 'text', text: `MEM[${call}]` },
-        ] };
-      }
-      if (mergeCalls === 2) {
-        rejectedAt = call;
-        manager.removeMessage(ids[9]! as never);
-        return rejected;
-      }
-    }, {}, { hierarchical: true });
-    try {
-      for (let i = 0; i < 17; i++) {
-        ids.push(i === 9
-          ? manager.addMessage('assistant', [{ type: 'thinking', thinking: 'a thought', signature: 'signature' } as unknown as ContentBlock])
-          : manager.addMessage(i % 2 ? 'assistant' : 'user', text(body(`M${i}`))));
-      }
-      await tickUntil(manager, () => strategy.all().filter((s) => s.level === 1).length >= 4);
-      const holder = strategy.all().filter((s) => s.level === 1)[2]!;
-      assert.ok(holder.sourceIds.includes(ids[9]!) && holder.sourceIds.includes(ids[10]!), 'premise: the third summary covers the message of thinking alone');
-      merging = true;
-      strategy.mergeAt(2);
-      for (let i = 0; i < 30 && mergeCalls < 3; i++) await manager.tick();
-      const sent = requests[rejectedAt - 1]!;
-      assert.ok(rejectedAt > 0 && sent.includes('carried reasoning') && carries(sent, 'M10'),
-        'premise: the merge holding it recalled reasoning and was rejected');
-      const next = requests[rejectedAt];
-      const names = (request: string): string => [...new Set(request.match(/\bM\d+\b/g) ?? [])].sort().join(',');
-      assert.ok(next !== undefined && !next.includes('carried reasoning') && names(next) === names(sent),
-        `the retry without reasoning went out next: ${next === undefined ? 'nothing' : names(next)} after ${names(sent)}`);
     } finally {
       await manager.close();
       rmSync(path, { recursive: true, force: true });

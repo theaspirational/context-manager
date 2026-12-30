@@ -1308,7 +1308,7 @@ describe('the autobiographical strategy lets go of rows that leave the window', 
         // and the discard before that call (#321) stops the ladder; with
         // refusals, the ladder's end says why.
         const why = answer === 'empty'
-          ? `message ${leaving}, which its request carries, left the store or the view`
+          ? `message ${leaving} left the store or the view`
           : 'a row of its span left the window mid-request';
         assert.ok(lines.some((line) => line.includes(why)), `${label}: ${lines.join('\n')}`);
       } else {
