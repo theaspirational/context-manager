@@ -3839,8 +3839,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    * and complete() but its viewFilter. What membrane does with the request
    * after that isn't checked: it awaits the host's beforeRequest hook before
    * it sends, and can send again, and a row that leaves meanwhile still goes
-   * out. Throws CarriedRowLeft, sending nothing, when one has left. A strategy
-   * with leavesOutRemovedMessages off sends the request unchecked.
+   * out. Throws CarriedRowLeft, sending nothing, when one has left. Where
+   * followsRemovals is off, the request is sent unchecked.
    */
   private async callProvider(
     membrane: Membrane, request: NormalizedRequest, carries: CarriedRows, ctx: StrategyContext,
@@ -3858,7 +3858,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
 
   /** The first of the rows a request carries that has left since the request read it (CarriedRowLeft), if any. */
   private carriedRowLeft(carries: CarriedRows, ctx: StrategyContext): MessageId | undefined {
-    if (!this.leavesOutRemovedMessages) return undefined;
+    if (!this.followsRemovals) return undefined;
     const ordinals = ctx.window?.ordinals();
     for (const [id, readAt] of carries) {
       if (ctx.messageStore.get(id) === null || (readAt !== undefined && ordinals && ordinals.get(id) !== readAt)) return id;
@@ -3950,25 +3950,28 @@ export class AutobiographicalStrategy implements ResettableStrategy {
   }
 
   /**
-   * Whether a message that left the store or the view is kept out of what is
-   * summarized after it (#321): the check before each request, and a summary
-   * and its merges over the messages that are left.
+   * Whether the strategy goes by the messages that are left once some leave
+   * the store or the view (#321): a request is checked for messages that left
+   * before it is sent, a summary names only its chunk's messages still there,
+   * a queued merge that lost a message at a source's end is dropped without an
+   * alarm, a compile places a summary that lost its first message at the first
+   * one left, and the head window's start is found again.
    *
    * Only for a strategy whose chunks have records. Without them the chunks
    * are cut anew at every rebuild and open, and a summary is a chunk's only
    * where the cut finds exactly its messages again. There a summary over what
    * is left joins merges it stayed out of, and after another removal or a pin
    * an open can refuse the merged summary, or kv-unified every compile (#566).
-   * So until such a strategy finds its summaries again, it keeps what it did
-   * before #321, and a removed message can still be summarized.
+   * So until such a strategy finds its summaries again, it does all of this as
+   * before #321, and a removed message can still be sent and summarized.
    */
-  protected get leavesOutRemovedMessages(): boolean {
+  protected get followsRemovals(): boolean {
     return this.chunkPersistenceEnabled;
   }
 
-  /** The messages of a chunk still in the store and the view: what is asked about, and what the L1 names. All of them where leavesOutRemovedMessages is off. */
+  /** A chunk's messages still in the store and the view, which it is asked about and its L1 names; all of them where followsRemovals is off. */
   private messagesLeft(chunk: Chunk, store: MessageStoreView): StoredMessage[] {
-    return this.leavesOutRemovedMessages ? chunk.messages.filter((m) => store.get(m.id) !== null) : chunk.messages;
+    return this.followsRemovals ? chunk.messages.filter((m) => store.get(m.id) !== null) : chunk.messages;
   }
 
   /**
@@ -8514,7 +8517,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    * as when it was queued, so refusing it is no sign of crossed ownership.
    */
   private onlyLostEnds(sources: readonly SummaryEntry[]): boolean {
-    if (!this.leavesOutRemovedMessages) return false;
+    if (!this.followsRemovals) return false;
     let lost = false;
     let last: number | undefined;
     for (const source of sources) {
@@ -11542,7 +11545,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     topologyViolations: number | null;
     /** Merge groups standing in the merge quarantine because merging them would have minted
      *  a crossed node: records whose every source is still present and unmerged.
-     *  A carry is not a merge. Each holds `critical` until an operator clears it,
+     *  A carry is not a merge, and a merge that only lost a message at a source's end to
+     *  a removal leaves no record (onlyLostEnds). Each holds `critical` until an operator clears it,
      *  its group queues as a valid merge, or a source is merged or gone. */
     topologyRefusals: number | null;
   } {
@@ -15947,7 +15951,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    * also runs as a store loads, where such a listing mustn't fail the open.
    */
   private checkMergesAfterChunk(ctx: StrategyContext): void {
-    if (this.leavesOutRemovedMessages) this.refreshStoreOrder(ctx.messageStore.getAll());
+    if (this.followsRemovals) this.refreshStoreOrder(ctx.messageStore.getAll());
     this.checkMergeThreshold();
   }
 
@@ -21932,8 +21936,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         const items: Item[] = [];
         const byId = new Map(this.summaries.map((s) => [s.id, s] as const));
         for (const s of selectedSummaries) {
-          const start = positionOf.get(s.sourceRange.first) ?? this.summaryStartInStore(s, positionOf, byId);
-          items.push({ kind: 'summary', position: start >= 0 ? start : Number.MAX_SAFE_INTEGER, summary: s });
+          items.push({ kind: 'summary', position: this.recallPlace(s, positionOf, byId), summary: s });
         }
         for (const p of middleRaw) {
           items.push({ kind: 'pin', position: p.position, msg: p.msg });
@@ -22445,6 +22448,18 @@ export class AutobiographicalStrategy implements ResettableStrategy {
   }
 
   /**
+   * Where a compile places a summary: at its first message still in the
+   * store, or after the rest when none is. Where followsRemovals is off, after
+   * the rest as soon as its first message is gone.
+   */
+  private recallPlace(summary: SummaryEntry, positionOf: ReadonlyMap<MessageId, number>, byId: ReadonlyMap<string, SummaryEntry>): number {
+    const first = positionOf.get(summary.sourceRange.first);
+    if (first !== undefined) return first;
+    const start = this.followsRemovals ? this.summaryStartInStore(summary, positionOf, byId) : -1;
+    return start >= 0 ? start : Number.MAX_SAFE_INTEGER;
+  }
+
+  /**
    * Sort selected summaries by source-range start position, so per-pair
    * recall emission appears in chronological order. A summary whose first
    * message is no longer in the store sorts by its first message still there,
@@ -22456,10 +22471,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
   ): SummaryEntry[] {
     const positionOf = this.positionIndex(messages);
     const summariesById = new Map(this.summaries.map((s) => [s.id, s] as const));
-    const start = new Map(summaries.map((s) => {
-      const at = positionOf.get(s.sourceRange.first) ?? this.summaryStartInStore(s, positionOf, summariesById);
-      return [s.id, at >= 0 ? at : Number.MAX_SAFE_INTEGER] as const;
-    }));
+    const start = new Map(summaries.map((s) => [s.id, this.recallPlace(s, positionOf, summariesById)] as const));
     return [...summaries].sort((a, b) => {
       const posA = start.get(a.id)!;
       const posB = start.get(b.id)!;
@@ -22683,7 +22695,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
 
   /** Empty the chunk list and its queue for a rebuild: an attempt in flight finds its queue superseded. */
   protected resetChunks(): void {
-    this.windowLengthAsChunked = this.leavesOutRemovedMessages ? this.hostContext?.window?.length() : undefined;
+    this.windowLengthAsChunked = this.followsRemovals ? this.hostContext?.window?.length() : undefined;
     this.chunks = [];
     this.compressionQueue = [];
     this.compressionQueueGeneration++;
@@ -24266,10 +24278,10 @@ export class AutobiographicalStrategy implements ResettableStrategy {
   protected getHeadWindowStartIndex(store: MessageStoreView): number {
     if (!this.headWindowStartId) return 0;
     const messages = store.getAll();
-    // Another head start is another cut, so a strategy with
-    // leavesOutRemovedMessages off keeps the one it had: the cache by the
-    // listing's length alone, and the opening once the start message is gone.
-    const exact = this.leavesOutRemovedMessages;
+    // Another head start cuts other chunks, so where followsRemovals is off
+    // it stays as it was: cached by the listing's length alone, and at the
+    // opening once the start message is gone.
+    const exact = this.followsRemovals;
     // Cache to avoid repeated O(n) scans within the same select/rebuild pass
     const cached = this._cachedHeadStartIndex;
     if (cached && cached.id === this.headWindowStartId

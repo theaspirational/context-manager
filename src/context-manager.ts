@@ -172,16 +172,17 @@ interface ContextManagerBaseConfig {
    * change the store: it runs while a request is checked for messages that
    * left, and a removal it makes there can be missed. A predicate that
    * changes its answer anyway can hide a message while its chunk waits, and
-   * the summary written meanwhile leaves it out. Suppose the message is shown
-   * again, by the predicate or by a later open whose predicate hides less,
-   * while the view still shows that summary's messages on both sides of it.
-   * In legacy mode `open` then refuses the store under `topologyPolicy:
-   * 'reject'`. The store opens with `'report'`, and where no
-   * `auxiliaryMessageViews` are merged, `scripts/repair-topology.ts` plans a
-   * repair. Once a host presents rows, `open` under `'reject'` lets go of the
-   * summary instead, and its messages are compressed again, unless the open is
-   * `auditOnly`. Under `'report'` it keeps the summary and reports the
-   * violation, as in legacy mode.
+   * the summary written meanwhile can leave it out. Suppose the message is
+   * shown again, by the predicate or by a later open whose predicate hides
+   * less, while the view still shows that summary's messages on both sides of
+   * it. If the topology audit flags that gap, in legacy mode `open` refuses the
+   * store under `topologyPolicy: 'reject'`. The store opens with `'report'`,
+   * and where no `auxiliaryMessageViews` are merged,
+   * `scripts/repair-topology.ts` plans a repair. Once a host presents rows,
+   * `open` under `'reject'` lets go of a summary with such a gap instead, and
+   * its messages are compressed again, unless the open is `auditOnly`. Under
+   * `'report'` it keeps the summary and reports the violation, as in legacy
+   * mode.
    *
    * NOT retroactive, and NOT a confidentiality boundary. The filter governs
    * what the strategy sees from now on. Derived state a strategy persisted

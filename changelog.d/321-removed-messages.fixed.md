@@ -1,24 +1,32 @@
-- A message removed from the store, or no longer shown by the view's filter,
-  is in no compression, merge or transition-summary request sent after it
-  leaves (#321). Nor is one taken out of the window and presented again,
-  edited or not, in a request built before that. One that another instance on
-  the same store took out, edited and presented again while its chunk waited
-  here isn't sent as it was either, except where the window was first written
-  down during that wait (by the store's first `presentRows` or `retractRows`):
-  its older text can then still be sent and summarized, as before.
+- With `AutobiographicalStrategy`, a message removed from the store, or no
+  longer shown by the view's filter, is in no compression, merge or
+  transition-summary request sent after it leaves (#321).
+  **`KnowledgeStrategy` doesn't change, here or in the entries below:** its
+  summarizer can still be sent a removed message, and its summary can still
+  name it. It keeps no chunk records, and with this change it could write a
+  store it can't open again (#566).
+  - For an indexed window the check also rejects a row retracted and presented
+    again since the request read it. If the window was first recorded while the
+    chunk waited or the request was in flight, a retry can still send the old
+    text, even with one manager.
   - Every request is checked once more as it is sent. One that carries such a
     message isn't sent: the chunk or merge stays queued and its request is
     built again without it. Each such discard of a compression writes a
     `compression:removed-message-discarded` entry to the compression log
     (`CONTEXT_MANAGER_COMPRESSION_LOG`).
   - The summary of a chunk that lost messages names as its sources only
-    those still there when its compression began, and it merges with the
-    summaries beside it. The work `exportMemoryRequest()` describes for such a
-    chunk names the same messages. A chunk with none left gets no summary and
-    is no longer pending.
+    those still there when its compression began, so the missing IDs alone no
+    longer prevent a merge with adjacent summaries. The work
+    `exportMemoryRequest()` describes for such a chunk names the same messages.
+    A chunk with none left gets no summary and is no longer pending.
   - A request already handed to membrane goes out with the messages it was
     built with: during the host's `beforeRequest` hook, which membrane awaits
     before it sends, and when membrane sends it again, as after a rate limit.
+- Removing the first or last message of a summary whose merge is queued no
+  longer leaves `getCompressionDebt()` at `critical` (#510). The merge leaves
+  the queue without a quarantine record, and the summaries beside it can still
+  merge. A merge across other messages is still refused and recorded. A record
+  an earlier version wrote stays until `clearMergeQuarantine()`.
 - A compile in the hierarchical strategy, and the label of a combined recall
   pair, place a summary whose first message was removed at its first message
   still in the store. Where the host never calls `presentRows`, such a summary

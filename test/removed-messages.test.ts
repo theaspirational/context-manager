@@ -936,7 +936,7 @@ describe('removed messages (#321)', () => {
 
   /**
    * KnowledgeStrategy keeps no chunk records, so it does as it did before #321
-   * (leavesOutRemovedMessages): a removed message is still summarized with its
+   * (followsRemovals): a removed message is still summarized with its
    * chunk, and the store opens and compiles.
    */
   describe('a strategy without chunk records keeps what it did', () => {
