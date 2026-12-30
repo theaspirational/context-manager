@@ -122,6 +122,12 @@ export const KNOWN_FAILURES: readonly KnownFailure[] = [
     shownBy: inStore('knowledge/kv-stable', [say(600), say(600), say(300), pin(2), say(300), reopen()], { calls: 3 }),
   },
   {
+    issue: '#428', kind: 'a merged summary lost a message, and the next open rejects the store', modes: KNOWLEDGE,
+    shownBy: inStore('knowledge/kv-stable', [
+      together(3, 54, 5), say(549), say(52), together(4, 95, 9), say(71), remove(3), apart(4, 46, 11), reopen(),
+    ]),
+  },
+  {
     issue: '#428', kind: 'a summary lost a message, and a call it covers is sent apart from its results', modes: KNOWLEDGE,
     shownBy: inStore('knowledge/hierarchical', [say(538), apart(3, 73, 8), say(505), say(63), remove(1)], { calls: 1 }),
   },

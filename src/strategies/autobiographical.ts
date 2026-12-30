@@ -3912,6 +3912,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     this._l1ByMessage = null;
     this._recordChunks = null;
     this._salience = null;
+    this._exactL1 = null;
     this._postStripMemo = null;
     this._coverageMemo = null;
     delete this.kvUnifiedReuse.forest;
@@ -4100,9 +4101,9 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    * one loaded: the persisted summaries, counter and pending merges, as
    * loadPersistedState reads them, with this instance's kv-unified
    * presentation in flight kept as it is (#166). Called by a compression that
-   * waited on another instance's in-flight compression of its family, by a
-   * chunk's compression when the store holds an L1 over it that this instance
-   * doesn't (takeUpL1sOver), by a merge whose sources the store holds as parented and
+   * waited on another instance's in-flight compression of its family, by the
+   * live lookup when the store holds an L1 this instance doesn't
+   * (findExactL1), by a merge whose sources the store holds as parented and
    * this instance doesn't, or lacks (parentedMergeSources), and by an L1
    * whose chunk record the store no longer holds as it began
    * (chunkRecordChangedInStore). The store's queue of
@@ -4852,16 +4853,27 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       );
       entry.sourceRange = { first: ids[0]!, last: ids[ids.length - 1]! };
     }
-    // The store first: a summary whose write failed is held nowhere, so no
-    // chunk record or merge comes to name one the store lacks. Where the
-    // write landed and threw all the same, the next reader of the store's
-    // list takes it up (takeUpL1sOver).
-    this.writeHeldState(this.summariesStateId, () => this.store?.appendToStateJson(this.summariesStateId, entry));
     this.summaries.push(entry);
+    this.writeHeldState(this.summariesStateId, () => this.store?.appendToStateJson(this.summariesStateId, entry));
   }
 
   /**
-   * The persisted summary list, for callers that only read it (takeUpL1sOver,
+   * The L1 written for a chunk, by its joined source ids. Another instance
+   * sharing the store may have written it since this one loaded, perhaps
+   * with summaries above it that this one doesn't hold, so a miss here reads
+   * the store too. When the store has it, this instance reloads the store's
+   * summaries, as a compression that waited on another instance's does,
+   * keeping its kv-unified presentation in flight (#166). The L1 then comes
+   * with the summaries above it, repaired as the loader repairs them. The
+   * open's other steps, such as chunk-record migration, the chunk rebuild,
+   * the merge queue's sanitizing and the topology audit, don't run here.
+   * Adopting the L1 alone left its parent pointer naming a summary this
+   * instance didn't hold, which kv-unified's canonical forest refuses on
+   * every compile. `orNames`, for a chunk that lost messages, accepts the
+   * sources of one that names what is left (l1NamesWhatIsLeft).
+   */
+  /**
+   * The persisted summary list, for callers that only read it (findExactL1,
    * persistedCanonicalSummariesById), shared while the slot's head stays
    * where it was: one compression read the whole list several times
    * (11-20 s of main-thread time in 8 minutes on a 276k-message resident).
@@ -4891,55 +4903,59 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     return value;
   }
 
-  /**
-   * Take up the store's state where it holds an L1 over one of `ids`, a
-   * chunk's messages, that this instance doesn't: another instance sharing
-   * the store wrote it since this one loaded, or this one's own write of it
-   * threw after it landed. The L1 comes with the summaries above it, repaired
-   * as the loader repairs them, and this instance's kv-unified presentation
-   * in flight stays as it is (#166). The L1 alone would leave its parent
-   * pointer naming a summary this instance doesn't hold, which kv-unified's
-   * canonical forest refuses on every compile. The open's other steps, such
-   * as chunk-record migration, the chunk rebuild and the topology audit,
-   * don't run here.
-   */
-  private takeUpL1sOver(ids: readonly MessageId[], ctx: StrategyContext): void {
-    if (this.stillHeldAsStored(this.summariesStateId)) return;
+  private findExactL1(chunkIdKey: string, orNames?: (sourceIds: readonly MessageId[]) => boolean): SummaryEntry | undefined {
+    const find = (): SummaryEntry | undefined => this.heldExactL1(chunkIdKey) ??
+      (orNames && this.summaries.find((summary) => summary.level === 1 && orNames(summary.sourceIds)));
+    const held = find();
+    if (held) return held;
     const persisted = this.readPersistedSummariesShared();
-    if (!Array.isArray(persisted)) return;
-    const own = new Set<string>(ids);
-    if ((persisted as Array<SummaryEntry | null>).some((s) => s?.level === 1 && isIdList(s.sourceIds) &&
-      !this.summaryById(s.id) && s.sourceIds.some((id) => own.has(id)) && !this.namesRowThatLeft(s.sourceIds, ctx),
-    )) this.takeUpStoreState();
+    if (!Array.isArray(persisted)) return undefined;
+    const written = (persisted as Array<SummaryEntry | null>).some(
+      (summary) => summary?.level === 1 && isIdList(summary.sourceIds) &&
+        (summary.sourceIds.join(':') === chunkIdKey || orNames?.(summary.sourceIds)),
+    );
+    if (!written) return undefined;
+    this.takeUpStoreState();
+    return find();
   }
 
   /**
-   * The held L1 that is the summary of a chunk with `ids`: of the messages
-   * still in the store it names these, in this order, and no other. A message
-   * that was removed decides nothing, since the chunk and the L1 can have been
-   * read at different moments, and either can still name it. Of several (a
-   * superseded generation can name more), it is the one that names fewest
-   * removed messages.
+   * For a chunk that lost messages since it was cut, whether an L1 over some
+   * source ids is its summary: one over every message still in the store and
+   * otherwise only over messages of the chunk, in its order. An L1 is written
+   * over the messages left when its compression began (compressChunkOnce), and
+   * more can have gone since. Undefined for a chunk that lost none, whose L1
+   * names just its messages.
    */
-  private l1Of(ids: readonly MessageId[], store: MessageStoreView): SummaryEntry | undefined {
-    const key = ids.join(':');
-    let found: SummaryEntry | undefined;
-    for (const s of this.summaries) {
-      if (s.level !== 1 || !s.sourceIds.includes(ids[0]!) || (found && found.sourceIds.length <= s.sourceIds.length)) continue;
-      if (s.sourceIds.filter((id) => store.get(id) !== null).join(':') !== key) continue;
-      if (this.hostContext && this.namesRowThatLeft(s.sourceIds, this.hostContext)) continue;
-      found = s;
+  private l1NamesWhatIsLeft(chunk: Chunk, store: MessageStoreView): ((sourceIds: readonly MessageId[]) => boolean) | undefined {
+    const left = chunk.messages.filter((m) => store.get(m.id) !== null);
+    if (left.length === chunk.messages.length) return undefined;
+    return (sourceIds) => {
+      const names = new Set(sourceIds);
+      return names.size > 0 && left.every((m) => names.has(m.id)) &&
+        chunk.messages.filter((m) => names.has(m.id)).map((m) => m.id).join(':') === sourceIds.join(':');
+    };
+  }
+
+  /** First held L1 per joined source-id key, rebuilt only when the summary
+   *  list's entries change (the scan joined every L1's ids on every call). */
+  private _exactL1: { entries: readonly SummaryEntry[]; byKey: Map<string, SummaryEntry> } | null = null;
+  private heldExactL1(chunkIdKey: string): SummaryEntry | undefined {
+    const memo = this._exactL1;
+    const current = this.summaries;
+    let byKey: Map<string, SummaryEntry>;
+    if (memo && memo.entries.length === current.length && memo.entries.every((s, i) => s === current[i])) {
+      byKey = memo.byKey;
+    } else {
+      byKey = new Map();
+      for (const summary of current) {
+        if (summary.level !== 1) continue;
+        const key = summary.sourceIds.join(':');
+        if (!byKey.has(key)) byKey.set(key, summary);
+      }
+      this._exactL1 = { entries: [...current], byKey };
     }
-    return found;
-  }
-
-  /**
-   * Whether a row of an L1's sources left the window, for good or to be
-   * presented again. Such an L1 is let go of, and counts for no chunk where
-   * that failed or hasn't come yet. Never in legacy mode.
-   */
-  private namesRowThatLeft(sourceIds: readonly MessageId[], ctx: StrategyContext): boolean {
-    return this.rowsOutOfWindow(sourceIds, ctx).length > 0 || this.rowsMovedInWindow(sourceIds, ctx).length > 0;
+    return byKey.get(chunkIdKey);
   }
 
   /**
@@ -12627,97 +12643,87 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     // its record, queue place, failure runs and quarantine go by. A request is
     // written from `asked`, its messages the store still holds, and so is the
     // summary, as after a rebuild.
-    //
-    // Whether the chunk needs a summary is for the L1s the store holds to say,
-    // read against the messages still there at that moment: before the call,
-    // after a call it joined, and after its own, since another instance on the
-    // store can have written one meanwhile, over fewer messages or other
-    // boundaries. `settle` returns undefined where they leave the chunk open.
-    const chunkIdKey = this.chunkKey(chunk);
-    const stillThere = (): StoredMessage[] => chunk.messages.filter((m) => ctx.messageStore.get(m.id) !== null);
-    const left = stillThere();
+    const left = chunk.messages.filter((m) => ctx.messageStore.get(m.id) !== null);
     const asked: Chunk = left.length === chunk.messages.length ? chunk : { ...chunk, messages: left };
+    const chunkIdKey = this.chunkKey(chunk);
+    const exactL1 = (): SummaryEntry | undefined => this.findExactL1(chunkIdKey, this.l1NamesWhatIsLeft(chunk, ctx.messageStore));
     const markDone = (): void => {
       chunk.compressed = true;
       this._heldBackMemo = null; // an emptied chunk stands elsewhere once it's done
     };
-    const settle = (): 'done' | 'refused' | undefined => {
-      const ids = stillThere().map((m) => m.id);
-      if (ids.length === 0) return undefined;
-      this.takeUpL1sOver(ids, ctx);
+    const exactExisting = exactL1();
+    if (exactExisting) {
+      markDone();
+      chunk.summaryId = exactExisting.id;
+      this.markChunkRecordCompressed(chunk.recordId, exactExisting.id);
+      // The span is covered: its ladder progress and quarantine debt are paid
+      // off, as at a mint (the paid-off sweep judges by the persisted mark,
+      // which a store without chunk persistence doesn't keep).
+      await this.clearQuarantineForCompressedChunk(chunk, sourceBranch);
+      return;
+    }
 
-      // 1. ITS OWN → adopt, and heal the record.
-      const own = this.l1Of(ids, ctx.messageStore);
-      if (own) {
-        chunk.summaryId = own.id;
-        this.markChunkRecordCompressed(chunk.recordId, own.id);
-        markDone();
-        return 'done';
+    if (left.length === 0) {
+      // Nothing to ask: done with no summary, as a rebuild would leave the
+      // chunk out.
+      markDone();
+      await this.clearQuarantineForCompressedChunk(chunk, sourceBranch);
+      return;
+    }
+
+    const coveredByL1 = new Set<string>();
+    for (const s of this.summaries) {
+      if (s.level === 1 && Array.isArray(s.sourceIds)) {
+        for (const id of s.sourceIds) coveredByL1.add(id);
       }
+    }
 
-      const coveredByL1 = new Set<string>();
-      for (const s of this.summaries) {
-        if (s.level === 1 && Array.isArray(s.sourceIds)) {
-          for (const id of s.sourceIds) coveredByL1.add(id);
-        }
-      }
-      const overlapIds = ids.filter((id) => coveredByL1.has(id));
+    // 2. FULLY COVERED (non-exact) → drop rather than duplicate history
+    //    (bug 6.10, Tengro): boundaries shifted across a rebuild and every
+    //    message is already inside some L1. Marking compressed WITHOUT a
+    //    summaryId means the uncompressed-middle fallback skips these
+    //    messages — they render only via the covering L1s. Safe while
+    //    `recentStart` advances monotonically (a fully-covered OLD chunk
+    //    can't intersect the recent-exclusion window); if that assumption is
+    //    ever weakened, reinstate a raw fallback (chunk-level `coveredBy`)
+    //    rather than dropping. The chunk record (if any) is deliberately
+    //    left uncompressed as an operator breadcrumb (a compressed record
+    //    with no summary of its own is reset to raw on load). The span is
+    //    covered all the same, so its ladder progress and any quarantine
+    //    debt are paid off here, as adoption does: the paid-off sweep judges
+    //    by the persisted mark, which this path doesn't set.
+    if (left.every(m => coveredByL1.has(m.id))) {
+      this.diag.warn(
+        `[autobiographical] dedup guard: chunk ${chunk.recordId ?? `#${chunk.index}`} ` +
+        `is fully covered by existing L1s under different boundaries — dropped, not re-compressed.`,
+      );
+      markDone();
+      await this.clearQuarantineForCompressedChunk(chunk, sourceBranch);
+      return;
+    }
 
-      // 2. FULLY COVERED (non-exact) → drop rather than duplicate history
-      //    (bug 6.10, Tengro): boundaries shifted across a rebuild and every
-      //    message is already inside some L1. Marking compressed WITHOUT a
-      //    summaryId means the uncompressed-middle fallback skips these
-      //    messages — they render only via the covering L1s. Safe while
-      //    `recentStart` advances monotonically (a fully-covered OLD chunk
-      //    can't intersect the recent-exclusion window); if that assumption is
-      //    ever weakened, reinstate a raw fallback (chunk-level `coveredBy`)
-      //    rather than dropping. The chunk record (if any) is deliberately
-      //    left uncompressed as an operator breadcrumb (a compressed record
-      //    with no summary of its own is reset to raw on load).
-      if (overlapIds.length === ids.length) {
-        this.diag.warn(
-          `[autobiographical] dedup guard: chunk ${chunk.recordId ?? `#${chunk.index}`} ` +
-          `is fully covered by existing L1s under different boundaries — dropped, not re-compressed.`,
+    // 3. PARTIAL OVERLAP → refuse (strict; chunk persistence). With
+    //    close-then-compress there is NO legitimate way for a chunk to
+    //    partially overlap an existing L1's span. If it happens anyway
+    //    (bookkeeping bug, store surgery gone wrong), refuse to produce:
+    //    a warning in the log is strictly better than a duplicate memory
+    //    in an agent's head.
+    const overlapIds = left.filter(m => coveredByL1.has(m.id)).map(m => m.id);
+    if (overlapIds.length > 0) {
+      const key = chunk.recordId ?? chunkIdKey;
+      if (!this._overlapBlocked.has(key)) {
+        this._overlapBlocked.add(key);
+        this.diag.error(
+          `[autobiographical] OVERLAP GUARD: refusing to compress chunk ` +
+          `${chunk.recordId ?? `#${chunk.index}`} — ${overlapIds.length}/${left.length} ` +
+          `of its messages are already covered by existing L1 summaries ` +
+          `(first: ${overlapIds[0]}). Duplicate-memory formation blocked; ` +
+          `investigate before resuming this span.`,
         );
-        markDone();
-        return 'done';
       }
-
-      // 3. PARTIAL OVERLAP → refuse (strict; chunk persistence). With
-      //    close-then-compress there is NO legitimate way for a chunk to
-      //    partially overlap an existing L1's span. If it happens anyway
-      //    (bookkeeping bug, store surgery gone wrong), refuse to produce:
-      //    a warning in the log is strictly better than a duplicate memory
-      //    in an agent's head.
-      if (overlapIds.length > 0) {
-        const key = chunk.recordId ?? chunkIdKey;
-        if (!this._overlapBlocked.has(key)) {
-          this._overlapBlocked.add(key);
-          this.diag.error(
-            `[autobiographical] OVERLAP GUARD: refusing to compress chunk ` +
-            `${chunk.recordId ?? `#${chunk.index}`} — ${overlapIds.length}/${ids.length} ` +
-            `of its messages are already covered by existing L1 summaries ` +
-            `(first: ${overlapIds[0]}). Duplicate-memory formation blocked; ` +
-            `investigate before resuming this span.`,
-          );
-        }
-        // Refused on every attempt while the overlap stands, so no retry fills
-        // the span meanwhile: the merges beside it stop waiting.
-        onRequestStopped?.();
-        return 'refused';
-      }
-      return undefined;
-    };
-    // With nothing left there is nothing to ask: done with no summary, as a
-    // rebuild would leave the chunk out.
-    if (left.length === 0) markDone();
-    const settled = left.length === 0 ? 'done' : settle();
-    if (settled) {
-      // A chunk that's done is covered: its ladder progress and quarantine
-      // debt are paid off, as at a mint (the paid-off sweep judges by the
-      // persisted mark, which a store without chunk persistence doesn't keep,
-      // and which the covered drop doesn't set).
-      if (settled === 'done') await this.clearQuarantineForCompressedChunk(chunk, sourceBranch);
+      // Refused on every attempt while the overlap stands, so no retry fills
+      // the span meanwhile: the merges beside it stop waiting.
+      onRequestStopped?.();
       return;
     }
 
@@ -12754,9 +12760,9 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         ...(this.chunkIsWitnessed(asked) ? { witnessed: true } : {}),
       };
       this.pushSummary(stub);
+      markDone();
       chunk.summaryId = stub.id;
       this.markChunkRecordCompressed(chunk.recordId, stub.id);
-      markDone();
       this._compressionCount++;
       // The span is covered, so its progress and quarantine debt are paid
       // off. A stub made no call, so it is no landing (noteCompressionLanded).
@@ -13513,10 +13519,15 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       // record's change says nothing here). The rows are let go of, with
       // what covers them, and nothing is adopted.
       if (this.takeUpSpanLetGoElsewhere(chunk, undefined, ctx, spanOrdinals, 'not adopting the L1 of the compression it waited on', 'while it waited')) return;
-      // The producer has paid off the span's progress and quarantine debt in
-      // the slots both share (the in-flight key says so).
-      if (settle()) return;
-      if (this.durableQuarantineFor(this.compressionRefusalQuarantine, quarantineRecord)) {
+      const coalescedSummary = exactL1();
+      if (coalescedSummary) {
+        // The producer shares this namespace (the in-flight key says so), and
+        // its success path has already marked the chunk record and paid off
+        // the span's progress and quarantine debt in the shared slots.
+        markDone();
+        chunk.summaryId = coalescedSummary.id;
+        return;
+      } else if (this.durableQuarantineFor(this.compressionRefusalQuarantine, quarantineRecord)) {
         // The reload took up the ledger, where the call's family is now
         // quarantined, by the exhaustion of the call this one joined or by a
         // record it found: the gate would skip this request at its next
@@ -15376,11 +15387,13 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       // changed while the LLM call was in flight (persisted-state reload,
       // or any future concurrent producer). Discarding a paid-for result
       // is cheaper than storing a duplicate L1 over the same messages.
-      const settledMeanwhile = settle();
-      if (settledMeanwhile) {
+      const postExisting = exactL1();
+      if (postExisting) {
+        markDone();
+        chunk.summaryId = postExisting.id;
         // Adoption covers the span just as a fresh summary does — pay off
         // any quarantine debt (see the success path below).
-        if (settledMeanwhile === 'done') await this.clearQuarantineForCompressedChunk(chunk, sourceBranch);
+        await this.clearQuarantineForCompressedChunk(chunk, sourceBranch);
         return;
       }
 
@@ -15448,10 +15461,9 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         );
       }
       this.pushSummary(entry);
-      if (successfulTrace) successfulTrace.persisted = true;
+      markDone();
       chunk.summaryId = entry.id;
       this.markChunkRecordCompressed(chunk.recordId, entry.id);
-      markDone();
       if (extraction.recoveredWholeWrapper) {
         logCompressionCall({
           event: 'compression:literal-thinking-wrapper-recovered',
@@ -15470,6 +15482,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       // klaxon must go quiet the moment the span is actually covered, or
       // stale records alarm forever and bury the real alarms.
       await this.clearQuarantineForCompressedChunk(chunk, sourceBranch);
+      if (successfulTrace) successfulTrace.persisted = true;
       if (successfulTrace?.expandedParentId) {
         logCompressionCall({
           event: 'compression:curve-succeeded',
@@ -15842,7 +15855,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    * listing first: the chunk may have lost messages with no rebuild since,
    * and the summaries on both sides of one merge only where the listing no
    * longer holds it. Every write of the chunk's is done by then, so a listing
-   * that can't be read leaves none of them undone.
+   * that can't be read leaves none of them undone. checkMergeThreshold itself
+   * also runs as a store loads, where such a listing mustn't fail the open.
    */
   private checkMergesAfterChunk(ctx: StrategyContext): void {
     this.refreshStoreOrder(ctx.messageStore.getAll());
@@ -17450,7 +17464,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    * selection can fold now, and has no message an L1 in memory already
    * covers: its L1 shrinks the context on either path. An L1 only the store
    * holds isn't in memory, so its chunk counts too: when tick starts on the
-   * chunk it adopts such an L1 that matches the chunk exactly (takeUpL1sOver
+   * chunk it adopts such an L1 that matches the chunk exactly (findExactL1
    * reads the store), and compresses the chunk otherwise, and either way the
    * selector gets an L1 to fold through. A chunk with a covered message counts only on the
    * hierarchical path, when an L1 matches it exactly (in memory, or only in
@@ -17649,16 +17663,16 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     if (this.compressionQueue.length === 0 || this.speculativeCapHolds()) return mergeCounts;
     const adoptionShrinks = path === 'hierarchical' && this.chunkPersistenceEnabled;
     const coveredByL1 = new Set<string>();
-    const exactL1 = new Set<string>();
+    const exactL1 = new Map<string, readonly MessageId[]>();
     for (const summary of this.summaries) {
       if (summary.level !== 1 || !Array.isArray(summary.sourceIds)) continue;
       for (const id of summary.sourceIds) coveredByL1.add(id);
-      exactL1.add(summary.sourceIds.join(':'));
+      exactL1.set(summary.sourceIds.join(':'), summary.sourceIds);
     }
-    // tick adopts an exact L1 the store holds too (takeUpL1sOver).
+    // tick adopts an exact L1 the store holds too (findExactL1).
     const persisted = this.store?.getStateJson(this.summariesStateId);
     for (const summary of Array.isArray(persisted) ? (persisted as SummaryEntry[]) : []) {
-      if (summary?.level === 1 && isIdList(summary.sourceIds)) exactL1.add(summary.sourceIds.join(':'));
+      if (summary?.level === 1 && isIdList(summary.sourceIds)) exactL1.set(summary.sourceIds.join(':'), summary.sourceIds);
     }
     // Until the host has declared its tools, tick defers a chunk it would
     // call the model for when its request carries tool blocks, or every such
@@ -17675,7 +17689,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     for (const index of this.compressionQueue) {
       const chunk = this.chunks[index];
       if (chunk === undefined || chunk.compressed || this.chunkHasHeldMessage(chunk, held)) continue;
-      const adoptable = exactL1.has(this.chunkKey(chunk));
+      const namesLeft = this.l1NamesWhatIsLeft(chunk, store);
+      const adoptable = exactL1.has(this.chunkKey(chunk)) || (namesLeft !== undefined && [...exactL1.values()].some(namesLeft));
       if (chunk.messages.some((m) => coveredByL1.has(m.id))) {
         if (adoptionShrinks && adoptable && !foldsNothing(chunk) && countsL1) return true;
         continue;
@@ -22982,8 +22997,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     endIndex: number,
     messages: StoredMessage[],
     tokens: number,
-    existingCompressed: Map<string, Chunk>,
-    store: MessageStoreView,
+    existingCompressed: Map<string, Chunk>
   ): Chunk {
     const chunk: Chunk = {
       index,
@@ -23016,7 +23030,9 @@ export class AutobiographicalStrategy implements ResettableStrategy {
 
     // In hierarchical mode, also check if a summary exists for this chunk
     if (this.config.hierarchical && !chunk.compressed) {
-      const summary = this.l1Of(chunk.messages.map((m) => m.id), store);
+      const summary = this.summaries.find(
+        s => s.level === 1 && s.sourceIds.join(':') === key
+      );
       if (summary) {
         chunk.compressed = true;
         chunk.summaryId = summary.id;

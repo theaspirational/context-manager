@@ -177,13 +177,7 @@ class TestableStrategy extends AutobiographicalStrategy {
   }
 
   exactL1(ids: string[]): SummaryEntry | undefined {
-    const own = this as unknown as {
-      hostContext: StrategyContext;
-      takeUpL1sOver(ids: string[], ctx: StrategyContext): void;
-      l1Of(ids: string[], store: StrategyContext['messageStore']): SummaryEntry | undefined;
-    };
-    own.takeUpL1sOver(ids, own.hostContext);
-    return own.l1Of(ids, own.hostContext.messageStore);
+    return (this as unknown as { findExactL1(key: string): SummaryEntry | undefined }).findExactL1(ids.join(':'));
   }
 
   reloadPersisted(): void { this.loadPersistedState(); }

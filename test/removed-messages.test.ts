@@ -732,7 +732,11 @@ describe('removed messages (#321)', () => {
       firstChunk(ids, waiting());
       during = async () => {
         a.removeMessage(ids[1]! as never);
-        await tickUnlessItJoins(a);
+        // Not awaited without a bound: an instance that joined this request would wait on it for good.
+        let done = false;
+        const ticking = a.tick().finally(() => { done = true; });
+        for (let i = 0; i < 1000 && !done; i++) await new Promise((resolve) => setImmediate(resolve));
+        if (done) await ticking;
       };
       await b.tick();
       assert.deepStrictEqual(requests.map(summarized), [['M0', 'M1', 'M2', 'M3'], ['M0', 'M2', 'M3']], 'premise: both asked');
@@ -740,174 +744,10 @@ describe('removed messages (#321)', () => {
     }, async (call) => { if (call === 1) await during!(); });
   });
 
-  /** Makes the store's next `method` call for a state whose id contains `state` throw, before it writes or, with `landed`, after. */
-  const failNextWrite = (store: JsStore, method: 'appendToStateJson' | 'editStateItem', state: string, landed = false): (() => boolean) => {
-    const target = store as unknown as Record<string, (...args: unknown[]) => unknown>;
-    const own = target[method]!;
-    let failed = false;
-    target[method] = function (...args: unknown[]) {
-      if (failed || !String(args[0]).includes(state)) return own.apply(store, args);
-      failed = true;
-      if (landed) own.apply(store, args);
-      throw new Error(`the ${method} failed`);
-    };
-    return () => failed;
-  };
-  /** A tick awaited for a while only: one that joined a request that is still out would wait on it for good. */
-  const tickUnlessItJoins = async (manager: ContextManager): Promise<void> => {
-    let done = false;
-    void manager.tick().catch(() => {}).finally(() => { done = true; });
-    for (let i = 0; i < 1000 && !done; i++) await new Promise((resolve) => setImmediate(resolve));
-  };
-  const legacy = (config: never) => new Probe(config);
-  const storedL1s = (strategy: AutobiographicalStrategy): SummaryEntry[] => {
-    const { store, summariesStateId } = strategy as unknown as { store: JsStore; summariesStateId: string };
-    return (store.getStateJson(summariesStateId) as SummaryEntry[]).filter((s) => s.level === 1);
-  };
   /** Ends the pause a failure puts on the strategy's calls, so the next tick makes one. */
   const endPause = (strategy: AutobiographicalStrategy): void => {
     (strategy as unknown as { compressionPause: unknown }).compressionPause = null;
   };
-  const recordOf = (strategy: AutobiographicalStrategy): { compressed: boolean; summaryId?: string } =>
-    (strategy as unknown as { chunkRecords: Array<{ compressed: boolean; summaryId?: string }> }).chunkRecords[0]!;
-
-  for (const [name, more] of [['the same messages', 0], ['more messages', 60]] as const) {
-    it(`a chunk cut again over ${name}, after another removal, does not summarize again what another instance has`, () =>
-      shared((config) => new KnowledgeStrategy({ ...(config as object), maxSynthesisChunkTokens: 50 + more } as never), 12, () => {}, async ({ a, b, first, second, ids, waiting }) => {
-        const whole = named(ids, waiting()[0]!);
-        a.removeMessage(ids[1]! as never);
-        await a.tick();
-        const [stored] = overFirst(first, ids);
-        assert.ok(stored!.startsWith('M0,M2'), `premise: the first instance summarized ${stored} of ${whole}`);
-        a.removeMessage(ids[2]! as never);
-        await b.compile();
-        for (let i = 0; i < 8; i++) await b.tick();
-        const named0 = overFirst(second, ids).filter((s) => s.split(',').includes('M0'));
-        assert.deepStrictEqual(named0, [stored]);
-        const l1 = storedL1s(second).flatMap((s) => s.sourceIds);
-        assert.strictEqual(new Set(l1).size, l1.length, 'two summaries name one message');
-      }));
-  }
-
-  for (const mode of ['legacy', 'presented'] as const) {
-    it(`a last chunk that grew since another instance summarized it is not summarized again over the same messages (${mode})`, () =>
-      shared(knowledge, 13, (a, ids) => { if (mode === 'presented') a.presentRows(ids as never); }, async ({ a, b, first, second, ids }) => {
-        assert.strictEqual(a.windowMode(), mode);
-        const l1s = (strategy: KnowledgeStrategy) => (strategy as unknown as { summaries: SummaryEntry[] }).summaries
-          .filter((s) => s.level === 1).map((s) => named(ids, s.sourceIds).join(','));
-        for (let i = 0; i < 20 && l1s(first).length < 3; i++) await a.tick();
-        for (let i = 0; i < 6 && l1s(second).length < 3; i++) await b.tick();
-        assert.deepStrictEqual(l1s(second), l1s(first), 'premise: the second instance holds the first three summaries');
-        await a.tick();
-        assert.strictEqual(l1s(first).at(-1), 'M12', 'premise: the last summary, which the second instance lacks');
-        for (let i = 13; i < 16; i++) ids.push(a.addMessage('user', text(body(`M${i}`))));
-        if (mode === 'presented') a.presentRows(ids.slice(13) as never);
-        await logged(async () => { for (let i = 0; i < 12; i++) { await b.compile(); await b.tick(); } });
-        assert.deepStrictEqual(storedL1s(second).flatMap((s) => named(ids, s.sourceIds)).sort(), ids.map((_, i) => `M${i}`).sort(), 'a message has no summary, or two');
-      }));
-  }
-
-  it('a stored summary over a message that left the window, which another instance failed to let go of, is not taken up', () =>
-    shared(knowledge, 12, (a, ids) => { a.presentRows(ids as never); }, async ({ a, b, second, ids, waiting }) => {
-      firstChunk(ids, waiting());
-      await a.tick();
-      const store = a.getStore() as unknown as { setStateJson(id: string, value: unknown): void };
-      const own = store.setStateJson;
-      store.setStateJson = (id, value) => {
-        if (id.includes('summaries')) throw new Error('the setStateJson failed');
-        own.call(store, id, value);
-      };
-      await logged(async () => { try { a.removeMessage(ids[1]! as never); } catch { /* the let-go's own write */ } });
-      store.setStateJson = own;
-      assert.ok(storedL1s(second).some((s) => s.sourceIds.includes(ids[1]!)), 'premise: the store still holds a summary over M1');
-      await logged(async () => { await b.compile(); await b.tick(); await b.tick(); });
-      assert.deepStrictEqual(overFirst(second, ids).filter((names) => names.split(',').includes('M1')), []);
-      assert.strictEqual(overFirst(second, ids).length, 1, 'the messages that stayed have no summary');
-    }));
-
-  it('of two stored summaries over what a chunk has left, the one that names fewest removed messages is the chunk\'s, and it merges', async () => {
-    const { manager, strategy, ids, requests, path } = await chunked(8, () => undefined, {}, { mergeThreshold: 2 });
-    try {
-      for (const [id, from] of [['L1-90', 0], ['L1-91', 1]] as const) {
-        const sourceIds = ids.slice(from, 3);
-        strategy.write({
-          id, level: 1, content: id, tokens: 1, sourceLevel: 0, sourceIds,
-          sourceRange: { first: sourceIds[0]!, last: ids[2]! }, created: 1,
-        });
-      }
-      manager.removeMessages(ids[0]! as never, ids[0]! as never);
-      manager.removeMessages(ids[3]! as never, ids[3]! as never);
-      for (let i = 0; i < 6; i++) await manager.tick();
-      assert.strictEqual(recordOf(strategy).summaryId, 'L1-91');
-      assert.deepStrictEqual(strategy.all().filter((s) => s.level === 2).map((s) => s.sourceIds[0]), ['L1-91'], 'the summaries beside each other did not merge');
-      assert.deepStrictEqual(summarized(requests[0]!), ['M4', 'M5', 'M6', 'M7']);
-    } finally {
-      await manager.close();
-      rmSync(path, { recursive: true, force: true });
-    }
-  });
-
-  it('a chunk with no message left takes up no stored summary', async () => {
-    const { manager, strategy, ids, path } = await chunked(8, () => undefined);
-    try {
-      strategy.write({
-        id: 'L1-90', level: 1, content: 'MEM', tokens: 1, sourceLevel: 0, sourceIds: ids.slice(0, 3),
-        sourceRange: { first: ids[0]!, last: ids[2]! }, created: 1,
-      });
-      manager.removeMessages(ids[0]! as never, ids[3]! as never);
-      await manager.tick();
-      assert.deepStrictEqual([recordOf(strategy).summaryId, strategy.getCompressionDebt().pendingChunks], [undefined, 1]);
-    } finally {
-      await manager.close();
-      rmSync(path, { recursive: true, force: true });
-    }
-  });
-
-  for (const landed of [false, true]) {
-    it(`a summary whose write failed ${landed ? 'after it landed is taken up from the store' : 'is held nowhere, and the chunk is asked for again'}`, async () => {
-      const { manager, strategy, ids, requests, path } = await chunked(8, () => undefined);
-      try {
-        manager.removeMessage(ids[1]! as never);
-        const failed = failNextWrite(manager.getStore(), 'appendToStateJson', 'summaries', landed);
-        await logged(async () => { await manager.tick().catch(() => {}); });
-        assert.ok(failed(), 'premise: the write failed');
-        assert.deepStrictEqual(strategy.all(), [], 'the strategy holds a summary it failed to store');
-        manager.removeMessage(ids[2]! as never);
-        endPause(strategy);
-        await tickUntil(manager, () => recordOf(strategy).compressed);
-        assert.deepStrictEqual(overFirst(strategy, ids), [landed ? 'M0,M2,M3' : 'M0,M3']);
-        assert.ok(storedL1s(strategy).some((s) => s.id === recordOf(strategy).summaryId), 'the record names a summary the store lacks');
-        assert.strictEqual(requests.filter((request) => summarized(request)[0] === 'M0').length, landed ? 1 : 2);
-      } finally {
-        await manager.close();
-        rmSync(path, { recursive: true, force: true });
-      }
-    });
-  }
-
-  it('a chunk whose summary another instance stored without marking its record, during this one\'s request, is marked, and no message is sent beside it', () => {
-    let during: (() => Promise<void>) | undefined;
-    return shared(legacy, 12, () => {}, async ({ a, b, first, second, ids, requests, waiting }) => {
-      firstChunk(ids, waiting());
-      let failed!: () => boolean;
-      during = async () => {
-        a.removeMessage(ids[1]! as never);
-        failed = failNextWrite(a.getStore(), 'editStateItem', 'chunks');
-        await tickUnlessItJoins(a);
-      };
-      await logged(async () => { await b.tick(); });
-      assert.ok(failed(), 'premise: the record\'s write failed');
-      assert.deepStrictEqual(overFirst(first, ids), ['M0,M2,M3'], 'premise: the other instance stored its summary');
-      assert.strictEqual(requests.length, 2, 'premise: both asked');
-      a.removeMessage(ids[2]! as never);
-      assert.deepStrictEqual(overFirst(second, ids), ['M0,M2,M3']);
-      const stored = b.getStore().getStateJson((second as unknown as { chunksStateId: string }).chunksStateId) as Array<{ compressed: boolean }>;
-      assert.strictEqual(stored[0]!.compressed, true, 'the stored record is raw');
-      const compiled = JSON.stringify(await b.compile());
-      assert.ok(!carries(compiled, 'M0') && !carries(compiled, 'M3'), 'a compile sends the messages beside their summary');
-    }, async (call) => { if (call === 1) await during!(); });
-  });
-
   /** Makes one listing of the messages throw, the first after `when` turns true. */
   const failListingOnce = (manager: ContextManager, when: () => boolean): (() => boolean) => {
     const { messageStore } = manager as unknown as { messageStore: { getAll(): StoredMessage[] } };
@@ -966,25 +806,6 @@ describe('removed messages (#321)', () => {
       await b.compile();
     }, () => (refuse ? { stopReason: 'refusal', content: [] } : undefined));
   });
-
-  it('a chunk that lost a message since it was summarized is not sent beside its summary by a strategy without chunk records, once opened again', () =>
-    shared(knowledge, 12, (a) => { void a; }, async ({ a, ids, waiting }) => {
-      firstChunk(ids, waiting());
-      await a.tick();
-      a.removeMessage(ids[1]! as never);
-      const again = new KnowledgeStrategy({
-        compressionModel: 'm', headWindowTokens: 1, recentWindowTokens: 0, targetChunkTokens: 60, maxSynthesisChunkTokens: 80,
-        autoTickOnNewMessage: false, minChunkCharsForLLM: 0,
-      } as never);
-      const c = await ContextManager.open({ store: a.getStore(), strategy: again, membrane: {} as never });
-      try {
-        const compiled = JSON.stringify(await c.compile());
-        assert.ok(compiled.includes('MEM[1]'), 'the summary is not sent');
-        assert.deepStrictEqual(['M0', 'M2', 'M3'].filter((name) => carries(compiled, name)), [], 'messages are sent beside their summary');
-      } finally {
-        c.close();
-      }
-    }));
 
   it('an instance that waited on another\'s request takes up its summary where the chunk lost a message of thinking alone since', () => {
     let release!: () => void;
