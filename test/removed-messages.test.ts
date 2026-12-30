@@ -793,6 +793,65 @@ describe('removed messages (#321)', () => {
     });
   }
 
+  /** Makes one listing of the messages throw, the first after `when` turns true. */
+  const failListingOnce = (manager: ContextManager, when: () => boolean): (() => boolean) => {
+    const { messageStore } = manager as unknown as { messageStore: { getAll(): StoredMessage[] } };
+    const own = messageStore.getAll;
+    let failed = false;
+    messageStore.getAll = () => {
+      if (!failed && when()) { failed = true; throw new Error('the listing failed'); }
+      return own.call(messageStore);
+    };
+    return () => failed;
+  };
+
+  it('a listing that fails once the summary is written leaves its receipt right, and the merge beside it is found', async () => {
+    const logPath = `${freshPath()}.log`;
+    const before = process.env.CONTEXT_MANAGER_COMPRESSION_LOG;
+    process.env.CONTEXT_MANAGER_COMPRESSION_LOG = logPath;
+    const { manager, strategy, ids, path } = await chunked(8, () => undefined, {}, { mergeThreshold: 2 });
+    try {
+      await manager.tick();
+      manager.removeMessage(ids[4]! as never);
+      const failed = failListingOnce(manager, () => strategy.all().length === 2);
+      await logged(async () => { await manager.tick().catch(() => {}); });
+      assert.ok(failed(), 'premise: a listing failed after the second summary was written');
+      endPause(strategy);
+      for (let i = 0; i < 3; i++) await manager.tick();
+      assert.deepStrictEqual(strategy.all().map((s) => s.level === 1 ? named(ids, s.sourceIds).join(',') : `L${s.level}`), ['M0,M1,M2,M3', 'M5,M6,M7', 'L2']);
+      const attempts = readFileSync(logPath, 'utf8').trim().split('\n')
+        .map((line) => JSON.parse(line) as { event?: string; operation?: string; metadata?: { persisted?: boolean } })
+        .filter((line) => line.event === 'compression:attempt' && line.operation === 'compress_l1');
+      assert.deepStrictEqual(attempts.map((line) => line.metadata!.persisted), [true, true]);
+    } finally {
+      if (before === undefined) delete process.env.CONTEXT_MANAGER_COMPRESSION_LOG;
+      else process.env.CONTEXT_MANAGER_COMPRESSION_LOG = before;
+      await manager.close();
+      rmSync(path, { recursive: true, force: true });
+      rmSync(logPath, { force: true });
+    }
+  });
+
+  it('a listing that fails once a refused chunk is summarized under a new prompt leaves no quarantine behind', () => {
+    let refuse = true;
+    return shared(knowledge, 12, () => {}, async ({ a, b, first, second, ids, waiting }) => {
+      firstChunk(ids, waiting());
+      const all = () => (first as unknown as { summaries: SummaryEntry[] }).summaries;
+      await logged(async () => { await a.tick(); });
+      assert.strictEqual(first.getCompressionQuarantineStatus().count, 1, 'premise: the chunk was refused');
+      refuse = false;
+      await a.compile();
+      a.setSystemPrompt('another prompt');
+      a.removeMessage(ids[1]! as never);
+      const failed = failListingOnce(a, () => all().some((s) => s.sourceIds.includes(ids[0]!)));
+      await logged(async () => { for (let i = 0; i < 12 && !failed(); i++) await a.tick().catch(() => {}); });
+      assert.ok(failed(), 'premise: a listing failed after the summary was written');
+      assert.deepStrictEqual(overFirst(first, ids), ['M0,M2,M3']);
+      assert.strictEqual(second.getCompressionQuarantineStatus().count, 0, 'the store still holds the quarantine');
+      await b.compile();
+    }, () => (refuse ? { stopReason: 'refusal', content: [] } : undefined));
+  });
+
   it('an instance that waited on another\'s request takes up its summary where the chunk lost a message of thinking alone since', () => {
     let release!: () => void;
     const gate = new Promise<void>((resolve) => { release = resolve; });

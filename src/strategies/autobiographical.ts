@@ -10401,7 +10401,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         // is in memory before the write that failed.
         if (this.isCompressionBranchCurrent(sourceBranch)) {
           try {
-            this.checkMergeThreshold();
+            this.checkMergesAfterChunk(ctx);
           } catch (discoveryError) {
             this.diag.warn(`[autobiographical] merge discovery after a failed compression attempt failed (the attempt's error stands): ${describeCompressionFailure(discoveryError)}`);
           }
@@ -10483,7 +10483,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
           if (!superseded) this.toolsDeferredChunks.add(key);
           this.requeuePendingChunk(key, queueIndex, superseded);
         }
-        this.checkMergeThreshold();
+        this.checkMergesAfterChunk(ctx);
       }
       // Attempts, including fresh refusals, still consume the tick. Existing
       // overrides that omit the optional notification keep that behavior.
@@ -12645,14 +12645,9 @@ export class AutobiographicalStrategy implements ResettableStrategy {
           chunk.messages.filter((m) => names.has(m.id)).map((m) => m.id).join(':') === sourceIds.join(':');
       });
     };
-    /**
-     * Marks the chunk done, after its record, since the listing can throw.
-     * The merges beside one that lost messages then read a listing without them.
-     */
     const markDone = (): void => {
       chunk.compressed = true;
       this._heldBackMemo = null; // an emptied chunk stands elsewhere once it's done
-      if (asked !== chunk) this.refreshStoreOrder(ctx.messageStore.getAll());
     };
     const exactExisting = exactL1();
     if (exactExisting) {
@@ -12788,7 +12783,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       // the clear above waited leaves the merge check to the strategy that
       // holds the branch now.
       if (!this.isCompressionBranchCurrent(sourceBranch)) return;
-      this.checkMergeThreshold();
+      this.checkMergesAfterChunk(ctx);
       return;
     }
 
@@ -15464,6 +15459,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         );
       }
       this.pushSummary(entry);
+      if (successfulTrace) successfulTrace.persisted = true;
       chunk.summaryId = entry.id;
       this.markChunkRecordCompressed(chunk.recordId, entry.id);
       markDone();
@@ -15485,7 +15481,6 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       // klaxon must go quiet the moment the span is actually covered, or
       // stale records alarm forever and bury the real alarms.
       await this.clearQuarantineForCompressedChunk(chunk, sourceBranch);
-      if (successfulTrace) successfulTrace.persisted = true;
       if (successfulTrace?.expandedParentId) {
         logCompressionCall({
           event: 'compression:curve-succeeded',
@@ -15498,7 +15493,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       // the clear above waited leaves the merge check to the strategy that
       // holds the branch now.
       if (!this.isCompressionBranchCurrent(sourceBranch)) return;
-      this.checkMergeThreshold();
+      this.checkMergesAfterChunk(ctx);
     } catch (error) {
       if (error instanceof Error && error.name === 'CompressionBranchDiscard') {
         // The chunk waits at the head to be asked without the row, unless a rebuild since has replaced it.
@@ -15851,6 +15846,18 @@ export class AutobiographicalStrategy implements ResettableStrategy {
 
   protected get mergePicksWaiting(): boolean {
     return this.mergePicksDeferred || (this.landsAsPlanned() && (this.compressionQueue.length > 0 || this.mergeQueue.length > 0));
+  }
+
+  /**
+   * The merge check once a chunk's compression has ended. It reads the
+   * listing first: the chunk may have lost messages with no rebuild since,
+   * and the summaries on both sides of one merge only where the listing no
+   * longer holds it. Every write of the chunk's is done by then, so a listing
+   * that can't be read leaves none of them undone.
+   */
+  private checkMergesAfterChunk(ctx: StrategyContext): void {
+    this.refreshStoreOrder(ctx.messageStore.getAll());
+    this.checkMergeThreshold();
   }
 
   protected checkMergeThreshold(): void {
