@@ -19,18 +19,6 @@
   - A request already handed to membrane goes out with the messages it was
     built with: during the host's `beforeRequest` hook, which membrane awaits
     before it sends, and when membrane sends it again, as after a rate limit.
-- Whether a chunk already has a summary is read from the summaries the store
-  holds, by the messages still there. Two strategy instances on one store that
-  chunked the same messages differently, as after a removal between them, no
-  longer write two summaries over one message. An instance whose chunk another's
-  summary covers only in part leaves the chunk raw, with the overlap error in
-  the log, as it did where it knew that summary.
-- A summary whose write to the store fails is no longer held in memory, where
-  its chunk could be marked as summarized by it. The chunk is asked for again.
-- With `KnowledgeStrategy`, the messages of a chunk that lost one after it was
-  summarized are no longer sent raw beside the summary by the next compiles,
-  and an open under `topologyPolicy: 'reject'` no longer refuses a store for a
-  merged summary over such a chunk.
 - A compile in the hierarchical strategy, and the label of a combined recall
   pair, place a summary whose first message was removed at its first message
   still in the store. Where the host never calls `presentRows`, such a summary
