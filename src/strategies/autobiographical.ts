@@ -3953,9 +3953,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    * Whether the strategy goes by the messages that are left once some leave
    * the store or the view (#321): a request is checked for messages that left
    * before it is sent, a summary names only its chunk's messages still there,
-   * a queued merge that lost a message at a source's end is dropped without an
-   * alarm, a compile places a summary that lost its first message at the first
-   * one left, and the head window's start is found again.
+   * a compile places a summary that lost its first message at the first one
+   * left, and the head window's start is found again.
    *
    * Only for a strategy whose chunks have records. Without them the chunks
    * are cut anew at every rebuild and open, and a summary is a chunk's only
@@ -8510,32 +8509,6 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     return problem !== null;
   }
 
-  /**
-   * Whether removals alone keep a group from merging: a source's range ends at
-   * a message of its own that is gone, and what is left of the sources still
-   * stands in one unbroken run, each in its place. The group is then as whole
-   * as when it was queued, so refusing it is no sign of crossed ownership.
-   */
-  private onlyLostEnds(sources: readonly SummaryEntry[]): boolean {
-    if (!this.followsRemovals) return false;
-    let lost = false;
-    let last: number | undefined;
-    for (const source of sources) {
-      const rows = this.leafRowsOf([source]);
-      for (const end of [source.sourceRange?.first, source.sourceRange?.last]) {
-        if (end === undefined || !rows.includes(end)) return false;
-        lost ||= !this._storeOrder.has(end);
-      }
-      for (const id of rows) {
-        const at = this._storeOrder.get(id);
-        if (at === undefined) continue;
-        if (last !== undefined && at !== last + 1) return false;
-        last = at;
-      }
-    }
-    return lost;
-  }
-
   /** The merge never lands: the group stays unmerged, the entry moves
    *  into the durable merge quarantine. A geometry refusal is critical;
    *  an unverifiable lineage alone is not.
@@ -11545,8 +11518,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     topologyViolations: number | null;
     /** Merge groups standing in the merge quarantine because merging them would have minted
      *  a crossed node: records whose every source is still present and unmerged.
-     *  A carry is not a merge, and a merge that only lost a message at a source's end to
-     *  a removal leaves no record (onlyLostEnds). Each holds `critical` until an operator clears it,
+     *  A carry is not a merge. Each holds `critical` until an operator clears it,
      *  its group queues as a valid merge, or a source is merged or gone. */
     topologyRefusals: number | null;
   } {
@@ -16358,14 +16330,6 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         return false;
       }
       const problem = this.liveMergeProblem(targetLevel, sources, lineage);
-      if (problem?.outcome === 'topology_violation' && this.onlyLostEnds(sources)) {
-        // Stale work, not crossed ownership: the merge check, which leaves
-        // such a source out and records nothing, would no longer offer it.
-        logDiscardReason = 'source_end_removed';
-        this.diag.warn(`executeMerge: the first or last message of a source of the L${targetLevel} merge left the store or the view (${problem.reason}); ${outcome}`);
-        if (this.discardQueuedMerge(targetLevel, sourceIds) !== false) this.checkMergeThreshold();
-        return false;
-      }
       if (problem) {
         logDiscardReason = problem.outcome;
         this.refuseCrossedMerge(targetLevel, sourceIds, problem.reason, problem.outcome);

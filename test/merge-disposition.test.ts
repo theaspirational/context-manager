@@ -135,9 +135,9 @@ for (const removed of ['interior', 'endpoint'] as const) {
     } else {
       assert.equal(parent, undefined);
       assert.equal(strategy.getSummary(second!.id)?.mergedInto, undefined);
-      // Dropped with no record: a removal, not crossed ownership (#510).
-      assert.equal(strategy.mergeQueueView().some((m) => m.sourceIds[0] === first!.id), false, 'the pair left the queue');
-      assert.equal(strategy.getMergeQuarantineStatus().count, 0);
+      const record = strategy.getMergeQuarantineStatus().records.find((r) => r.sourceIds[0] === first!.id);
+      assert.equal(record?.lastOutcome, 'topology_violation');
+      assert.equal(record?.attempts, 0, 'unplaceable pair refused before a provider attempt');
     }
   });
 }

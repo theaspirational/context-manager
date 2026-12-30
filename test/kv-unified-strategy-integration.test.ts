@@ -2165,18 +2165,7 @@ for (const tail of ['visible', 'hidden'] as const) {
     assert.equal(calls, 1);
     assert.deepEqual(fx.selected.persistedSummaries(), before, 'no parent or child edits');
     assert.deepEqual(fx.selected.persistedQueue(), []);
-    // With a tail the pair is known to have lost its messages, so it's dropped
-    // with no record (#510). It isn't offered again for that.
-    assert.equal(fx.selected.getMergeQuarantineStatus().records[0]?.lastOutcome, tail === 'hidden' ? 'lineage_unverifiable' : undefined);
-    if (tail === 'visible') {
-      for (let i = 0; i < 2; i++) {
-        await fx.manager.compile(fx.grace);
-        assert.deepEqual(fx.selected.queued(), []);
-        await fx.manager.tick();
-      }
-      assert.equal(calls, 1);
-      assert.equal(fx.selected.getCompressionDebt().topologyRefusals, 0);
-    }
+    assert.equal(fx.selected.getMergeQuarantineStatus().records[0]?.lastOutcome, tail === 'hidden' ? 'lineage_unverifiable' : 'topology_violation');
   });
 }
 

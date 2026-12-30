@@ -22,11 +22,6 @@
   - A request already handed to membrane goes out with the messages it was
     built with: during the host's `beforeRequest` hook, which membrane awaits
     before it sends, and when membrane sends it again, as after a rate limit.
-- Removing the first or last message of a summary whose merge is queued no
-  longer leaves `getCompressionDebt()` at `critical` (#510). The merge leaves
-  the queue without a quarantine record, and the summaries beside it can still
-  merge. A merge across other messages is still refused and recorded. A record
-  an earlier version wrote stays until `clearMergeQuarantine()`.
 - A compile in the hierarchical strategy, and the label of a combined recall
   pair, place a summary whose first message was removed at its first message
   still in the store. Where the host never calls `presentRows`, such a summary
