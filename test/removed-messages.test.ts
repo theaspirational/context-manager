@@ -807,6 +807,24 @@ describe('removed messages (#321)', () => {
       }));
   }
 
+  it('a stored summary over a message that left the window, which another instance failed to let go of, is not taken up', () =>
+    shared(knowledge, 12, (a, ids) => { a.presentRows(ids as never); }, async ({ a, b, second, ids, waiting }) => {
+      firstChunk(ids, waiting());
+      await a.tick();
+      const store = a.getStore() as unknown as { setStateJson(id: string, value: unknown): void };
+      const own = store.setStateJson;
+      store.setStateJson = (id, value) => {
+        if (id.includes('summaries')) throw new Error('the setStateJson failed');
+        own.call(store, id, value);
+      };
+      await logged(async () => { try { a.removeMessage(ids[1]! as never); } catch { /* the let-go's own write */ } });
+      store.setStateJson = own;
+      assert.ok(storedL1s(second).some((s) => s.sourceIds.includes(ids[1]!)), 'premise: the store still holds a summary over M1');
+      await logged(async () => { await b.compile(); await b.tick(); await b.tick(); });
+      assert.deepStrictEqual(overFirst(second, ids).filter((names) => names.split(',').includes('M1')), []);
+      assert.strictEqual(overFirst(second, ids).length, 1, 'the messages that stayed have no summary');
+    }));
+
   it('of two stored summaries over what a chunk has left, the one that names fewest removed messages is the chunk\'s, and it merges', async () => {
     const { manager, strategy, ids, requests, path } = await chunked(8, () => undefined, {}, { mergeThreshold: 2 });
     try {
