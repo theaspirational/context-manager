@@ -61,7 +61,8 @@ function withinImageCeilings(messages: readonly StoredMessage[]): readonly Store
  * It has no smaller live-image window of its own, and the ceilings aren't
  * settings here. Messages are priced as they're sent, placeholders included.
  * When they don't all fit, the most recent that do, from a message where no
- * tool_result it sends has its tool_use left out (cleanStarts).
+ * tool_result it sends has its tool_use left out (cleanStarts), and when not
+ * even the newest does, a committing compile refuses with OverBudgetError.
  * No compression, no background work. Always ready.
  * Good for testing and simple use cases.
  */
@@ -72,9 +73,9 @@ export class PassthroughStrategy implements ContextStrategy {
    * but for its system changes, and when those alone, or those and the
    * newest conversation message, can't fit, a committing select refuses with
    * OverBudgetError. It refuses the same way without changes where the newest
-   * message answers a call in an earlier message and doesn't fit with every
-   * message back to the latest start that keeps every tool result with its
-   * call: the messages between the call and its result count too.
+   * message doesn't fit. One that answers a call in an earlier message counts
+   * with every message back to the latest start that keeps every tool result
+   * with its call: the messages between the call and its result count too.
    */
   readonly renderedForms = ['raw', 'omitted'] as const;
 
@@ -149,13 +150,10 @@ export class PassthroughStrategy implements ContextStrategy {
    * them a committing select refuses too, as the windowed strategy does: a
    * budget refusal, which a newer conversation message that fits clears
    * while they leave room, unless a tool result in it answers a call in what
-   * was refused. Without changes, it refuses only where the newest message
-   * holds a tool result whose call is in an earlier message, and the
-   * messages from that call (or an earlier one, where pairs overlap) through
-   * the newest, those between included, don't fit together: the result
-   * doesn't go out alone, and a request with no message fails at the
-   * provider for a reason that doesn't name the budget. Any other newest
-   * message that doesn't fit leaves a request with no message. Where a change
+   * was refused. Without changes, it refuses the same way when the newest
+   * message doesn't fit: a request with no message fails at the provider for
+   * a reason that doesn't name the budget. A dry select skips these refusals
+   * and returns the changes alone, or nothing. Where a change
    * can go in a request is membrane's to say (after a user turn): this
    * strategy can't tell a user participant from another, and membrane refuses
    * a request holding a change it can't place. The window starts only where no
@@ -202,19 +200,17 @@ export class PassthroughStrategy implements ContextStrategy {
       while (holdsSystemChange(messages[newest]!.content)) newest--;
       let unit = newest;
       while (unit > 0 && (!clean[unit] || holdsSystemChange(messages[unit]!.content))) unit--;
-      if (changes.length > 0 || unit < newest) {
-        let unitTokens = 0;
-        for (let i = unit; i < messages.length; i++) if (!holdsSystemChange(messages[i]!.content)) unitTokens += store.estimateTokens(messages[i]!);
-        const what = changes.length > 0 ? 'its system changes and the newest conversation message' : 'the newest message';
-        const back = unit < newest ? ', back to the latest start that keeps every tool result with its call' : '';
-        throw new OverBudgetError({
-          budget: maxTokens,
-          actual: changeTokens + unitTokens,
-          stage: `Passthrough: ${what}${back}`,
-          clearedBy: changeTokens < maxTokens ? ['newer-message'] : [],
-          diagnostics: { headTokens: changeTokens, tailTokens: unitTokens, middleTokens: 0, middleChunkCount: 0, deepestLevel: 0 },
-        });
-      }
+      let unitTokens = 0;
+      for (let i = unit; i < messages.length; i++) if (!holdsSystemChange(messages[i]!.content)) unitTokens += store.estimateTokens(messages[i]!);
+      const what = changes.length > 0 ? 'its system changes and the newest conversation message' : 'the newest message';
+      const back = unit < newest ? ', back to the latest start that keeps every tool result with its call' : changes.length > 0 ? '' : ' alone';
+      throw new OverBudgetError({
+        budget: maxTokens,
+        actual: changeTokens + unitTokens,
+        stage: `Passthrough: ${what}${back}`,
+        clearedBy: changeTokens < maxTokens ? ['newer-message'] : [],
+        diagnostics: { headTokens: changeTokens, tailTokens: unitTokens, middleTokens: 0, middleChunkCount: 0, deepestLevel: 0 },
+      });
     }
 
     const entries: ContextEntry[] = [];

@@ -108,12 +108,14 @@ function tokensOfNewest(manager: ContextManager, n: number): number {
 }
 
 /** Passthrough that counts its selects, and can render a header ahead of
- *  each tool result message (`header`). */
+ *  each tool result message (`header`), or select nothing (`nothing`). */
 class Watching extends PassthroughStrategy {
   selects = 0;
   header = false;
+  nothing = false;
   select(store: MessageStoreView, log: ContextLogView, budget: TokenBudget): ContextEntry[] {
     this.selects++;
+    if (this.nothing) return [];
     return super.select(store, log, budget).map((entry) => {
       const headed = this.header && entry.content.some((b) => b.type === 'tool_result');
       return headed ? { ...entry, content: [text('zz-header'), ...entry.content] } : entry;
@@ -781,11 +783,14 @@ describe('thinking binding: compile', () => {
 
   it('a shorter or empty record doesn\u2019t make older messages look stored since', async () => {
     cleanup();
-    const manager = await open();
+    const strategy = new Watching();
+    const manager = await open(STORE, strategy);
     const { a1, a2 } = seed(manager);
     await manager.compile(BIG, undefined, BIND_DROP);
-    const empty = await manager.compile({ maxTokens: 1, reserveForResponse: 0 }, undefined, BIND_DROP);
-    assert.equal(empty.messages.length, 0, 'setup: nothing fits');
+    strategy.nothing = true;
+    const empty = await manager.compile(BIG, undefined, BIND_DROP);
+    assert.equal(empty.messages.length, 0, 'setup: the strategy selected nothing');
+    strategy.nothing = false;
     const back = await manager.compile(BIG, undefined, BIND_DROP);
     assert.deepEqual(thinkingByText(back), { U1: false, A1: false, U2: false, A2: false });
     assert.deepEqual(back.thinkingStrip, { newly: [a1, a2], cause: 'messages' });

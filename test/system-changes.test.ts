@@ -1110,15 +1110,29 @@ describe('the passthrough strategies and a system change before their window', (
     });
   }
 
-  it('passthrough: without changes, a newest message over the budget still sends nothing, as on main', async () => {
+  it('passthrough: without changes, a newest message over the budget is refused, as the windowed strategy refuses it', async () => {
     const cm = await open(new PassthroughStrategy());
     cm.addMessage('User', [text('hello')]);
     const big = cm.addMessage('User', [text('big ' + 'word '.repeat(400))]);
-    const compiled = await cm.compile({ maxTokens: estimateOf(cm, big) - 1, reserveForResponse: 0 });
-    assert.equal(compiled.messages.length, 0);
-    // Nor does a response reserve larger than the budget make it refuse.
-    assert.equal((await cm.compile({ maxTokens: 10, reserveForResponse: 20 })).messages.length, 0);
-    // The windowed strategy refuses it, naming the newest message alone.
+    const tight = { maxTokens: estimateOf(cm, big) - 1, reserveForResponse: 0 };
+    await assert.rejects(cm.compile(tight), (err: unknown) => {
+      assert.ok(err instanceof OverBudgetError, String(err));
+      assert.match(err.message, /^Passthrough: the newest message alone but/);
+      assert.deepEqual([err.budget, err.actual], [tight.maxTokens, estimateOf(cm, big)]);
+      assert.deepEqual([err.diagnostics.headTokens, err.diagnostics.tailTokens], [0, estimateOf(cm, big)]);
+      assert.deepEqual(err.clearedBy, ['newer-message']);
+      return true;
+    });
+    assert.deepEqual((await cm.compile(tight, undefined, { dryRun: true })).messages, [], 'a dry compile skips the refusal');
+    // A response reserve larger than the budget leaves no room a newer message could fit in.
+    await assert.rejects(cm.compile({ maxTokens: 10, reserveForResponse: 20 }), (err: unknown) => {
+      assert.ok(err instanceof OverBudgetError, String(err));
+      assert.deepEqual(err.clearedBy, []);
+      return true;
+    });
+    const small = cm.addMessage('User', [text('ok')]);
+    assert.deepEqual(rawIds(await cm.compile(tight)), [small], 'a newer message that fits clears it');
+    // The windowed strategy refuses it too, naming the newest message alone.
     const windowed = await open(new WindowedPassthroughStrategy());
     windowed.addMessage('User', [text('hello')]);
     const big2 = windowed.addMessage('User', [text('big ' + 'word '.repeat(400))]);

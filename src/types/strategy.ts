@@ -768,10 +768,10 @@ export interface SelectOptions {
    * read, suppress, or clear live warnings.
    *
    * On a dry select, both passthrough strategies skip their own
-   * context-budget refusals. Passthrough can return just the system changes
-   * without the newest conversation message; windowed passthrough can
-   * return an over-budget window, including when it keeps the newest
-   * message to make progress. Neither gives a `previewContext` verdict.
+   * context-budget refusals. Passthrough can return just the system changes,
+   * or nothing, without the newest conversation message; windowed
+   * passthrough can return an over-budget window, including when it keeps
+   * the newest message to make progress. Neither gives a `previewContext` verdict.
    * These exemptions do not bypass `ContextManager.compile`'s
    * `requestLimitTokens` check.
    *

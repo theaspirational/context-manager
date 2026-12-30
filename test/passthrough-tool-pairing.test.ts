@@ -458,12 +458,19 @@ describe('passthrough strategies send no tool result without its call', () => {
       }
     });
 
-    it('a newest message that holds no result for an earlier call sends a request with no message', async () => {
-      const cm = await open(new PassthroughStrategy());
+    it('a newest message that holds no result for an earlier call refuses, counting it alone', async () => {
+      const strategy = priced(new PassthroughStrategy());
+      const cm = await open(strategy);
       build(cm);
-      cm.addMessage('User', [text(`LONG ${'word '.repeat(2000)}`)]);
+      const long = cm.addMessage('User', [text(`LONG ${'word '.repeat(2000)}`)]);
       try {
-        assert.deepEqual((await cm.compile(budget(1000))).messages, []);
+        await cm.compile(OPEN);
+        await assert.rejects(cm.compile(budget(1000)), (err: unknown) => {
+          assert.ok(err instanceof OverBudgetError, String(err));
+          assert.equal(err.actual, cost(strategy, long));
+          assert.match(err.message, /^Passthrough: the newest message alone but/);
+          return true;
+        });
       } finally {
         cm.close();
       }
