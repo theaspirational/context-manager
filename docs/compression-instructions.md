@@ -96,7 +96,7 @@ The L1 wording (`opening`, `chunk`, `witnessedChunk`, `readingChunk`) is part
 of the request, and so of the refusal-quarantine key. A wording a quarantined
 chunk has not been tried with makes a new request shape, and the chunk is
 attempted again with it, until the chunk holds `CHUNK_QUARANTINE_SHAPE_CAP`
-(3) quarantined shapes under the same fallback settings. Going back to an
+(3) quarantined shapes under the same model and fallback settings. Going back to an
 earlier wording, with the rest of the request unchanged, rebuilds that
 wording's request, so its existing record stops the chunk again, below the
 cap as well as at it.
@@ -105,8 +105,8 @@ At the cap the chunk makes no provider call under those settings, so it
 cannot compress its way out. Its records clear when an operator clears them
 (see [`keyed-compression-quarantine.md`](keyed-compression-quarantine.md));
 when the paid-off sweep finds the chunk compressed by other means or no
-longer cut the same way; or when changed fallback settings
-(`compressionSourceOnlyFallback`, the tool-prose rung, or
+longer cut the same way; or when a changed `compressionModel` or changed
+fallback settings (`compressionSourceOnlyFallback`, the tool-prose rung, or
 `compressionFallbackModel`) put its requests in a new regime, where the
 earlier shapes don't count and a successful compression clears them all.
 Releasing one record by its key leaves the chunk's other shapes counting

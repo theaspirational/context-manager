@@ -2161,7 +2161,12 @@ export interface AutobiographicalConfig {
   carrierPolicy?: CarrierPolicy;
   /** Participant name for the summary (defaults to "Summary") */
   summaryParticipant?: string;
-  /** Model to use for compression (defaults to claude-sonnet) */
+  /**
+   * Model to use for compression (defaults to claude-sonnet). A chunk in the
+   * compression quarantine gets a fresh bounded attempt from a model that
+   * hasn't refused it. A model's refusals stay on record, so going back to it
+   * doesn't start its count again.
+   */
   compressionModel?: string;
   /**
    * Hard cap on `max_tokens` for compression requests. The summarizer asks for

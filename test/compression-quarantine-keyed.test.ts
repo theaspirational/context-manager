@@ -791,6 +791,77 @@ describe('R1 native review regressions', () => {
     assert.equal(fx.strategy.gate(candidate), undefined);
   });
 
+  /** Reopen the store under `extra` and ask for the chunk again: a model in `blocked` is blocked by its provider, any other refuses. */
+  async function askAgain(path: string, chunk: Chunk, extra: Record<string, unknown>, blocked: string[] = []) {
+    const strategy = new Probe({ ...config, ...extra } as never);
+    const models: string[] = [];
+    const membrane = { complete: async (request: NormalizedRequest) => {
+      const model = String(request.config.model);
+      models.push(model);
+      if (blocked.includes(model)) {
+        throw Object.assign(new Error('synthetic policy block'), { type: 'safety', providerErrorCode: 'cyber_policy', retryable: false });
+      }
+      return { content: [], stopReason: 'refusal', usage: { inputTokens: 100, outputTokens: 0 }, raw: {} };
+    } };
+    const manager = await ContextManager.open({ path, strategy, membrane: membrane as never });
+    try {
+      await manager.compile();
+      const ids = chunk.messages.map((message) => message.id).join();
+      const again = strategy.closedChunks().find((c) => c.messages.map((message) => message.id).join() === ids);
+      assert.ok(again, 'premise: the same chunk after the reopen');
+      await strategy.run(again, (manager as unknown as { createStrategyContext(): StrategyContext }).createStrategyContext());
+      const counted = inspect(strategy).records.filter((record) => record.countsTowardShapeCap);
+      for (const record of counted) assert.equal(record.sameRegimeRecords, counted.length);
+      return { models, counted: counted.map((record) => record.recordedModel) };
+    } finally { await manager.close(); }
+  }
+
+  it('#373 a cap filled under one compression model does not hold another, and going back does not start the count again', async (t) => {
+    const fx = await fixture(t, 'model-change');
+    await fx.manager.close();
+    const [first, second] = [config.compressionModel, 'second-model'];
+    // Each context budget is another request shape of the chunk; the fixture's is the first.
+    const ask = (model: string, budget: number) =>
+      askAgain(fx.path, fx.chunk, { compressionModel: model, compressionContextBudgetTokens: budget });
+    for (const [budget, count] of [[101_000, 2], [102_000, 3]] as const) {
+      assert.deepEqual(await ask(first, budget), { models: [first], counted: Array(count).fill(first) });
+    }
+    assert.deepEqual(await ask(first, 103_000), { models: [], counted: [first, first, first] }, 'premise: the cap holds a fourth shape');
+    for (const [budget, count] of [[103_000, 1], [104_000, 2], [105_000, 3]] as const) {
+      assert.deepEqual(await ask(second, budget), { models: [second], counted: Array(count).fill(second) });
+    }
+    assert.deepEqual(await ask(second, 106_000), { models: [], counted: [second, second, second] }, 'the second model has the same cap');
+    assert.deepEqual(await ask(first, 106_000), { models: [], counted: [first, first, first] }, 'the first is still held');
+  });
+
+  it('#373 a chunk a policy block moved to the fallback model is counted under that model, by the gate and by inspection', async (t) => {
+    const fx = await fixture(t, 'model-block');
+    await fx.manager.close();
+    const [own, fallback] = [config.compressionModel, 'fallback-model'];
+    const ask = (budget: number, blocked: string[]) => askAgain(fx.path, fx.chunk,
+      { compressionFallbackModel: fallback, compressionContextBudgetTokens: budget }, blocked);
+    // Two shapes refused by the compression model, each with its fallback-model rung.
+    assert.deepEqual(await ask(101_000, []), { models: [own, fallback], counted: [own] });
+    assert.deepEqual(await ask(102_000, []), { models: [own, fallback], counted: [own, own] });
+    // From the block on, the chunk is the fallback's, with a cap of its own.
+    assert.deepEqual(await ask(103_000, [own]), { models: [own, fallback], counted: [fallback] });
+    assert.deepEqual(await ask(104_000, [own]), { models: [fallback], counted: [fallback, fallback] });
+    assert.deepEqual(await ask(105_000, [own]), { models: [fallback], counted: [fallback, fallback, fallback] });
+    assert.deepEqual(await ask(106_000, [own]), { models: [], counted: [fallback, fallback, fallback] });
+  });
+
+  it('#373 inspection reports a failed read of the ladder progress as unreadable, without the store error', async (t) => {
+    const fx = await fixture(t, 'model-progress-read');
+    const get = fx.store.getStateJson.bind(fx.store);
+    const broken = mock.method(fx.store, 'getStateJson', (id: string) => {
+      if (id === fx.strategy.progressId) throw new Error('private store path');
+      return get(id);
+    });
+    try {
+      assert.deepEqual(fx.strategy.inspectCompressionRefusalQuarantine(), { status: 'unreadable', reason: 'store-read' });
+    } finally { broken.mock.restore(); }
+  });
+
   it('F11 a transient checkpoint read failure throws even if a later postread would succeed', async (t) => {
     const fx = await fixture(t, 'r1-checkpoint-read');
     const old = selection(fx.strategy);

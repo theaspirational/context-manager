@@ -134,13 +134,16 @@ as a repair fallback: it can waive holds while leaving inspection unreadable.
   with independent completeness flags. `sameSourceRecords` includes this
   record and all currently observed same-hash siblings, regardless of limit.
 - `countsTowardShapeCap` uses the native gate's shared predicate: current
-  accounting version and current source-only/tool-prose fallback configuration,
-  within this record's source-only request-hash regime. `sameRegimeRecords`
+  accounting version, current source-only/tool-prose/fallback-model
+  configuration, and the model the chunk would be asked of now
+  (`compressionModel`, or `compressionFallbackModel` while a provider's policy
+  block of the chunk stands against the former), within this record's
+  source-only request-hash regime. `sameRegimeRecords`
   counts all same-source records in that regime, including this one, regardless
   of output limit; it is zero when this record does not count. Different stored
   source-only request hashes are separate regimes, just as at the gate. No
   request is reconstructed to predict a future request hash. These fields describe historical regimes, not the current prepared request.
-  With source-only fallback enabled, changes to prompts, tools, model or other
+  With source-only fallback enabled, changes to prompts, tools or other
   request inputs can make today's hash differ: multiple historical regimes can
   report true even though the gate would count only today's matching regime.
   Do not present true as proof that a waiver changes today's cap. Neither field

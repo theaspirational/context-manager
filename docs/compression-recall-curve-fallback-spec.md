@@ -617,7 +617,9 @@ number of active holds or checkpoint bytes. Persistent hygiene failure can appen
 repeated full checkpoints and grow replay history; the warning is once per load. A hold remains until an exact-generation operator clear, an automatic
 paid-off/orphan sweep or successful-compression clear, or its ledger entry is
 found unusable. Changing request keys does not remove old holds; they can still
-count toward the same-source/regime shape cap.
+count toward the same-source/regime shape cap. The model asked is part of the
+regime: another model gets a cap of its own, and going back to the first meets
+the records it left.
 
 ## Observability
 
@@ -718,9 +720,10 @@ Suggested trace events:
 10. No thinking/private/tool payload is removed or altered by fallback construction.
 11. All-refused writes durable quarantine and stores no summary.
 12. Same unchanged request after restart makes no provider call.
-13. Changed frontier/model changes the request key but retains same-source/regime
-    holds: retry is permitted only below the shape cap. Changed chunk membership
-    changes the source identity; it does not delete old holds.
+13. Changed frontier/model changes the request key but retains the old holds:
+    retry is permitted only below the shape cap, which each model fills on its
+    own. Changed chunk membership changes the source identity; it does not
+    delete old holds.
 14. Duplicate/concurrent producers still store only one L1 summary.
 
 ### Integration

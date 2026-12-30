@@ -1615,8 +1615,11 @@ function compressionQuarantineCountsTowardShapeCap(
   chunkSourceHash: string,
   regime: Pick<CompressionRefusalNormalizedConfig,
     'sourceOnlyFallbackEnabled' | 'sourceOnlyFallbackRequestHash' | 'toolProseFallback' | 'fallbackModel'>,
+  /** The model the chunk is asked of (chunkCompressionModel), as configured: a refusal is that model's own. */
+  model: string | undefined,
 ): boolean {
   return record.chunkSourceHash === chunkSourceHash &&
+    record.model === model &&
     record.normalizedConfig?.accountingVersion === COMPRESSION_BUDGET_ACCOUNTING_VERSION &&
     record.normalizedConfig?.sourceOnlyFallbackEnabled === regime.sourceOnlyFallbackEnabled &&
     record.normalizedConfig?.sourceOnlyFallbackRequestHash === regime.sourceOnlyFallbackRequestHash &&
@@ -2629,7 +2632,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    *  sweep drops it, whatever its chunk's state. */
   static readonly COMPRESSION_PROGRESS_MAX_AGE_MS = 30 * 24 * 60 * 60_000;
 
-  /** Distinct quarantined request shapes tolerated per chunk before the
+  /** Distinct quarantined request shapes tolerated per chunk, model and
+   *  fallback configuration (compressionQuarantineCountsTowardShapeCap) before the
    *  quarantine goes sticky by chunk hash. Shape changes legitimately
    *  invalidate a quarantine (a chunk refused text-only may pass once
    *  carriers/tools arrive) — but unbounded shape drift is the 2026-08-06
@@ -3068,6 +3072,9 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       if (!binding) return { status: 'branchUnavailable' };
       const identity = this.loadedBranchIdentity;
       const projection = this.readCompressionQuarantineProjection(true, true);
+      // A chunk whose block a family's progress records is asked of the fallback model.
+      let progress: Map<string, CompressionFamilyProgress>;
+      try { progress = this.readCompressionFamilyProgress(); } catch (error) { throw new CompressionQuarantineStoreReadError(error); }
       try {
         if (this.loadedBranchIdentity !== identity || !this.isBranchIdentityCurrent(identity)) return { status: 'branchUnavailable' };
       } catch { return { status: 'branchUnavailable' }; }
@@ -3091,9 +3098,11 @@ export class AutobiographicalStrategy implements ResettableStrategy {
           toolProseFallback: this.toolProseHoistOptions(),
           fallbackModel: this.config.compressionFallbackModel || undefined,
         };
-        const countsTowardShapeCap = compressionQuarantineCountsTowardShapeCap(record, record.chunkSourceHash, regime);
+        const model = this.config.compressionModel
+          ? this.chunkCompressionModel(this.blockedChunkModels(record.chunkSourceHash, progress)) : undefined;
+        const countsTowardShapeCap = compressionQuarantineCountsTowardShapeCap(record, record.chunkSourceHash, regime, model);
         const sameRegimeRecords = countsTowardShapeCap ? [...projection.values()].filter((item) =>
-          compressionQuarantineCountsTowardShapeCap(item.record, record.chunkSourceHash, regime)).length : 0;
+          compressionQuarantineCountsTowardShapeCap(item.record, record.chunkSourceHash, regime, model)).length : 0;
         return {
           key, generation, selectable: generation !== null && isCanonicalQuarantineKey(key) && isCanonicalQuarantineKey(record.familyKey),
           chunkSourceHash: record.chunkSourceHash,
@@ -5786,10 +5795,11 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     // counting toward the cap. A shape whose ledger entry is found unusable
     // is left out of the projection, and so stops counting too.
     // Enabling/repointing a fallback (source-only, tool-prose or fallback-model
-    // rung) is a genuine request-family change.
+    // rung) is a genuine request-family change, and so is another model.
+    // Records of a model stay, so going back to it meets its old count.
     // Canonical tool-prose options also survive Chronicle key-order changes.
     const sameRegime = [...projection.values()].filter((active) =>
-      compressionQuarantineCountsTowardShapeCap(active.record, record.chunkSourceHash, record.normalizedConfig));
+      compressionQuarantineCountsTowardShapeCap(active.record, record.chunkSourceHash, record.normalizedConfig, record.model));
     return projection.get(record.key)
       ?? sameRegime.find((active) => active.record.familyKey === record.familyKey)
       ?? (sameRegime.length >= AutobiographicalStrategy.CHUNK_QUARANTINE_SHAPE_CAP ? sameRegime[0] : undefined);
@@ -12532,9 +12542,9 @@ export class AutobiographicalStrategy implements ResettableStrategy {
   }
 
   /** The models a provider blocked the chunk for, as its families' progress remembers them. */
-  private blockedChunkModels(chunkSourceHash: string): Set<string> {
+  private blockedChunkModels(chunkSourceHash: string, progress = this.readCompressionFamilyProgress()): Set<string> {
     const blocked = new Set<string>();
-    for (const entry of this.readCompressionFamilyProgress().values()) {
+    for (const entry of progress.values()) {
       if (entry.chunkSourceHash !== chunkSourceHash || !Array.isArray(entry.blockedModels)) continue;
       for (const model of entry.blockedModels) if (typeof model === 'string') blocked.add(model);
     }
