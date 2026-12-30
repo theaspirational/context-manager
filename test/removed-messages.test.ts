@@ -807,6 +807,197 @@ describe('removed messages (#321)', () => {
     }, () => (refuse ? { stopReason: 'refusal', content: [] } : undefined));
   });
 
+  /** A KnowledgeStrategy agent's own store, reopened with the same options after `then`. */
+  async function reopened(
+    config: Record<string, unknown>, fill: (add: (who: string, content: ContentBlock[]) => string) => void, ticks: number,
+    then: (manager: ContextManager, ids: string[], l1s: string[]) => void,
+    check: (manager: ContextManager, strategy: KnowledgeStrategy, ids: string[]) => Promise<void>,
+    make: (config: never) => KnowledgeStrategy = (own) => new KnowledgeStrategy(own),
+  ): Promise<void> {
+    const path = freshPath();
+    const ids: string[] = [];
+    let calls = 0;
+    const membrane = { complete: async () => ({ stopReason: 'end_turn', content: text(`MEM[${++calls}]`) }) } as never;
+    const open = async () => {
+      const strategy = make({
+        compressionModel: 'm', headWindowTokens: 1, recentWindowTokens: 0, l1HoldbackChunks: 0, targetChunkTokens: 60,
+        autoTickOnNewMessage: false, minChunkCharsForLLM: 0, ...config,
+      } as never);
+      const manager = await ContextManager.open({ path, strategy, membrane });
+      manager.setToolDefinitions([{ name: 'mcpl:search', description: 'search', inputSchema: { type: 'object', properties: {} } }]);
+      return { strategy, manager };
+    };
+    const l1s = (strategy: KnowledgeStrategy) => (strategy as unknown as { summaries: SummaryEntry[] }).summaries
+      .filter((s) => s.level === 1).map((s) => named(ids, s.sourceIds).join(','));
+    let side = await open();
+    try {
+      fill((who, content) => { ids.push(side.manager.addMessage(who, content)); return ids.at(-1)!; });
+      for (let i = 0; i < ticks; i++) await side.manager.tick();
+      then(side.manager, ids, l1s(side.strategy));
+      await side.manager.close();
+      side = await open();
+      await side.manager.compile();
+      await check(side.manager, side.strategy, ids);
+    } finally {
+      await side.manager.close();
+      rmSync(path, { recursive: true, force: true });
+    }
+  }
+  const says = (add: (who: string, content: ContentBlock[]) => string, from: number, to: number): void => {
+    for (let i = from; i < to; i++) add(i % 2 ? 'assistant' : 'user', text(body(`M${i}`)));
+  };
+  const merged = (strategy: KnowledgeStrategy): number =>
+    (strategy as unknown as { summaries: SummaryEntry[] }).summaries.filter((s) => s.level === 2).length;
+
+  it('a merged summary beside a pin, its first message removed, still opens in a strategy without chunk records', () =>
+    reopened({ maxSynthesisChunkTokens: 45, mergeThreshold: 3 }, (add) => says(add, 0, 6), 6, (manager, ids, l1s) => {
+      assert.deepStrictEqual(l1s, ['M0,M1', 'M2,M3', 'M4,M5'], 'premise');
+      manager.removeMessage(ids[0]! as never);
+      manager.pinRange(ids[2]! as never, ids[2]! as never);
+    }, async (_manager, strategy) => { assert.strictEqual(merged(strategy), 1, 'premise: the three were merged'); }));
+
+  it('a merged summary whose middle chunk is cut in two after a removal still opens in a strategy without chunk records', () =>
+    reopened({ maxSynthesisChunkTokens: 45, maxResearchChunkTokens: 2_000, mergeThreshold: 3 }, (add) => {
+      says(add, 0, 3);
+      for (const id of ['c1', 'c2']) {
+        add('assistant', [{ type: 'tool_use', id, name: 'mcpl:search', input: { q: id } }]);
+        add('user', [{ type: 'tool_result', toolUseId: id, content: 'found' }]);
+      }
+      says(add, 7, 9);
+    }, 6, (manager, ids, l1s) => {
+      assert.deepStrictEqual(l1s, ['M0,M1', 'M2,M3,M4,M5,M6', 'M7,M8'], 'premise');
+      manager.removeMessage(ids[3]! as never);
+      manager.removeMessage(ids[0]! as never);
+    }, async (_manager, strategy) => { assert.strictEqual(merged(strategy), 1, 'premise: the three were merged'); }));
+
+  it('a subclass that overrides createChunk with six arguments opens its store again', () =>
+    reopened({}, (add) => says(add, 0, 8), 1, (_manager, _ids, l1s) => { assert.strictEqual(l1s.length, 1, 'premise'); }, async (_manager, strategy) => {
+      const { chunks } = strategy as unknown as { chunks: Array<{ summaryId?: string }> };
+      assert.strictEqual(chunks.filter((chunk) => chunk.summaryId).length, 1, 'the summary is not its chunk\'s');
+    }, (config) => new class extends KnowledgeStrategy {
+      protected override createChunk(...args: Parameters<KnowledgeStrategy['createChunk']>) {
+        const [index, start, end, messages, tokens, existing] = args;
+        return super.createChunk(index, start, end, messages, tokens, existing);
+      }
+    }(config)));
+
+  /** Two instances whose calls aren't joined, since each asks another model. */
+  const apartModels = (made: (config: never) => AutobiographicalStrategy) => {
+    let model = 0;
+    return (config: never) => made({ ...(config as object), compressionModel: `m${model++}` } as never);
+  };
+  for (const between of [false, true]) {
+    it(`a chunk whose messages all left while two instances' requests for it were out gets one summary${between ? ', where one left between the requests' : ''}`, () => {
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => { release = resolve; });
+      return shared(apartModels(knowledge), 12, () => {}, async ({ a, b, first, ids, requests, waiting }) => {
+        firstChunk(ids, waiting());
+        const out = a.tick();
+        while (requests.length < 1) await new Promise((resolve) => setImmediate(resolve));
+        if (between) a.removeMessage(ids[1]! as never);
+        await b.tick();
+        assert.strictEqual(requests.length, 2, 'premise: both asked');
+        for (const id of ids.slice(0, 4)) if (a.getAllMessages().some((m) => m.id === id)) a.removeMessage(id as never);
+        release();
+        await out;
+        const { store, summariesStateId } = first as unknown as { store: JsStore; summariesStateId: string };
+        const stored = (store.getStateJson(summariesStateId) as SummaryEntry[]).map((s) => named(ids, s.sourceIds).join(','));
+        assert.deepStrictEqual(stored, [between ? 'M0,M2,M3' : 'M0,M1,M2,M3']);
+      }, (call) => (call === 1 ? gate : undefined));
+    });
+  }
+
+  for (const [name, make] of [['autobiographical', (config: never) => new AutobiographicalStrategy(config)], ['knowledge', knowledge]] as const) {
+    it(`an instance that waited on another's request for a chunk whose messages all left has nothing pending (${name})`, () => {
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => { release = resolve; });
+      return shared(make as (config: never) => AutobiographicalStrategy, 4, () => {}, async ({ a, b, second, ids, requests }) => {
+        const out = a.tick();
+        while (requests.length < 1) await new Promise((resolve) => setImmediate(resolve));
+        const waits = b.tick();
+        for (let i = 0; i < 50; i++) await new Promise((resolve) => setImmediate(resolve));
+        for (const id of ids) a.removeMessage(id as never);
+        release();
+        await Promise.all([out, waits]);
+        assert.strictEqual(requests.length, 1, 'premise: the second waited on the first\'s request');
+        const { pendingChunks, state } = second.getCompressionDebt(Date.now() + 7_200_000);
+        assert.deepStrictEqual([pendingChunks, state], [0, 'healthy']);
+      }, () => gate);
+    });
+  }
+
+  it('after two instances chunked the same messages differently, a later instance still compresses what comes after', async () => {
+    const path = freshPath();
+    const store = JsStore.openOrCreate({ path });
+    let calls = 0;
+    const membrane = { complete: async () => ({ stopReason: 'end_turn', content: text(`MEM[${++calls}]`) }) } as never;
+    const open = async () => {
+      const strategy = new Probe({
+        compressionModel: 'm', headWindowTokens: 1, recentWindowTokens: 0, l1HoldbackChunks: 0, targetChunkTokens: 60,
+        autoTickOnNewMessage: false, minChunkCharsForLLM: 0, mergeThreshold: 6,
+      } as never);
+      return { strategy, manager: await ContextManager.open({ store, strategy, membrane }) };
+    };
+    const opened: ContextManager[] = [];
+    try {
+      const a = await open(); opened.push(a.manager);
+      const b = await open(); opened.push(b.manager);
+      const ids: string[] = [];
+      const add = (manager: ContextManager, from: number, to: number) => {
+        for (let i = from; i < to; i++) ids.push(manager.addMessage(i % 2 ? 'assistant' : 'user', text(body(`M${i}`))));
+      };
+      await logged(async () => {
+        add(a.manager, 0, 9);
+        await a.manager.tick();
+        a.manager.removeMessage(ids[1]! as never);
+        await b.manager.compile();
+        for (let i = 0; i < 3; i++) await b.manager.tick();
+        for (const manager of opened.splice(0)) manager.close();
+        const c = await open(); opened.push(c.manager);
+        add(c.manager, 9, 21);
+        for (let i = 0; i < 12; i++) await c.manager.tick();
+        const summarizedIds = new Set(c.strategy.all().filter((s) => s.level === 1).flatMap((s) => s.sourceIds));
+        assert.deepStrictEqual(named(ids, ids.slice(9, 17).filter((id) => !summarizedIds.has(id))), [], 'later messages have no summary');
+      });
+    } finally {
+      for (const manager of opened) manager.close();
+      store.close();
+      rmSync(path, { recursive: true, force: true });
+    }
+  });
+
+  it('a refused compile names compression where the next tick adopts the summary of a chunk that lost a message, whose record failed to be marked', async () => {
+    const { manager, strategy, ids, requests, path } = await chunked(4, () => undefined, {}, { headWindowTokens: 0 });
+    try {
+      manager.removeMessage(ids[1]! as never);
+      const store = manager.getStore() as unknown as { editStateItem(...args: unknown[]): unknown };
+      const own = store.editStateItem;
+      let failed = false;
+      store.editStateItem = function (...args: unknown[]) {
+        if (failed || !String(args[0]).includes('chunks')) return own.apply(store, args);
+        failed = true;
+        throw new Error('the edit failed');
+      };
+      await logged(async () => { await manager.tick().catch(() => {}); });
+      assert.ok(failed, 'premise: the record\'s write failed');
+      assert.deepStrictEqual(overFirst(strategy, ids), ['M0,M2,M3'], 'premise: its summary is there');
+      const queue = strategy as unknown as {
+        chunks: Array<{ compressed: boolean }>; compressionQueue: number[];
+        compressionWorkQueued(store: unknown, path: string): boolean;
+      };
+      queue.chunks[0]!.compressed = false;
+      queue.compressionQueue = [0];
+      endPause(strategy);
+      assert.strictEqual(queue.compressionWorkQueued(context(manager).messageStore, 'hierarchical'), true);
+      await manager.tick();
+      assert.strictEqual(requests.length, 1, 'the tick asked again');
+      assert.strictEqual(queue.chunks[0]!.compressed, true);
+    } finally {
+      await manager.close();
+      rmSync(path, { recursive: true, force: true });
+    }
+  });
+
   it('an instance that waited on another\'s request takes up its summary where the chunk lost a message of thinking alone since', () => {
     let release!: () => void;
     const gate = new Promise<void>((resolve) => { release = resolve; });
