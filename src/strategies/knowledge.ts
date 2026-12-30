@@ -128,7 +128,8 @@ export class KnowledgeStrategy extends AutobiographicalStrategy {
         end,
         currentChunk,
         currentTokens,
-        existingCompressed
+        existingCompressed,
+        store,
       );
       chunk.phaseType = currentPhase!;
       this.chunks.push(chunk);
@@ -215,7 +216,8 @@ export class KnowledgeStrategy extends AutobiographicalStrategy {
         messagesToChunk.length,
         currentChunk,
         currentTokens,
-        existingCompressed
+        existingCompressed,
+        store,
       );
       chunk.phaseType = currentPhase;
       this.chunks.push(chunk);
