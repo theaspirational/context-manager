@@ -649,7 +649,7 @@ describe('removed messages (#321)', () => {
     run: (sides: {
       a: ContextManager; b: ContextManager; first: S; second: S; ids: string[]; requests: string[]; waiting: () => string[][];
     }) => Promise<void>,
-    onCall: (call: number) => Promise<void> | void = () => {},
+    onCall: (call: number) => Promise<object | void> | object | void = () => {},
   ): Promise<void> {
     const path = freshPath();
     const store = JsStore.openOrCreate({ path });
@@ -657,8 +657,7 @@ describe('removed messages (#321)', () => {
     const membrane = {
       complete: async (request: unknown) => {
         const call = requests.push(JSON.stringify(request));
-        await onCall(call);
-        return { stopReason: 'end_turn', content: text(`MEM[${call}]`) };
+        return (await onCall(call)) ?? { stopReason: 'end_turn', content: text(`MEM[${call}]`) };
       },
     } as never;
     const strategy = () => make({
@@ -733,17 +732,66 @@ describe('removed messages (#321)', () => {
       firstChunk(ids, waiting());
       during = async () => {
         a.removeMessage(ids[1]! as never);
-        // Not awaited without a bound: an instance that joined this request would wait on it for good.
-        let done = false;
-        const ticking = a.tick().finally(() => { done = true; });
-        for (let i = 0; i < 1000 && !done; i++) await new Promise((resolve) => setImmediate(resolve));
-        if (done) await ticking;
+        await tickUnlessItJoins(a);
       };
       await b.tick();
       assert.deepStrictEqual(requests.map(summarized), [['M0', 'M1', 'M2', 'M3'], ['M0', 'M2', 'M3']], 'premise: both asked');
       assert.deepStrictEqual(overFirst(second, ids), ['M0,M2,M3']);
     }, async (call) => { if (call === 1) await during!(); });
   });
+
+  /** Makes the store's next `method` call for a state whose id contains `state` throw, before it writes or, with `landed`, after. */
+  const failNextWrite = (store: JsStore, method: 'appendToStateJson' | 'editStateItem', state: string, landed = false): (() => boolean) => {
+    const target = store as unknown as Record<string, (...args: unknown[]) => unknown>;
+    const own = target[method]!;
+    let failed = false;
+    target[method] = function (...args: unknown[]) {
+      if (failed || !String(args[0]).includes(state)) return own.apply(store, args);
+      failed = true;
+      if (landed) own.apply(store, args);
+      throw new Error(`the ${method} failed`);
+    };
+    return () => failed;
+  };
+  /** A tick awaited for a while only: one that joined a request that is still out would wait on it for good. */
+  const tickUnlessItJoins = async (manager: ContextManager): Promise<void> => {
+    let done = false;
+    void manager.tick().catch(() => {}).finally(() => { done = true; });
+    for (let i = 0; i < 1000 && !done; i++) await new Promise((resolve) => setImmediate(resolve));
+  };
+  const legacy = (config: never) => new Probe(config);
+  const storedL1s = (strategy: AutobiographicalStrategy): SummaryEntry[] => {
+    const { store, summariesStateId } = strategy as unknown as { store: JsStore; summariesStateId: string };
+    return (store.getStateJson(summariesStateId) as SummaryEntry[]).filter((s) => s.level === 1);
+  };
+  /** Ends the pause a failure puts on the strategy's calls, so the next tick makes one. */
+  const endPause = (strategy: AutobiographicalStrategy): void => {
+    (strategy as unknown as { compressionPause: unknown }).compressionPause = null;
+  };
+  const recordOf = (strategy: AutobiographicalStrategy): { compressed: boolean; summaryId?: string } =>
+    (strategy as unknown as { chunkRecords: Array<{ compressed: boolean; summaryId?: string }> }).chunkRecords[0]!;
+
+  for (const landed of [false, true]) {
+    it(`a summary whose write failed ${landed ? 'after it landed is taken up from the store' : 'is held nowhere, and the chunk is asked for again'}`, async () => {
+      const { manager, strategy, ids, requests, path } = await chunked(8, () => undefined);
+      try {
+        manager.removeMessage(ids[1]! as never);
+        const failed = failNextWrite(manager.getStore(), 'appendToStateJson', 'summaries', landed);
+        await logged(async () => { await manager.tick().catch(() => {}); });
+        assert.ok(failed(), 'premise: the write failed');
+        assert.deepStrictEqual(strategy.all(), [], 'the strategy holds a summary it failed to store');
+        manager.removeMessage(ids[2]! as never);
+        endPause(strategy);
+        await tickUntil(manager, () => recordOf(strategy).compressed);
+        assert.deepStrictEqual(overFirst(strategy, ids), [landed ? 'M0,M2,M3' : 'M0,M3']);
+        assert.ok(storedL1s(strategy).some((s) => s.id === recordOf(strategy).summaryId), 'the record names a summary the store lacks');
+        assert.strictEqual(requests.filter((request) => summarized(request)[0] === 'M0').length, landed ? 1 : 2);
+      } finally {
+        await manager.close();
+        rmSync(path, { recursive: true, force: true });
+      }
+    });
+  }
 
   it('an instance that waited on another\'s request takes up its summary where the chunk lost a message of thinking alone since', () => {
     let release!: () => void;

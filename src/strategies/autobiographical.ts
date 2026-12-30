@@ -4853,8 +4853,12 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       );
       entry.sourceRange = { first: ids[0]!, last: ids[ids.length - 1]! };
     }
-    this.summaries.push(entry);
+    // The store first: a summary whose write failed is held nowhere, so no
+    // chunk record or merge comes to name one the store lacks. Where the
+    // write landed and threw all the same, the next reader of the store's
+    // list takes it up (findExactL1).
     this.writeHeldState(this.summariesStateId, () => this.store?.appendToStateJson(this.summariesStateId, entry));
+    this.summaries.push(entry);
   }
 
   /**
