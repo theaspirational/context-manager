@@ -61,10 +61,6 @@ export class KnowledgeStrategy extends AutobiographicalStrategy {
    * message content, and its stores are offline mining artifacts — the
    * restart-duplication failure mode that chunk persistence fixes does not
    * apply, and persisted token-sum records would fight the phase chunker.
-   *
-   * It also turns followsRemovals off, so a message removed while its chunk
-   * waits, or between two tries of a request, can still reach the summarizer
-   * and be named by its summary (#566).
    */
   protected get chunkPersistenceEnabled(): boolean {
     return false;

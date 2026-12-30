@@ -343,59 +343,6 @@ describe('split-stitch L1 fallback', () => {
     assert.equal(fx.strategy.attempted()!.calls, 0, 'and no call counted');
   });
 
-  it('a message removed while the piece for raw-0 is out keeps the next piece from going out, and that piece takes no window slot', async () => {
-    const calls: NormalizedRequest[] = [];
-    let fx!: Awaited<ReturnType<typeof build>>;
-    const membrane = {
-      complete: async (request: NormalizedRequest) => {
-        calls.push(structuredClone(request));
-        const targets = texts(request).filter((t) => /^raw-\d+ /.test(t));
-        if (targets.length >= 2) return { content: [], stopReason: 'refusal', usage: { inputTokens: 100, outputTokens: 0 }, raw: { response: { stop_details: { category: 'bio' } } } };
-        if (targets[0]!.startsWith('raw-0 ')) fx.manager.removeMessage(fx.ids[1]! as never);
-        return { content: [text(`piece:${targets[0]!.split(' ')[0]}`)], stopReason: 'end_turn', usage: { inputTokens: 100, outputTokens: 20 }, raw: { response: {} } };
-      },
-    } as never;
-    fx = await build(membrane, { split: true });
-    await fx.strategy.run(fx.target, managerContext(fx.manager));
-    const pieces = calls.filter((c) => texts(c).filter((t) => /^raw-\d+ /.test(t)).length < 4);
-    assert.ok(texts(pieces.at(-1)!).some((t) => t.startsWith('raw-0 ')), 'the piece for raw-0 was the last one sent');
-    assert.equal(fx.strategy.entries().length, 0, 'nothing was written');
-    assert.equal((fx.strategy as unknown as { splitCallTimes: number[] }).splitCallTimes.length, pieces.length, 'the window counts a piece that sent nothing');
-  });
-
-  it('the pieces\' ranges index the summary\'s sources when the chunk lost a message before', async () => {
-    const { membrane } = cumulativeMembrane({ refuseAt: 2, alwaysRefuse: 'raw-3 ' });
-    const fx = await build(membrane, { split: true, placeholder: true });
-    fx.manager.removeMessage(fx.ids[1]! as never);
-    await fx.strategy.run(fx.target, managerContext(fx.manager));
-    const [entry] = fx.strategy.entries();
-    assert.deepEqual(entry!.sourceIds, [fx.ids[0], fx.ids[2], fx.ids[3]]);
-    const { parts, placeholders, compositeHash } = entry!.stitched as {
-      parts: Array<{ range: [number, number]; kind: string; requestHash?: string; responseContentHash?: string; contentHash: string }>;
-      placeholders: Array<{ messageId: string }>; compositeHash: string;
-    };
-    assert.deepEqual(parts.map((p) => [p.kind, ...p.range.map((i) => entry!.sourceIds[i])]),
-      [['fold', fx.ids[0], fx.ids[0]], ['fold', fx.ids[2], fx.ids[2]], ['placeholder', fx.ids[3], fx.ids[3]]]);
-    assert.deepEqual(placeholders.map((p) => p.messageId), [fx.ids[3]]);
-    const sha256Json = (x: unknown) => createHash('sha256').update(JSON.stringify(x)).digest('hex');
-    const composite = (ids: readonly string[]) => sha256Json({ leafHash: sha256Json(ids), parts: parts.map((p) => ({
-      range: p.range, kind: p.kind, requestHash: p.requestHash ?? null, responseContentHash: p.responseContentHash ?? null, contentHash: p.contentHash,
-    })) });
-    assert.equal(compositeHash, composite(entry!.sourceIds), 'the composite hash is over the summary\'s sources');
-  });
-
-  it('the pieces of a chunk whose one lived message was removed get the witnessed reminder', async () => {
-    const { calls, membrane } = cumulativeMembrane({ refuseAt: 2 });
-    const fx = await build(membrane, { split: true });
-    Object.assign((fx.strategy as unknown as { config: Record<string, unknown> }).config, {
-      witnessedBeforeSequence: Number(fx.manager.getMessage(fx.ids[3]! as never)!.sequence), identityReminder: 'LIVED', witnessedIdentityReminder: 'INHERITED',
-    });
-    fx.manager.removeMessage(fx.ids[3]! as never);
-    await fx.strategy.run(fx.target, managerContext(fx.manager));
-    assert.deepEqual([fx.strategy.entries()[0]!.sourceIds, fx.strategy.entries()[0]!.witnessed], [fx.ids.slice(0, 3), true]);
-    for (const call of calls) assert.ok(texts(call).some((t) => t.includes('INHERITED')) && !texts(call).some((t) => t.includes('LIVED')));
-  });
-
   it("a piece whose answer is classified as a provider error ends the rung with that error's type", async () => {
     const membrane = {
       complete: async (request: NormalizedRequest) => {

@@ -168,12 +168,7 @@ interface ContextManagerBaseConfig {
    * The predicate MUST be deterministic per message (e.g. keyed on
    * ingestion-stamped metadata, not wall-clock or external state):
    * flapping visibility re-busts compiled-prefix stability and can
-   * confuse strategies that persist per-message bookkeeping. Nor may it
-   * change the store: it runs while a request is checked for messages that
-   * left. A message it hides while its chunk waits is left out of that
-   * chunk's summary. Shown again later, it can stand as a gap inside the
-   * summary, and where the host never calls `presentRows`, `open` then
-   * refuses the store under `topologyPolicy: 'reject'`.
+   * confuse strategies that persist per-message bookkeeping.
    *
    * NOT retroactive, and NOT a confidentiality boundary. The filter governs
    * what the strategy sees from now on. Derived state a strategy persisted
