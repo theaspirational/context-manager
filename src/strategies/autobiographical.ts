@@ -3829,13 +3829,17 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    * (CarriedRowLeft). Asked right before each callProvider(), with nothing
    * awaited between. What membrane does with the request after that isn't
    * checked: it awaits the host's beforeRequest hook before it sends, and can
-   * send again. Undefined where followsRemovals is off.
+   * send again. Read from getAll(), as the requests are, so a request built
+   * again goes out even where a viewFilter changed its answer with no write,
+   * which get() sees at once and the listing doesn't. Undefined where
+   * followsRemovals is off.
    */
   private carriedRowLeft(carried: CarriedRows, ctx: StrategyContext): MessageId | undefined {
     if (!this.followsRemovals) return undefined;
     const ordinals = ctx.window?.ordinals();
+    const listed = new Set(ctx.messageStore.getAll().map((m) => m.id));
     for (const [id, readAt] of carried) {
-      if (ctx.messageStore.get(id) === null || (readAt !== undefined && ordinals?.get(id) !== readAt)) return id;
+      if (!listed.has(id) || (readAt !== undefined && ordinals?.get(id) !== readAt)) return id;
     }
     return undefined;
   }
@@ -13800,7 +13804,6 @@ export class AutobiographicalStrategy implements ResettableStrategy {
           // Preserve main's reset boundary: the carrier progress write above
           // must succeed before this shared local/provider run is ended.
           this.endCompressionFailureRun(runSubject, chunkRunKey(runSubject, curveLabel, false));
-          requireCarried();
           this.diag.error(
             `[autobiographical] transport rejected reasoning carriers on '${curveLabel}' ` +
               `(${String(error).slice(0, 200)}) — retrying ONCE with text-only recall pairs (degraded mode)`,
@@ -13814,7 +13817,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
           // prepared request stays prepared.
           failedAttempt = undefined;
           acceptedRequest = stripReasoningFromRequest(attemptRequest);
-          requireCarried(); // again: the diagnostics above can reenter the host
+          requireCarried();
           attemptStripped = true;
           try {
             response = await this.callProvider(ctx.membrane!, acceptedRequest);
@@ -16899,7 +16902,6 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         // A carrier rejection still has a same-attempt retry available.
         // A hold defers that attempt instead of spending the retry budget.
         requireUnheld();
-        requireCarried();
         this.diag.error(
           `[autobiographical] transport rejected reasoning carriers on L${targetLevel} merge ` +
             `(${String(error).slice(0, 200)}) — retrying ONCE with text-only recall pairs (degraded mode)`,

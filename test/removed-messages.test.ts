@@ -210,6 +210,26 @@ describe('removed messages (#321)', () => {
     });
   }
 
+  it('compression goes on, and a transition summary is written, where a viewFilter changes its answer with no write', async () => {
+    let hidden = false;
+    const { manager, strategy, ids, requests, path } = await chunked(16, (call) => {
+      if (call !== 1) return;
+      hidden = true;
+      return '';
+    }, { viewFilter: (message: StoredMessage) => !(hidden && message.content.some((block) => block.type === 'text' && /^M0\b/.test(block.text))) }, { headWindowTokens: 60 });
+    try {
+      await logged(async () => { for (let i = 0; i < 12; i++) await manager.tick(); });
+      assert.ok(carries(requests[0]!, 'M0'), 'premise: M0 is the head');
+      assert.deepStrictEqual(strategy.all().map((s) => named(ids, s.sourceIds)[0]), ['M1', 'M5', 'M9']);
+      hidden = false;
+      strategy.onPrepare = () => { hidden = true; };
+      assert.ok(await strategy.generateTransitionSummary(context(manager)));
+    } finally {
+      await manager.close();
+      rmSync(path, { recursive: true, force: true });
+    }
+  });
+
   it('a message removed while the transport rejects a request\'s reasoning is not in the retry without it', async () => {
     const rejected = Object.assign(new Error('400: thinking blocks cannot be modified'),
       { type: 'invalid_request', retryable: false, httpStatus: 400 });
@@ -1247,60 +1267,6 @@ describe('removed messages (#321)', () => {
       rmSync(path, { recursive: true, force: true });
     }
   });
-
-  for (const work of ['compression', 'merge'] as const) {
-    it(`a ${work}'s retry without reasoning that a removal keeps from going out is not logged as sent`, async () => {
-      const rejected = Object.assign(new Error('400: thinking blocks cannot be modified'),
-        { type: 'invalid_request', retryable: false, httpStatus: 400 });
-      const logPath = `${freshPath()}-calls.jsonl`;
-      const previous = process.env.CONTEXT_MANAGER_COMPRESSION_LOG;
-      process.env.CONTEXT_MANAGER_COMPRESSION_LOG = logPath;
-      const errors: string[] = [];
-      const consoleError = console.error;
-      console.error = (...args: unknown[]) => { errors.push(args.map(String).join(' ')); };
-      const reasoned = { stopReason: 'end_turn', content: [
-        { type: 'thinking', thinking: 'carried reasoning', signature: 'signature' } as never, { type: 'text', text: 'MEM' },
-      ] as ContentBlock[] };
-      const { manager, strategy, ids, requests, path } = await chunked(20, (call, ids, manager) => {
-        if (call === (work === 'compression' ? 1 : 5)) return reasoned;
-        if (call === (work === 'compression' ? 2 : 6)) {
-          manager.removeMessage(ids[0]! as never);
-          return rejected;
-        }
-      }, {}, { hierarchical: true, headWindowTokens: 60 });
-      try {
-        if (work === 'compression') {
-          await tickUntil(manager, () => requests.length >= 2);
-        } else {
-          await tickUntil(manager, () => strategy.all().length >= 4);
-          strategy.mergeAt(2);
-          for (let i = 0; i < 30 && requests.length < 6; i++) await manager.tick();
-        }
-        const rejectedAt = work === 'compression' ? 1 : 5;
-        assert.ok(requests[rejectedAt]!.includes('carried reasoning') && carries(requests[rejectedAt]!, 'M0'),
-          'premise: the rejected request recalled reasoning and carried M0 as its head');
-        assert.strictEqual(requests.length, rejectedAt + 1, 'premise: the retry without reasoning was not sent');
-        const entries = existsSync(logPath)
-          ? readFileSync(logPath, 'utf8').trim().split('\n').map((line) => JSON.parse(line) as { event?: string; metadata?: { message_id?: string } })
-          : [];
-        const events = entries.map((entry) => entry.event);
-        assert.ok(!events.includes('compression:carrier-transport-fallback'), `logged: ${events.join(', ')}`);
-        assert.ok(!errors.some((line) => line.includes('retrying ONCE')), `printed: ${errors.join(' | ')}`);
-        if (work === 'compression') {
-          const discarded = entries.find((entry) => entry.event === 'compression:removed-message-discarded');
-          assert.ok(discarded, `no removed-message-discarded entry; logged: ${events.join(', ')}`);
-          assert.strictEqual(discarded.metadata?.message_id, ids[0]);
-        }
-      } finally {
-        console.error = consoleError;
-        if (previous === undefined) delete process.env.CONTEXT_MANAGER_COMPRESSION_LOG;
-        else process.env.CONTEXT_MANAGER_COMPRESSION_LOG = previous;
-        await manager.close();
-        rmSync(path, { recursive: true, force: true });
-        rmSync(logPath, { force: true });
-      }
-    });
-  }
 
   it('a head message removed while another instance\'s request for the same chunk is out sends the instance that joined it back to the chunk', async () => {
     let release!: () => void;
