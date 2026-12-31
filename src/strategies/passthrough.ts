@@ -150,10 +150,10 @@ export class PassthroughStrategy implements ContextStrategy {
    * them a committing select refuses too, as the windowed strategy does: a
    * budget refusal, which a newer conversation message that fits clears
    * while they leave room, unless a tool result in it answers a call in what
-   * was refused. Without changes, it refuses the same way when the newest
-   * message doesn't fit: a request with no message fails at the provider for
-   * a reason that doesn't name the budget. A dry select skips these refusals
-   * and returns the changes alone, or nothing. Where a change
+   * was refused, or before it. Without changes, it refuses the same way when
+   * the newest message doesn't fit: the request would go out without any of
+   * the conversation, and nothing would name the budget. A dry select skips
+   * these refusals and returns the changes alone, or nothing. Where a change
    * can go in a request is membrane's to say (after a user turn): this
    * strategy can't tell a user participant from another, and membrane refuses
    * a request holding a change it can't place. The window starts only where no

@@ -1130,6 +1130,15 @@ describe('the passthrough strategies and a system change before their window', (
       assert.deepEqual(err.clearedBy, []);
       return true;
     });
+    // A request limit tighter than the budget refuses it too, and raising the limit alone clears that.
+    const limited = (requestLimitTokens: number) => cm.compile({ maxTokens: 100_000, reserveForResponse: 20 }, undefined, { requestOverhead: {}, requestLimitTokens });
+    await assert.rejects(limited(estimateOf(cm, big) + 19), (err: unknown) => {
+      assert.ok(err instanceof OverBudgetError, String(err));
+      assert.match(err.message, /^Passthrough: the newest message alone but/);
+      assert.deepEqual([err.budget, err.actual], [estimateOf(cm, big) - 1, estimateOf(cm, big)], 'the limit less the reserve');
+      return true;
+    });
+    assert.deepEqual(rawIds(await limited(estimateOf(cm, big) + 20)), [big]);
     const small = cm.addMessage('User', [text('ok')]);
     assert.deepEqual(rawIds(await cm.compile(tight)), [small], 'a newer message that fits clears it');
     // The windowed strategy refuses it too, naming the newest message alone.

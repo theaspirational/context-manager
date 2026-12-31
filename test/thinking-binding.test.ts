@@ -113,10 +113,10 @@ class Watching extends PassthroughStrategy {
   selects = 0;
   header = false;
   nothing = false;
-  select(store: MessageStoreView, log: ContextLogView, budget: TokenBudget): ContextEntry[] {
+  select(store: MessageStoreView, log: ContextLogView, budget: TokenBudget, opts?: SelectOptions): ContextEntry[] {
     this.selects++;
     if (this.nothing) return [];
-    return super.select(store, log, budget).map((entry) => {
+    return super.select(store, log, budget, opts).map((entry) => {
       const headed = this.header && entry.content.some((b) => b.type === 'tool_result');
       return headed ? { ...entry, content: [text('zz-header'), ...entry.content] } : entry;
     });
