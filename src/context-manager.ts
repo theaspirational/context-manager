@@ -176,11 +176,11 @@ interface ContextManagerBaseConfig {
    * visible — is neither invalidated nor re-filtered when a predicate is
    * introduced on an existing store or tightened later: such a summary
    * stays stored, and can still compile and be in view when later summaries
-   * are written. While all its messages are hidden it may be left out, and
-   * it is back once they show again. That is deliberate (#91): a change of
-   * configuration shouldn't delete an agent's memory, so a host whose
-   * predicate can hide a message seen before decides itself what happens to
-   * the summaries. (KnowledgeStrategy doesn't keep to this: see its doc.)
+   * are written, though it may be left out while all its messages are
+   * hidden. That is deliberate (#91): hiding messages shouldn't delete an
+   * agent's memory, so a host whose predicate can hide a message seen
+   * before decides itself what happens to the summaries. (KnowledgeStrategy
+   * doesn't keep to this: see its doc.)
    * Predicates keyed on ingestion-time stamps that never change (tune-out's
    * `metadata.tuneOut`) are unaffected by this caveat: such a message is
    * hidden from its first instant and can never have been summarized.
@@ -342,9 +342,8 @@ export interface ReopenDerivedOptions {
   tokenEstimator?: (text: string) => number;
   /**
    * The view the derived manager read through: the one given to `derive`,
-   * else the parent's exclusion predicate, if it had one.
-   * One that hides more leaves the stored summaries as they are (see
-   * ContextManagerConfig's `viewFilter`).
+   * else the parent's exclusion predicate, if it had one. One that hides
+   * more leaves the stored summaries as they are.
    */
   viewFilter?: (message: StoredMessage) => boolean;
   debugLogContext?: boolean;
