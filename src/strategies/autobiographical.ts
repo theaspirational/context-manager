@@ -3835,6 +3835,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     this.mergeQuarantine.clear();
     this.headWindowStartId = null;
     this._cachedHeadStartIndex = null;
+    // Its key is counts, which another branch's chunks can match (#405).
+    this._ownedIdsCache = null;
     this.compressionRefusalQuarantine.clear();
     this.warnedQuarantineSkips.clear();
     this.pins = [];
