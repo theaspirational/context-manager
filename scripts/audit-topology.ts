@@ -18,9 +18,11 @@
  * (attachmentsIgnoreSize, toolResultMaxLastN, and foldingStrategy where a pin
  * has a level or cap, for example). For its exact settings, open a copy with
  * its own strategy, `auditOnly: true` and `topologyPolicy: 'report'`, and
- * read getTopologyViolations(). Once a host presents rows, a start under
- * topologyPolicy 'reject' first drops the summaries named here, and those
- * above them, and refuses the store only for what is still crossed then.
+ * read getTopologyViolations(). Once a host presents rows, a start first lets
+ * go of what covers rows that left the window and, under topologyPolicy
+ * 'reject', drops the summaries still crossed and those above them, and
+ * refuses the store only for what is crossed after that. The audit names them
+ * all the same.
  *
  * Usage:
  *   node dist/scripts/audit-topology.js <store-path> [--namespace <ns>] [--json] [--carry-preview[=drain]] [chunking settings] [run settings]
@@ -111,7 +113,7 @@ async function main(): Promise<void> {
     const seen = `${internals.summaries.length} summaries (${Object.entries(levels).map(([k, v]) => `${k}:${v}`).join(' ') || 'none'}), ` +
       `${internals.chunks.length} chunks (${linked} linked to an L1)`;
     if (internals.summaries.length === 0 || (internals.chunks.length > 0 && linked === 0)) {
-      console.error(`⚠️ audit saw ${seen} — ${internals.summaries.length === 0 ? 'a store with no summaries has nothing to audit' : 'no chunk is linked to an L1, so it counted every L1 as live'}; ` +
+      console.error(`⚠️ audit saw ${seen} — ${internals.summaries.length === 0 ? 'a store with no summaries has nothing to audit' : 'no chunk is linked to an L1'}; ` +
         `check the namespace (--namespace agents/<Name>) and that the copy carries the strategy state.`);
     }
     if (json) {

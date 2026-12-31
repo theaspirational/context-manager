@@ -3699,8 +3699,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       if (abortIfStale()) return;
       this.migrateChunkRecords(ctx.messageStore);
       if (abortIfStale()) return;
-      if (this.config.auditOnly) this.rebuildForAudit(ctx.messageStore);
-      else this.rebuildChunks(ctx.messageStore);
+      this.rebuildChunks(ctx.messageStore);
       if (abortIfStale()) return;
       this.releaseRowsThatLeft(ctx);
       if (abortIfStale()) return;
@@ -3708,9 +3707,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       if (abortIfStale()) return;
       this.demoteSplitSummaries(messages, ctx);
       if (abortIfStale()) return;
-      this.assertStoreTopology(messages);
-      // Only that audit reads what rebuildForAudit noted.
-      this.auditFrontier = null;
+      if (this.config.auditOnly) this.auditAsStart(messages, ctx.messageStore);
+      else this.assertStoreTopology(messages);
       // Kick the merge ladder for pre-existing unmerged summaries. Normally a
       // compression/merge completion does this, but a store that boots with a
       // backlog above threshold and an empty queue (e.g. after a pyramid
@@ -3814,7 +3812,6 @@ export class AutobiographicalStrategy implements ResettableStrategy {
   /** Drop every branch-derived mirror without touching durable state. */
   private clearBranchMirrors(): void {
     this.chunks = [];
-    this.auditFrontier = null;
     this._ownedIdsCache = null;
     this.pendingCompression = null;
     this.pendingCompressionWork = null;
@@ -8121,10 +8118,6 @@ export class AutobiographicalStrategy implements ResettableStrategy {
   private _storeOrder = new Map<MessageId, number>();
   /** The listing `_storeOrder` was built from; undefined means none supplied. */
   private _storeOrderSource: ReadonlyArray<{ id: MessageId }> | undefined;
-  /** The messages no record owns that a start would chunk, while an
-   *  audit-only load audits the topology; null at every other time (see
-   *  rebuildForAudit). No chunk, record or queued work stands for them. */
-  private auditFrontier: MessageId[] | null = null;
   /** Load-time audit result (see assertStoreTopology). */
   private topologyViolations: TopologyViolation[] = [];
 
@@ -8225,14 +8218,11 @@ export class AutobiographicalStrategy implements ResettableStrategy {
 
   /** Owned message ids, chunk members first, then live L1 sources: ownership
    *  authority is chunk members ∪ live L1 sourceIds (an L1 is coverage even
-   *  where its chunk record is missing; see ownedMessageIds). While an
-   *  audit-only load audits, the messages a start would chunk count as
-   *  chunk members (auditFrontier). */
+   *  where its chunk record is missing; see ownedMessageIds). */
   private ownedMembers(): { members: MessageId[]; chunkMember: Set<MessageId> } {
     const chunkMember = new Set<MessageId>();
     const members: MessageId[] = [];
     for (const ch of this.chunks) for (const m of ch.messages) if (!chunkMember.has(m.id)) { chunkMember.add(m.id); members.push(m.id); }
-    for (const id of this.auditFrontier ?? []) if (!chunkMember.has(id)) { chunkMember.add(id); members.push(id); }
     const seen = new Set(chunkMember);
     for (const id of this.liveL1Ids()) {
       const s = this.summaryById(id);
@@ -8474,9 +8464,9 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    * the open throws StoreTopologyError on what it names (assertStoreTopology),
    * but once a host presents, an open that isn't audit-only first demotes
    * every summary it names (demoteSplitSummaries) and throws only on what it
-   * still names after that. An audit-only load also counts the messages a
-   * start would chunk as owned (rebuildForAudit); a later call doesn't, so
-   * getTopologyViolations() has what that load found.
+   * still names after that. An audit-only open audits the chunks a start
+   * would cut (auditAsStart), then lets go of them, so for what it found
+   * read getTopologyViolations(): a later call here doesn't count them.
    */
   auditStoreTopology(messages: ReadonlyArray<{ id: MessageId }>): TopologyViolation[] {
     this.refreshStoreOrder(messages);
@@ -8727,6 +8717,30 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       }
       this.rebuildChunks(ctx.messageStore);
     }
+  }
+
+  /** Whether rebuildChunks cuts the frontier in an audit-only open, writing no record (auditAsStart). */
+  private cutForAudit = false;
+
+  /**
+   * An audit-only load's gate: audits the chunks a start under this config
+   * would cut, so that it finds the holes that start finds, then rebuilds
+   * without them. The cut is priced at a multiplier of 1, as a start's is
+   * before its first compile: on a branch switch the store still has the one
+   * the last branch learned.
+   */
+  private auditAsStart(messages: ReadonlyArray<{ id: MessageId }>, store: MessageStoreView): void {
+    const applied = store.getTokenCalibration?.();
+    this.cutForAudit = true;
+    try {
+      if (applied !== undefined) store.setTokenCalibration?.(1);
+      this.rebuildChunks(store);
+      this.assertStoreTopology(messages);
+    } finally {
+      this.cutForAudit = false;
+      if (applied !== undefined) store.setTokenCalibration?.(applied);
+    }
+    this.rebuildChunks(store);
   }
 
   /** Load-time gate: audit, then throw (reject) or record + shout (report). */
@@ -22424,26 +22438,6 @@ export class AutobiographicalStrategy implements ResettableStrategy {
   }
 
   /**
-   * The rebuild of an audit-only load, which notes the messages a start
-   * would chunk (auditFrontier) for the topology audit that follows, so that
-   * the audit finds the holes a start under this config finds. It prices
-   * them at a multiplier of 1, as a start does before its first compile: on
-   * a branch switch the store still has the one the last branch learned. It
-   * leaves no ownership set behind (ownedMessageIds, kept by counts alone).
-   */
-  private rebuildForAudit(store: MessageStoreView): void {
-    const applied = store.getTokenCalibration?.();
-    if (applied !== undefined) store.setTokenCalibration?.(1);
-    this.auditFrontier = [];
-    try {
-      this.rebuildChunks(store);
-    } finally {
-      if (applied !== undefined) store.setTokenCalibration?.(applied);
-      this._ownedIdsCache = null;
-    }
-  }
-
-  /**
    * Rebuild the chunk list: persisted records own the past; the running-sum
    * chunker only extends at the frontier, and a chunk is only ever created
    * once it CLOSES (reaches targetChunkTokens). The trailing partial chunk
@@ -22555,9 +22549,9 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     // ---- 3. Chunk the frontier: compressible messages not owned by any record. ----
     // An audit-only open never mints records: its head window and chunk size
     // are not the resident's, and a record written here would be compressed
-    // by the resident at its next boot. While it loads, it only notes which
-    // messages the chunks would own (rebuildForAudit).
-    if (this.config.auditOnly && !this.auditFrontier) {
+    // by the resident at its next boot. Its topology audit cuts the frontier
+    // for itself, unrecorded (auditAsStart).
+    if (this.config.auditOnly && !this.cutForAudit) {
       this.orderCompressionQueue();
       return;
     }
@@ -22572,13 +22566,6 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     // by the size-based close and the subclass boundary hint below — both
     // persist the boundary identically.
     const closeCurrent = (endExclusive: number): void => {
-      if (this.auditFrontier) {
-        for (const m of currentChunk) this.auditFrontier.push(m.id);
-        currentChunk = [];
-        currentTokens = 0;
-        chunkFilteredStart = endExclusive;
-        return;
-      }
       const chunk: Chunk = {
         index: this.chunks.length,
         startIndex: chunkFilteredStart,
@@ -22591,7 +22578,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       // span is owned and never re-keyed by config drift or restarts. A dry
       // select's chunks stay unrecorded: select() puts the last committing
       // rebuild's chunks back after it.
-      if (this.chunkPersistenceEnabled && !this._dryRunSelect) {
+      if (this.chunkPersistenceEnabled && !this._dryRunSelect && !this.cutForAudit) {
         const record: ChunkRecord = {
           id: `c-${this.chunkIdCounter++}`,
           sourceIds: chunk.messages.map(m => m.id),
@@ -22676,11 +22663,6 @@ export class AutobiographicalStrategy implements ResettableStrategy {
 
     // NOTE: no trailing-partial chunk. An unclosed chunk is not a chunk —
     // it compresses only after the running sum closes it.
-
-    if (this.auditFrontier) {
-      this.orderCompressionQueue();
-      return;
-    }
 
     // ---- 4. L1 holdback: keep the newest X closed chunks out of the
     // speculative queue (default 1). The chunk at the live edge is the one
@@ -22782,6 +22764,9 @@ export class AutobiographicalStrategy implements ResettableStrategy {
   protected lastMessageContainsToolUse(chunk: StoredMessage[]): boolean {
     const last = chunk[chunk.length - 1];
     if (!last) return false;
+    // A message whose content is in the store says it without being read.
+    const facts = factsOf(last);
+    if (facts) return facts.tools?.some(([, result]) => !result) ?? false;
     return last.content.some((b) => b.type === 'tool_use');
   }
 

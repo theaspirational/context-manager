@@ -2572,7 +2572,8 @@ export interface AutobiographicalConfig {
    * window and chunk size. (KnowledgeStrategy, which stores no chunk records,
    * chunks as in any open.) The load's topology audit still counts the
    * messages a start under this config would chunk as owned, so it finds the
-   * holes that start finds. To find those the resident's start finds, give it
+   * holes that start finds, before what a start repairs in a presented window
+   * (`topologyPolicy`). To find those the resident's start finds, give it
    * the resident's whole config: `headWindowTokens`, `recentWindowTokens` and
    * `targetChunkTokens` above all, but anything that prices messages, prunes
    * them or pins them can move a hole. Loading repairs what readers can't use on every

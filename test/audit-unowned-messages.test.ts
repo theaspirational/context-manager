@@ -165,8 +165,11 @@ describe('an audit-only manager that switches branches', () => {
       const { fresh, switched, toMain } = await openBothWays(main, other, multiplier);
       try {
         await toMain(); // throws under the default 'reject' where the audit names a summary
-        // The strategy keeps the store's multiplier until its next compile, so what that compiles is its own matter.
-        if (multiplier !== undefined) return;
+        if (multiplier !== undefined) {
+          const { messageStore } = switched as unknown as { messageStore: { getTokenCalibration(): number } };
+          assert.equal(messageStore.getTokenCalibration(), multiplier, 'the audit leaves the multiplier as it found it');
+          return;
+        }
         // Room for main's own recent window, not for the one the other branch's chunks would give it.
         const budget = { maxTokens: main.length === 2 ? 2400 : 100_000, reserveForResponse: 5 };
         // The content alone: cache markers follow what a manager sent before.
