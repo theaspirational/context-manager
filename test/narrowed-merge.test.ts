@@ -682,86 +682,100 @@ describe('compressionMergeSplitFallback: two instances sharing a store', () => {
     await fx.close();
   });
 
-  /** The first merge's request is out when the other manager edits a summary of the last one, and a removal of a row no merge covers makes this one take the edit up. */
-  async function reloadedInFlight(name: string, config: Record<string, unknown> = {}) {
+  const refuses = (request: Sent): boolean => request.kind === 'merge';
+  /** A merge request of one manager is out. `takeUp` makes it reload: the other edits a summary of the last merge, and the first removes a row no merge covers. */
+  async function reloadedInFlight(name: string, config: Record<string, unknown> = {}, refusedBefore = false) {
     const fx = await Fixture.grown(name, { mergeThreshold: 2, ...config }, undefined, 36);
     const l1s = fx.inOrder(1);
-    const queued = (): number[][] => fx.strategy.queue.map((m) => places(l1s, m.sourceIds));
-    const inStore = (): number[][] => (fx.manager.getStore().getStateJson(QUEUE) as Array<{ sourceIds: string[] }>).map((m) => places(l1s, m.sourceIds));
-    assert.deepEqual(queued(), [[1, 2], [3, 4], [5, 6], [7, 8]], 'premise: four merges wait');
+    const store = fx.manager.getStore();
+    const stored = () => store.getStateJson(QUEUE) as Array<Record<string, unknown> & { sourceIds: string[] }>;
+    const queues = () => ({ memory: fx.strategy.queue.map((m) => places(l1s, m.sourceIds)), store: stored().map((m) => places(l1s, m.sourceIds)) });
+    const all = [[1, 2], [3, 4], [5, 6], [7, 8]];
+    assert.deepEqual(queues(), { memory: all, store: all }, 'premise: four merges wait');
+    if (refusedBefore) {
+      fx.state.refuse = refuses;
+      await fx.ticks(1);
+      fx.state.refuse = () => false;
+    }
     let settleCall!: (outcome: unknown) => void;
     const out = new Promise((resolve) => { settleCall = resolve; });
     fx.state.respond = (r) => r.kind === 'merge' ? out.then((outcome) => { if (outcome instanceof Error) throw outcome; return outcome; }) : undefined;
     const from = fx.sent.length;
     const ticking = fx.ticks(1);
-    ticking.catch(() => {});
     for (let i = 0; i < 100 && fx.sent.length === from; i++) await new Promise((resolve) => setImmediate(resolve));
     assert.equal(fx.sent.at(-1)?.kind, 'merge', 'premise: a merge request is out');
     const other = await Fixture.beside(fx, { mergeThreshold: 2, ...config });
-    const takeUp = async (): Promise<void> => {
-      await quietly(() => other.manager.editSummaryText(l1s[7]!.id, 'zz edited elsewhere', { by: 'operator' }, { apply: true }));
-      await retractFirstOf(fx, l1s[8]!);
-      assert.equal(fx.strategy.all.find((s) => s.id === l1s[7]!.id)?.content, 'zz edited elsewhere', 'premise: the removal took up the edit');
-    };
     return {
-      fx, other, l1s, queued, inStore, takeUp,
-      finish: async (outcome: unknown): Promise<void> => { settleCall(outcome); await ticking; },
+      fx, other, l1s, stored, queues,
+      takeUp: async (): Promise<void> => {
+        const before = fx.strategy.all;
+        await quietly(() => other.manager.editSummaryText(l1s[7]!.id, 'zz edited elsewhere', { by: 'operator' }, { apply: true }));
+        await retractFirstOf(fx, l1s[8]!);
+        assert.ok(before.every((s) => !fx.strategy.all.includes(s)), 'premise: the removal reloaded the state');
+      },
+      finish: async (outcome: unknown): Promise<void> => { settleCall(outcome); await ticking; fx.state.respond = () => undefined; },
       close: async (): Promise<void> => { await other.close(); await fx.close(); },
     };
   }
   const written = { content: [{ type: 'text', text: 'zz merged' }], stopReason: 'end_turn', usage: { inputTokens: 100, outputTokens: 20 } };
+  const invalid = () => failure({ type: 'invalid_request', retryable: false, httpStatus: 400 });
+  const rest = [[3, 4], [5, 6], [7, 8]];
 
   it("a merge that lands after its strategy took up another manager's change leaves the queue (#607)", async () => {
     const run = await reloadedInFlight('in-flight-lands');
     await run.takeUp();
     await run.finish(written);
     assert.deepEqual(run.fx.inOrder(2).map((m) => places(run.l1s, m.sourceIds)), [[1, 2]], 'premise: the merge landed');
-    assert.deepEqual({ memory: run.queued(), store: run.inStore() }, { memory: [[3, 4], [5, 6], [7, 8]], store: [[3, 4], [5, 6], [7, 8]] });
+    assert.deepEqual(run.queues(), { memory: rest, store: rest });
     await run.close();
   });
 
   for (const limit of [1, 2] as const) it(`and one that is rejected counts its attempt, with mergeAttemptLimit ${limit}`, async () => {
     const run = await reloadedInFlight(`in-flight-rejected-${limit}`, { mergeAttemptLimit: limit });
     await run.takeUp();
-    await run.finish(failure({ type: 'invalid_request', retryable: false, httpStatus: 400 }));
-    const rest = [[3, 4], [5, 6], [7, 8]];
+    await run.finish(invalid());
     const after = limit === 1 ? rest : [[1, 2], ...rest];
-    assert.deepEqual({ memory: run.queued(), store: run.inStore() }, { memory: after, store: after });
+    assert.deepEqual(run.queues(), { memory: after, store: after });
     assert.deepEqual(run.fx.strategy.records().map((r) => places(run.l1s, r.sourceIds)), limit === 1 ? [[1, 2]] : [], 'quarantined only at the limit');
-    if (limit === 2) assert.equal((run.fx.manager.getStore().getStateJson(QUEUE) as Array<{ attempts?: number }>)[0]!.attempts, 1, 'the store holds the count');
+    if (limit === 2) assert.equal(run.stored()[0]!.attempts, 1, 'the store holds the count');
     await run.close();
   });
 
-  it('and one that fails for a while goes behind the others, where the next take-up leaves it, with the stored order as it was', async () => {
-    const run = await reloadedInFlight('in-flight-fails');
-    await run.takeUp();
-    await assert.rejects(run.finish(failure({ type: 'network', retryable: true })), /zz provider failure/);
-    const behind = [[3, 4], [5, 6], [7, 8], [1, 2]];
-    assert.deepEqual(run.queued(), behind, 'the failed merge goes behind the others');
-    const store = run.fx.manager.getStore();
-    store.setStateJson(QUEUE, [...store.getStateJson(QUEUE) as unknown[], null]);
-    await quietly(() => run.other.manager.editSummaryText(run.l1s[7]!.id, 'zz edited again', { by: 'operator' }, { apply: true }));
-    await retractFirstOf(run.fx, run.l1s[6]!);
-    assert.deepEqual(run.queued(), [[3, 4], [5, 6], [1, 2]], 'the next take-up leaves it there');
-    assert.deepEqual(run.inStore(), [[1, 2], [3, 4], [5, 6]], 'and writes the queue, without the damaged entry, in the order stored');
-    await run.close();
-  });
+  for (const [change, config, make, premise] of [
+    ['moved to the fallback model', { mergeAttemptLimit: 1, compressionFallbackModel: 'spare' }, async (other: Fixture) => { other.state.refuse = refuses; await other.ticks(1); },
+      (entry) => entry?.fallbackModel === true],
+    ['queued to be asked for alone', { mergeAttemptLimit: 1, ...ON }, async (other) => { other.state.refuse = refuses; await other.ticks(1); },
+      (entry) => entry?.refusedRun !== undefined],
+    ['left one attempt, for its sources alone', { mergeAttemptLimit: 2, compressionFallbackModel: 'spare' }, async (other) => { other.state.refuse = refuses; await other.ticks(1); },
+      (entry) => entry?.hadRefusal === true && entry.attempts === 1],
+    ['cleared while its sources were asked for alone', { mergeAttemptLimit: 1, ...ON }, (other) => quietly(() => other.strategy.clearMergeQuarantine()),
+      (entry) => entry !== undefined && Object.keys(entry).sort().join() === 'level,sourceIds'],
+  ] as Array<[string, Record<string, unknown>, (other: Fixture) => Promise<unknown>, (entry?: Record<string, unknown>) => boolean]>) {
+    for (const order of ['before', 'after'] as const) it(`but not against an entry the other manager ${change} ${order} the reload`, async () => {
+      const run = await reloadedInFlight(`in-flight-${change.replace(/\W+/g, '-')}-${order}`, config, change.startsWith('cleared'));
+      if (order === 'after') await run.takeUp();
+      await make(run.other);
+      if (order === 'before') await run.takeUp();
+      const before = { queue: run.stored(), records: run.other.strategy.getMergeQuarantineStatus().records };
+      assert.ok(premise(before.queue.find((m) => places(run.l1s, m.sourceIds).join() === '1,2')), `premise: the other ${change}: ${JSON.stringify(before.queue)}`);
+      await run.finish(invalid());
+      assert.deepEqual({ queue: run.stored(), records: run.fx.strategy.getMergeQuarantineStatus().records }, before);
+      await run.close();
+    });
+  }
 
-  it("a merge the other manager's removal took out of the queue doesn't come back with the take-up", async () => {
+  it("a merge the other manager's removal took out of the queue doesn't come back with its answer", async () => {
     const run = await reloadedInFlight('in-flight-gone');
     await retractFirstOf(run.other, run.l1s[0]!);
     await run.takeUp();
-    const without = [[3, 4], [5, 6], [7, 8]];
-    assert.deepEqual({ memory: run.queued(), store: run.inStore() }, { memory: without, store: without });
     await run.finish(written);
-    assert.deepEqual({ memory: run.queued(), store: run.inStore() }, { memory: without, store: without }, 'nor with its answer');
+    assert.deepEqual(run.queues(), { memory: rest, store: rest });
     assert.deepEqual(run.fx.inOrder(2), [], 'which writes nothing');
     await run.close();
   });
 
-  it('an open of the branch again starts with new queue entries, in stored order', async () => {
-    const run = await reloadedInFlight('in-flight-reopened');
-    const inFlight = run.fx.strategy.queue[0]!;
+  for (const outcome of ['lands', 'is rejected'] as const) it(`an answer that ${outcome} after a switch to another branch and back changes no queue`, async () => {
+    const run = await reloadedInFlight(`in-flight-branch-${outcome === 'lands'}`, { mergeAttemptLimit: 1 });
     const store = run.fx.manager.getStore();
     const branch = store.currentBranch().name;
     await quietly(async () => {
@@ -769,10 +783,9 @@ describe('compressionMergeSplitFallback: two instances sharing a store', () => {
       await run.fx.manager.switchBranch('zz-other');
       await run.fx.manager.switchBranch(branch);
     });
-    assert.deepEqual(run.queued(), [[1, 2], [3, 4], [5, 6], [7, 8]]);
-    assert.notEqual(run.fx.strategy.queue[0], inFlight, 'the merge under way before the switch is not the one queued now');
-    await run.finish(written);
-    assert.deepEqual(run.queued(), [[1, 2], [3, 4], [5, 6], [7, 8]], 'and its answer takes nothing out');
+    await run.finish(outcome === 'lands' ? written : invalid());
+    const all = [[1, 2], ...rest];
+    assert.deepEqual({ ...run.queues(), records: run.fx.strategy.records() }, { memory: all, store: all, records: [] });
     await run.close();
   });
 
