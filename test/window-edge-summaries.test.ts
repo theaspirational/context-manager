@@ -894,13 +894,19 @@ describe('a call and its results, where a window holds part of a summary', () =>
 describe('a head window raised after a topic reset, inside a summary written before (#567)', () => {
   // Compressed with the head window off, a summary can cover messages on both
   // sides of the topic change. Opened again with a larger head, the store has
-  // its head in the middle of that summary.
+  // its head in the middle of that summary. The windows hold at chunk coverage
+  // as in production, unlike in the other fixtures here.
+  class Held extends Edges {
+    protected override windowsHoldAtCoverage(): boolean {
+      return true;
+    }
+  }
   async function reopened(select: 'kv-unified' | 'kv-stable', mergeThreshold: number) {
     const path = `${STORE}-${process.pid}-${stores++}`;
     made.push(path);
     const membrane = { complete: async () => ({ stopReason: 'end_turn', content: [{ type: 'text', text: 'a memory' }] }) };
     const open = async (headWindowTokens: number) => {
-      const strategy = new Edges({
+      const strategy = new Held({
         compressionModel: 'test-compression-model', ...ALL_SELECTS[select], mergeThreshold,
         headWindowTokens, recentWindowTokens: 500, targetChunkTokens: 1_000, l1HoldbackChunks: 0,
       } as never);
@@ -940,9 +946,10 @@ describe('a head window raised after a topic reset, inside a summary written bef
           assert.deepEqual(head.filter((id) => !raw.includes(id)), [], 'the head goes out raw');
           const covered = new Set([...raw, ...summaries.flatMap((id) => [...strategy.leavesOf(id)])]);
           assert.deepEqual(all.filter((m) => !covered.has(m.id)), [], 'and nothing is left out');
-          compiles.push({ raw, summaries, floor: manager.getRenderStats()?.planVsActual?.floorTokens });
+          const order = provenance!.messages.flatMap((m) => (m.kind === 'raw' ? m.bodies.map((b) => b.messageId) : m.kind === 'summary' ? m.summaries.map((x) => x.id) : [m.kind]));
+          compiles.push({ order, floor: manager.getRenderStats()?.planVsActual?.floorTokens });
         }
-        assert.equal(strategy.getStats().acrossFallbacks, 3, 'premise: no compile fits without the summary');
+        assert.equal(strategy.getStats().acrossFallbacks, 3, 'all three compiles took the window fallback');
         assert.ok(compiles.every((c) => c.floor! > 0), `${select} reports its floor`);
         sent[select] = compiles;
         await manager.close();
