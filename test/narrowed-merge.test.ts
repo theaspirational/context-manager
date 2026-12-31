@@ -625,6 +625,27 @@ describe('compressionMergeSplitFallback: two instances sharing a store', () => {
     await reopened.fx.close();
   });
 
+  it('a removal that takes no merge out takes up the refusal the other counted, and writes no queue', async (t) => {
+    const g = await group('removal-none');
+    refuseMergesShowing(g, [1]);
+    g.fx.strategy.queueMerge(2, g.sources.map((s) => s.id));
+    const other = { ...g, fx: await Fixture.beside(g.fx, ON) };
+    await g.fx.ticks(1);
+    const attempts = ({ fx }: Group) => fx.strategy.queue.map((m) => m.attempts ?? 0);
+    assert.deepEqual({ one: attempts(g), other: attempts(other) }, { one: [1], other: [0] }, 'premise: one counted a refusal the other has not read');
+    const store = g.fx.manager.getStore();
+    const last = g.after.at(-1)!;
+    const write = t.mock.method(store, 'setStateJson');
+    await retractFirstOf(other.fx, last);
+    const written = write.mock.calls.filter((call) => call.arguments[0] === QUEUE);
+    write.mock.restore();
+    assert.ok(!other.fx.strategy.all.some((s) => s.id === last.id), 'premise: the removal dropped a summary no merge waits for');
+    assert.equal(written.length, 0, 'the queue is not written');
+    assert.deepEqual({ waiting: waiting(other), attempts: attempts(other) }, { waiting: [[1, 2, 3, 4, 5, 6]], attempts: [1] }, 'memory takes up the count');
+    await other.fx.close();
+    await g.fx.close();
+  });
+
   for (const unread of [false, true]) it(`a removal that ${unread ? "can't read" : 'reads'} the stored queue leaves the failed merge behind the others`, async (t) => {
     t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
     const fx = await Fixture.grown(`removal-behind-${unread}`, { mergeThreshold: 2 }, undefined, 36);
@@ -634,10 +655,12 @@ describe('compressionMergeSplitFallback: two instances sharing a store', () => {
     fx.state.respond = (r) => r.kind === 'merge' && r.text.includes('raw-0 ') ? failure({ type: 'network', retryable: true }) : undefined;
     await assert.rejects(fx.ticks(1), /zz provider failure/);
     assert.deepEqual(queued(), [[3, 4], [5, 6], [7, 8], [1, 2]], 'premise: the failed merge went behind the others');
-    const failed = fx.strategy.queue.at(-1);
+    const failed = fx.strategy.queue.at(-1)!;
+    const failedIds = failed.sourceIds;
     await (unread ? retractUnread : retractFirstOf)(fx, l1s[5]!);
     assert.deepEqual(queued(), [[3, 4], [7, 8], [1, 2]], 'only the merge of the dropped summary goes');
     assert.equal(fx.strategy.queue.at(-1), failed, 'and the failed one is still the same object, as a merge in flight has to be');
+    assert.equal(failed.sourceIds, failedIds, 'with the same list of sources');
     t.mock.timers.setTime(Date.now() + 60_000);
     await assert.rejects(fx.ticks(6), /zz provider failure/);
     assert.deepEqual(fx.inOrder(2).map((m) => places(l1s, m.sourceIds)), [[3, 4], [7, 8]],
