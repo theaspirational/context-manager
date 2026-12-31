@@ -10547,9 +10547,14 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         // The entry may have moved during reconciliation, or executeMerge
         // may already have discarded it or reloaded the whole branch mirror.
         // After a reload another object holds the entry. A written merge pays
-        // for it whatever its retry fields say (#607).
+        // for it whatever its retry fields say, and for a quarantine record
+        // another manager queued it under. That is swept while the entry is
+        // still queued, or the sweep's merge check could offer the group
+        // again: the live sources may not be marked merged yet (#607).
+        const replaced = merged && !this.mergeQueue.includes(merge);
+        if (replaced) this.sweepPaidOffMergeQuarantine();
         if (this.mergeQueue[0] === merge) this.dequeueMerge();
-        else if (merged || this.mergeQueue.includes(merge)) this.removeMerge(merge);
+        else if (replaced || this.mergeQueue.includes(merge)) this.removeMerge(merge);
         this.mergeFailureOrder.delete(mergeFailureKey(merge));
         // Only a written merge is a landing. A skip before the call (a stale
         // entry, a missing source, a crossed merge refused) made no call, so

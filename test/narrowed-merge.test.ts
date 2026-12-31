@@ -587,6 +587,7 @@ describe('compressionMergeSplitFallback: two instances sharing a store', () => {
     return { g, other };
   }
   const QUEUE = 'default/autobio:mergeQueue';
+  const RECORDS = 'default/autobio:merge-quarantine';
   const retractFirstOf = (fx: Fixture, summary: SummaryEntry) => quietly(() => { fx.manager.retractRows([summary.sourceIds[0]!], { undone: true }); });
   async function retractUnread(fx: Fixture, summary: SummaryEntry): Promise<void> {
     const store = fx.manager.getStore() as unknown as { getStateJson?: (id: string) => unknown };
@@ -686,7 +687,13 @@ describe('compressionMergeSplitFallback: two instances sharing a store', () => {
     ['leaves the entry as it was', {}, async () => {}, (entry) => Object.keys(entry).sort().join() === 'level,sourceIds'],
     ['counts a refusal of it', { mergeAttemptLimit: 3 }, (other) => other.ticks(1), (entry) => entry.attempts === 1 && entry.hadRefusal === true],
     ['queues it to be asked for alone', { mergeAttemptLimit: 1, ...ON }, (other) => other.ticks(1), (entry) => entry.refusedRun !== undefined],
-  ] as Array<[string, Record<string, unknown>, (other: Fixture) => Promise<unknown>, (entry: Record<string, unknown>) => boolean]>) {
+    ['queues it again behind the others', { mergeAttemptLimit: 1 }, async (other) => {
+      other.state.respond = (r) => r.kind === 'merge' ? failure({ type: 'invalid_request', httpStatus: 400, retryable: false }) : undefined;
+      await other.ticks(1);
+      assert.equal(other.strategy.records().length, 1, 'premise: the other quarantined it');
+      await quietly(() => other.strategy.clearMergeQuarantine());
+    }, (entry, queue) => queue.indexOf(entry) === 3],
+  ] as Array<[string, Record<string, unknown>, (other: Fixture) => Promise<unknown>, (entry: Record<string, unknown>, queue: Array<Record<string, unknown>>) => boolean]>) {
     it(`a merge that lands after its strategy reloaded for the other's changes leaves the queue, where the other ${meanwhile} (#607)`, async () => {
       const fx = await Fixture.grown(`in-flight-${meanwhile.replace(/\W+/g, '-')}`, { mergeThreshold: 2, ...config }, undefined, 36);
       const l1s = fx.inOrder(1);
@@ -710,13 +717,21 @@ describe('compressionMergeSplitFallback: two instances sharing a store', () => {
       const before = fx.strategy.all;
       await retractFirstOf(fx, l1s[8]!);
       assert.ok(before.every((s) => !fx.strategy.all.includes(s)), 'premise: the removal reloaded the state');
-      const entry = stored().find((m) => places(l1s, m.sourceIds).join() === '1,2');
-      assert.ok(entry && premise(entry), `premise: the other ${meanwhile}: ${JSON.stringify(entry)}`);
+      const queue = stored();
+      const entry = queue.find((m) => places(l1s, m.sourceIds).join() === '1,2');
+      assert.ok(entry && premise(entry, queue), `premise: the other ${meanwhile}: ${JSON.stringify(queue)}`);
+      const others = queue.filter((m) => m !== entry);
+      assert.deepEqual(others.map((m) => places(l1s, m.sourceIds)), rest, 'premise: the other three merges wait');
+      // Seven hours on, the chunk the removal reopened is old enough for a record that nothing tries to make the report critical.
+      const debt = () => fx.strategy.getCompressionDebt(Date.now() + 7 * 60 * 60 * 1000);
+      assert.equal(debt().state, 'degraded', 'premise: an old chunk waits');
 
       land(answer('end_turn', [{ type: 'text', text: 'zz merged' }]));
       await ticking;
       assert.deepEqual(fx.inOrder(2).map((m) => places(l1s, m.sourceIds)), [[1, 2]], 'premise: the merge landed');
-      assert.deepEqual(queues(), { memory: rest, store: rest });
+      assert.deepEqual({ memory: fx.strategy.queue, store: stored() }, { memory: others, store: others }, 'its entry alone left the queue');
+      assert.deepEqual({ state: debt().state, records: debt().mergeQuarantineCount, stored: fx.manager.getStore().getStateJson(RECORDS) ?? [] },
+        { state: 'degraded', records: 0, stored: [] }, 'and no quarantine record of it is left');
       await other.close();
       await fx.close();
     });
