@@ -33,6 +33,7 @@ afterEach(() => {
 interface Lane {
   summaries: SummaryEntry[];
   mergeQueue: Array<{ level: number; sourceIds: string[] }>;
+  chunks: Array<{ compressed: boolean; summaryId?: string }>;
   checkMergeThreshold(): void;
   writeStoredSummary(entry: SummaryEntry, operation: string, what: string): void;
 }
@@ -124,6 +125,27 @@ describe('a merge source a stored parent still lists', () => {
       const again = await open(store);
       assert.deepEqual(l2s(again.lane.summaries), theirs, 'the next open keeps it');
       again.manager.close();
+    } finally { store.close(); }
+  });
+
+  it('is dropped, not parented, where the store lost it and kept the parent: its chunk is compressed again', async () => {
+    const store = JsStore.openOrCreate({ path: join(dir, 'store') });
+    try {
+      const run = await open(store);
+      say(run.manager, 24);
+      await run.manager.compile();
+      for (let i = 0; i < 4; i++) await run.manager.tick();
+      const child = run.lane.summaries.find((s) => s.id === 'L1-1')!;
+      delete child.mergedInto;
+      run.lane.checkMergeThreshold();
+      assert.equal(run.lane.mergeQueue[0]?.sourceIds[0], 'L1-1', 'premise: the child is offered to a merge');
+      assert.ok(run.lane.chunks.some((c) => c.summaryId === 'L1-1'), 'premise: its chunk is compressed');
+      store.setStateJson(SUMMARIES, stored(store).filter((s) => s.id !== 'L1-1'));
+
+      await run.manager.tick();
+      assert.ok(warned.some((line) => line.includes('missing from the store') && line.includes('(L1-1)')), `the skip is said: ${JSON.stringify(warned)}`);
+      assert.deepEqual(run.lane.chunks.filter((c) => c.summaryId === 'L1-1'), [], 'its chunk is no longer held as compressed');
+      run.manager.close();
     } finally { store.close(); }
   });
 });

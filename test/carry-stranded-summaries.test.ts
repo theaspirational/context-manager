@@ -279,8 +279,8 @@ describe('the carry rule, in the merge check', () => {
   });
 
   it('carries nothing the store holds differently: a summary another instance sharing it has parented or dropped', () => {
-    const stored = (edit: (summaries: SummaryEntry[]) => SummaryEntry[]) => {
-      const p = new Probe({ carryStrandedSummaries: true }).lay(RAGGED);
+    const over = (edit: (summaries: SummaryEntry[]) => SummaryEntry[], carryStrandedSummaries = true) => {
+      const p = new Probe({ carryStrandedSummaries }).lay(RAGGED);
       // The store's own list of summaries, which this instance's writes reach as a store's would.
       const list = edit(structuredClone(p.all));
       Object.assign((p as unknown as { store: object }).store, {
@@ -288,6 +288,10 @@ describe('the carry rule, in the merge check', () => {
         appendToStateJson: (_id: string, entry: SummaryEntry) => { list.push(structuredClone(entry)); },
         editStateItem: (_id: string, at: number, payload: Buffer) => { list[at] = JSON.parse(payload.toString('utf8')); },
       });
+      return p;
+    };
+    const stored = (edit: (summaries: SummaryEntry[]) => SummaryEntry[]) => {
+      const p = over(edit);
       p.check();
       return p.carriedFrom('s').length;
     };
@@ -298,6 +302,13 @@ describe('the carry rule, in the merge check', () => {
     assert.equal(stored(listing(4)), 0, 'listed by a stored summary one level up, though no pointer says so (#591)');
     assert.equal(stored(listing(5)), 2, 'control: one two levels up is no parent of it');
     assert.equal(stored((list) => list), 2, 'control: held there as here, it is carried');
+    // With the option off, so that the report would list s rather than leave it to the next carry.
+    const told = (level: number) => {
+      const p = over(listing(level), false);
+      return [p.getStrandedSummaries().summaries!.some((x) => x.id === 's'), p.previewCarries().steps!.some((x) => x.kind === 'carry' && x.id === 's')];
+    };
+    assert.deepEqual(told(4), [false, false], 'nor do the report and the preview name it');
+    assert.deepEqual(told(5), [true, true], 'control: both name it where its lister is two levels up');
   });
 
   it('carries nothing while the compression quarantine can\'t be read, and the check goes on', () => {

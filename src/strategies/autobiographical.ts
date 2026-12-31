@@ -10831,7 +10831,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         const parent = getSummaryParentId(item);
         if (typeof parent === 'string' && parent) parented.add(item.id);
       }
-      for (const id of listedOneLevelUp(stored as Array<SummaryEntry | null>, sources)) parented.add(id);
+      // Not one the store no longer holds: that is dropped, and the caller rebuilds its chunks.
+      for (const id of listedOneLevelUp(stored as Array<SummaryEntry | null>, sources)) if (listed.has(id)) parented.add(id);
       dropped = listed.size < ids.size;
     }
     if (parented.size > held || dropped) this.takeUpStoreState();
