@@ -587,14 +587,30 @@ describe('compressionMergeSplitFallback: two instances sharing a store', () => {
     return { g, other };
   }
   const QUEUE = 'default/autobio:mergeQueue';
-  const retractFirst = ({ fx, sources }: Group) => quietly(() => { fx.manager.retractRows([sources[0]!.sourceIds[0]!], { undone: true }); });
+  const retractFirstOf = (fx: Fixture, summary: SummaryEntry) => quietly(() => { fx.manager.retractRows([summary.sourceIds[0]!], { undone: true }); });
+  async function retractUnread(fx: Fixture, summary: SummaryEntry): Promise<void> {
+    const store = fx.manager.getStore() as unknown as { getStateJson?: (id: string) => unknown };
+    const before = store.getStateJson!(QUEUE);
+    const read = store.getStateJson!.bind(store);
+    store.getStateJson = (id) => {
+      if (id === QUEUE) throw new Error('zz the queue is unreadable');
+      return read(id);
+    };
+    const { lines } = await retractFirstOf(fx, summary).finally(() => { delete store.getStateJson; });
+    assert.ok(lines.some((line) => line.includes('zz the queue is unreadable')), `the failure is logged: ${lines.join('\n')}`);
+    assert.deepEqual(store.getStateJson!(QUEUE), before, 'the stored queue is left as it was');
+  }
 
-  it("a removal through the one that didn't narrow the group keeps the try it doesn't touch (#590)", async () => {
+  it("a removal through the one that didn't narrow the group keeps the try it doesn't touch (#590)", async (t) => {
     const { g, other } = await narrowedBeside('removal');
     const store = g.fx.manager.getStore();
     const kept = (store.getStateJson(QUEUE) as unknown[])[1];
     store.setStateJson(QUEUE, [...store.getStateJson(QUEUE) as unknown[], null, { level: 2, sourceIds: 'zz' }]);
-    await retractFirst(other);
+    const write = t.mock.method(store, 'setStateJson');
+    await retractFirstOf(other.fx, g.sources[0]!);
+    const written = write.mock.calls.filter((call) => call.arguments[0] === QUEUE).map((call) => call.arguments[1]);
+    write.mock.restore();
+    assert.deepEqual(written[0], [kept], 'the removal itself writes the queue without the first half and the damaged entries');
     assert.ok(!other.fx.strategy.all.some((s) => s.id === g.sources[0]!.id), 'premise: the removal dropped the first summary');
     const pair = { level: 2, sourceIds: g.sources.slice(1, 3).map((s) => s.id) };
     assert.deepEqual(store.getStateJson(QUEUE), [kept, pair],
@@ -618,22 +634,25 @@ describe('compressionMergeSplitFallback: two instances sharing a store', () => {
     fx.state.respond = (r) => r.kind === 'merge' && r.text.includes('raw-0 ') ? failure({ type: 'network', retryable: true }) : undefined;
     await assert.rejects(fx.ticks(1), /zz provider failure/);
     assert.deepEqual(queued(), [[3, 4], [5, 6], [7, 8], [1, 2]], 'premise: the failed merge went behind the others');
-    const store = fx.manager.getStore() as unknown as { getStateJson?: (id: string) => Array<{ sourceIds: string[] }> };
-    const before = store.getStateJson!(QUEUE);
-    const read = store.getStateJson!.bind(store);
-    store.getStateJson = (id) => {
-      if (id === QUEUE) throw new Error('zz the queue is unreadable');
-      return read(id);
-    };
-    const { lines } = await quietly(() => { fx.manager.retractRows([l1s[5]!.sourceIds[0]!], { undone: true }); })
-      .finally(() => { delete store.getStateJson; });
-    assert.ok(lines.some((line) => line.includes('zz the queue is unreadable')), `the failure is logged: ${lines.join('\n')}`);
-    assert.deepEqual(store.getStateJson!(QUEUE), before);
+    await retractUnread(fx, l1s[5]!);
     t.mock.timers.setTime(Date.now() + 60_000);
     await assert.rejects(fx.ticks(6), /zz provider failure/);
     assert.deepEqual(fx.inOrder(2).map((m) => places(l1s, m.sourceIds)), [[3, 4], [7, 8]],
       'the others merge before it is tried again, and nothing merges over the dropped summary');
-    assert.ok(!store.getStateJson!(QUEUE).some((m) => m.sourceIds.includes(l1s[5]!.id)), 'whose entry is gone');
+    const stored = fx.manager.getStore().getStateJson(QUEUE) as Array<{ sourceIds: string[] }>;
+    assert.ok(!stored.some((m) => m.sourceIds.includes(l1s[5]!.id)), 'whose entry is gone');
+    await fx.close();
+  });
+
+  it("a removal that can't read the stored queue still lets the summaries it leaves be queued again", async () => {
+    const fx = await Fixture.grown('removal-unread-group', { mergeThreshold: 6 }, undefined, 24);
+    const l1s = fx.inOrder(1);
+    assert.deepEqual(fx.strategy.queue.map((m) => places(l1s, m.sourceIds)), [[1, 2, 3, 4, 5, 6]], 'premise: one merge of all six waits');
+    await retractUnread(fx, l1s[0]!);
+    await fx.ticks(5);
+    const now = fx.inOrder(1);
+    assert.ok(!now.some((s) => s.id === l1s[0]!.id), 'premise: the first summary was made again');
+    assert.deepEqual(fx.inOrder(2).map((m) => places(now, m.sourceIds)), [[1, 2, 3, 4, 5, 6]], 'the new summary merges with the other five');
     await fx.close();
   });
 

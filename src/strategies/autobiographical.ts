@@ -10025,15 +10025,24 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    * another instance sharing the store may have queued merges since, which
    * this one didn't hear (#590). An entry the load wouldn't keep
    * (readableMergeQueue) goes too. Memory takes the entries that stay, in its
-   * own retry order (installMergeQueue). A read that throws leaves the queue
-   * as it was, in the store and in memory, as a write that didn't land does:
-   * a merge of a dropped summary still in it is skipped when its turn comes
-   * (executeMerge).
+   * own retry order (installMergeQueue). Where the read throws, the stored
+   * queue is left as it is and memory drops its own merges of a dropped
+   * summary, in the same order: one left there would keep its other sources
+   * from being queued again. The error is thrown on.
    */
   private unqueueMergesOfDropped(): void {
-    const stored: unknown[] = this.store ? this.readMergeOfferQueue() : this.mergeQueue;
     // The summaries are written by now, so one that was dropped isn't among them.
-    const kept = this.readableMergeQueue(stored, this.summaryIndex());
+    const summaries = this.summaryIndex();
+    let stored: unknown[];
+    try {
+      stored = this.store ? this.readMergeOfferQueue() : this.mergeQueue;
+    } catch (error) {
+      const rotated = this.rotatedMergeQueues.has(this.mergeQueue);
+      this.mergeQueue = this.readableMergeQueue(this.mergeQueue, summaries);
+      if (rotated) this.rotatedMergeQueues.add(this.mergeQueue);
+      throw error;
+    }
+    const kept = this.readableMergeQueue(stored, summaries);
     if (kept.length === stored.length) this.installMergeQueue(kept);
     else this.writeUnfolded(this.mergeQueueStateId, kept, () => this.installMergeQueue(kept));
   }
