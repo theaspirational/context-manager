@@ -22,6 +22,7 @@ import type {
 import { BlobManager } from './blob-manager.js';
 import { bodyBoundsIn, bodyEnd, bodyStart, continuesBody } from './body-runs.js';
 import { contentForWrite, wellFormedContent } from './well-formed-content.js';
+import { imagePrice, isImageBlock } from './inline-images.js';
 import { storedJson } from './stored-json.js';
 
 /** Whether content, written or stored, holds a top-level block of `type`; content that isn't an array holds none. */
@@ -1516,7 +1517,8 @@ export class MessageStore {
   private computeBlockTokensRaw(block: ContentBlock): number {
     switch (block.type) {
       case 'text':
-        return this.tokenEstimator(block.text);
+        // The text block carrying a Responses image_generation_call sends its image.
+        return isImageBlock(block) ? imagePrice(block) : this.tokenEstimator(block.text);
       case 'thinking': {
         // Stamped price wins. Otherwise a signed block is a FULL chain of
         // thought whatever its visible text says (empty under

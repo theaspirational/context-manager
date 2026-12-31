@@ -9,7 +9,7 @@
 import type { JsStore } from '@animalabs/chronicle';
 import type { ContentBlock } from '@animalabs/membrane';
 import type { MessageMetadata, StoredMessage, StoredMessageInternal } from './types/index.js';
-import { imagesIn, inlineImageBytes } from './inline-images.js';
+import { imagePrice, imagesIn, inlineImageBytes, isImageBlock } from './inline-images.js';
 import { holdsSystemChange } from './system-changes.js';
 
 /** A tool call or result: its place in the content, whether it's a result, its id, and a call's tool. */
@@ -76,7 +76,7 @@ export function staticSalience(msg: StoredMessage): number {
       input?: unknown;
       content?: unknown;
     };
-    switch (b.type) {
+    switch (isImageBlock(block) ? 'image' : b.type) {
       case 'text': {
         const t = b.text ?? '';
         totalChars += t.length;
@@ -105,13 +105,13 @@ export function staticSalience(msg: StoredMessage): number {
         externalChars += n;
         break;
       }
-      case 'image':
-      case 'generated_image': {
+      case 'image': {
         // Estimate parity with the renderer's flat image cost. An image is
         // payload a summary can't carry, so it counts as fully externalized,
         // wherever its bytes sit: an image's in a blob, at a URL or inline,
-        // a generated image's always inline. A generated image goes to the
-        // provider as an image and is priced as one.
+        // a generated image's always inline. A generated image, an
+        // `image_generation_call`'s included, goes to the provider as an
+        // image and is priced as one.
         totalChars += 6400; // ≈1600 tokens × 4 chars
         externalChars += 6400;
         break;
@@ -143,8 +143,7 @@ export function measure(message: StoredMessage, rawTokens: (block: ContentBlock)
     if (block.type === 'tool_use') tools.push([i, false, block.id, block.name]);
     else if (block.type === 'tool_result') tools.push([i, true, block.toolUseId]);
     for (const image of imagesIn([block])) {
-      const price = image.type === 'generated_image' ? 1600 : (image as { tokenEstimate?: number }).tokenEstimate ?? 1600;
-      images.push([block.type === 'tool_result' ? block.toolUseId : null, inlineImageBytes(image), price]);
+      images.push([block.type === 'tool_result' ? block.toolUseId : null, inlineImageBytes(image), imagePrice(image)]);
     }
   });
   if (tools.length > 0) facts.tools = tools;
@@ -434,7 +433,7 @@ interface Columns {
 }
 
 /** Counts up whenever what a fact holds, or how one is measured, changes. */
-const VERSION = 6;
+const VERSION = 7;
 
 export function encode(messages: readonly LightMessage[]): string {
   const seen = new Map<string, number>();

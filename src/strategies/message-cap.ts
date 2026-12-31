@@ -5,6 +5,7 @@
  * reads them back, can't drift apart. Each strategy passes its own estimate.
  */
 import type { ContentBlock } from '@animalabs/membrane';
+import { isImageBlock } from '../inline-images.js';
 import { isEmptyTextBlock, releaseVanishedRawForms } from '../raw-forms.js';
 import type { MessageStoreView, StoredMessage } from '../types/index.js';
 
@@ -94,7 +95,9 @@ function safeSlice(str: string, start: number, end: number): string {
  *   every tool use): cut with the same suffix, or past the cap given its own
  *   omission notice in place of its content. An empty one stays as it is,
  *   since it loses nothing.
- * - Every other block passes through.
+ * - Every other block passes through, as does the text block carrying a
+ *   Responses `image_generation_call`: it's an image (isImageBlock), which the
+ *   live-image limits govern.
  *
  * Returns `content` itself when every block survives unchanged, as when the
  * estimate passes the cap with nothing to cut: the autobiographical
@@ -123,7 +126,7 @@ export function capContent(
   let markedOmission = false;
 
   for (const block of content) {
-    if (block.type === 'text') {
+    if (block.type === 'text' && !isImageBlock(block)) {
       if (isEmptyTextBlock(block)) {
         const text = (block as { text?: unknown }).text;
         const length = typeof text === 'string' ? text.length : 0;

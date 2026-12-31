@@ -8,18 +8,42 @@ import type { ContentBlock } from '@animalabs/membrane';
 import { releaseEditedRawForms } from './raw-forms.js';
 
 /**
- * True for a block a provider receives as an image: an `image` block, or a
+ * The base64 image an OpenAI Responses `image_generation_call` holds in its
+ * `result`. membrane has no block for the item, so it rides whole as the
+ * `rawItem` of a text block with no text (see raw-forms.ts), and its replay
+ * sends the image again. Undefined for any other block, and for a call that
+ * holds no image, such as a failed one.
+ */
+function generationCallImage(block: { type?: unknown }): string | undefined {
+  if (block.type !== 'text') return undefined;
+  const item = (block as { rawItem?: { type?: unknown; result?: unknown } | null }).rawItem;
+  if (item?.type !== 'image_generation_call') return undefined;
+  return typeof item.result === 'string' && item.result.length > 0 ? item.result : undefined;
+}
+
+/**
+ * True for a block a provider receives as an image: an `image` block, a
  * `generated_image` (an image a model produced, which membrane sends back
- * as an image).
+ * as an image), or the text block that carries a Responses
+ * `image_generation_call` with its image.
  */
 export function isImageBlock(block: { type?: unknown }): boolean {
-  return block.type === 'image' || block.type === 'generated_image';
+  return block.type === 'image' || block.type === 'generated_image' || generationCallImage(block) !== undefined;
+}
+
+/**
+ * An image's price before calibration, as MessageStore prices it: an `image`
+ * at its stamp or 1,600, and one a model produced at 1,600 whatever it
+ * carries.
+ */
+export function imagePrice(image: ContentBlock): number {
+  return image.type === 'image' ? image.tokenEstimate ?? 1600 : 1600;
 }
 
 /**
  * Inline payload characters of an image: a base64 source, a `data:` URL
- * source, or a `data` field beside `mimeType`, as a generated image carries.
- * 0 for a remote URL.
+ * source, a `data` field beside `mimeType`, as a generated image carries, or
+ * an `image_generation_call`'s `result`. 0 for a remote URL.
  */
 export function inlineImageBytes(block: unknown): number {
   const image = block as { data?: unknown; source?: { data?: unknown; url?: unknown } };
@@ -29,13 +53,15 @@ export function inlineImageBytes(block: unknown): number {
     const comma = src.url.indexOf(',');
     return comma < 0 ? src.url.length : src.url.length - comma - 1;
   }
-  return typeof image.data === 'string' ? image.data.length : 0;
+  if (typeof image.data === 'string') return image.data.length;
+  return generationCallImage(block as { type?: unknown })?.length ?? 0;
 }
 
 /**
  * What identifies an image whatever copies of its block are made: a base64
- * source's data, a URL source's URL, or a generated image's data; otherwise
- * its source object, or the block itself.
+ * source's data, a URL source's URL, a generated image's data, or an
+ * `image_generation_call`'s result; otherwise its source object, or the block
+ * itself.
  */
 export function imagePayload(block: ContentBlock): unknown {
   const image = block as { data?: unknown; source?: { data?: unknown; url?: unknown } };
@@ -43,7 +69,7 @@ export function imagePayload(block: ContentBlock): unknown {
   if (typeof src?.data === 'string') return src.data;
   if (typeof src?.url === 'string') return src.url;
   if (typeof image.data === 'string') return image.data;
-  return typeof src === 'object' && src !== null ? src : block;
+  return generationCallImage(block) ?? (typeof src === 'object' && src !== null ? src : block);
 }
 
 /** The content array a `tool_result` nests, if it nests one. */
@@ -74,9 +100,8 @@ export function hasImage(content: readonly ContentBlock[]): boolean {
 
 /**
  * The tokens a message's estimate gives back when the strip replaces this
- * image with the placeholder: the image's price as MessageStore prices it (a
- * generated image at 1,600 whatever it carries, an image at its stamp or
- * 1,600), at round(raw × calibration) as `estimateTokens` prices a block,
+ * image with the placeholder: the image's price as MessageStore prices it
+ * (imagePrice), at round(raw × calibration) as `estimateTokens` prices a block,
  * less `placeholderPrice`, the placeholder text as the store prices it,
  * calibrated (ask the store for it once per pass). That's exact for a
  * top-level image. For one nested in a `tool_result`, which the store prices
@@ -86,8 +111,7 @@ export function hasImage(content: readonly ContentBlock[]): boolean {
  */
 export function strippedImageSaving(image: ContentBlock, placeholderPrice: number, calibration: number): number {
   const factor = Number.isFinite(calibration) && calibration > 0 ? calibration : 1;
-  const price = image.type === 'generated_image' ? 1600 : (image as { tokenEstimate?: number }).tokenEstimate ?? 1600;
-  return Math.round(price * factor) - placeholderPrice;
+  return Math.round(imagePrice(image) * factor) - placeholderPrice;
 }
 
 /**

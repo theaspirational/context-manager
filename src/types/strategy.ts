@@ -2220,10 +2220,12 @@ export interface AutobiographicalConfig {
    *  A hard limit for dense bursts that pack many images into the live window.
    *  Every `image` block counts, whatever its source (base64, a `data:` URL
    *  or a remote URL), and so does every generated image, top-level or
-   *  nested in a tool result (see inline-images.ts). An image inside an
-   *  opaque provider item, such as a Responses `image_generation_call`
-   *  replayed from its raw form, doesn't. Every live-image limit and image
-   *  ceiling below counts the same way. */
+   *  nested in a tool result (see inline-images.ts). So does a Responses
+   *  `image_generation_call` that holds its image, though it's replayed from
+   *  its raw form: past a limit the whole call is replaced, and the reasoning
+   *  that led to it gives up its id. An image inside any other opaque
+   *  provider item doesn't count. Every live-image limit and image ceiling
+   *  below counts the same way. */
   maxLiveImages?: number;
   /** Token depth from the newest message beyond which images are stripped to a
    *  text placeholder, even though the surrounding text stays verbatim. Measured
@@ -2249,13 +2251,14 @@ export interface AutobiographicalConfig {
   /**
    * Byte wall for live images (2026-07-12): keep inline images newest-first
    * only while their cumulative inline size (a base64 source, a `data:` URL's
-   * payload, a generated image's `data`; 0 for a remote URL) stays under
+   * payload, a generated image's `data`, an `image_generation_call`'s
+   * `result`; 0 for a remote URL) stays under
    * this budget — on top of `maxLiveImages` / `imageStripDepthTokens`.
    * Default 0: no byte wall of its own. The window keeps at most `imageByteCeiling`
    * whatever this says, and 0 here means up to that ceiling. It counts the
    * images the window counts (see `maxLiveImages`), not the request's other
    * bytes, so on its own it can't keep a request under membrane's byte cap:
-   * see `imageByteCeiling`. An image inside an opaque provider item (see
+   * see `imageByteCeiling`. An image inside another opaque provider item (see
    * `maxLiveImages`) isn't counted, so it's outside this budget.
    */
   maxLiveImageBytes?: number;
@@ -2310,9 +2313,10 @@ export interface AutobiographicalConfig {
    * says, and the most images a compression prompt carries (2026-10-19). A
    * `maxLiveImages` of 0 means up to this many. It counts images as
    * `maxLiveImages` does: every image, nested ones and generated ones
-   * included, but not one inside an opaque provider item.
+   * and a Responses `image_generation_call`'s included, but not one inside
+   * another opaque provider item.
    *
-   * It doesn't bound a whole request. Images inside opaque provider items
+   * It doesn't bound a whole request. Images inside other opaque provider items
    * aren't counted, and neither is anything a caller injects at compile time
    * or appends to a compiled request; `imageCeilings()` reports this
    * ceiling, so such a caller can count its request's images itself and

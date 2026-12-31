@@ -12,11 +12,13 @@
 import type { ContentBlock } from '@animalabs/membrane';
 import type { StoredMessage } from '../types/message.js';
 import { bodyEnd } from '../body-runs.js';
+import { isImageBlock } from '../inline-images.js';
 
 /**
  * A body's parts joined into one message's content: every non-text block of
  * the parts, in part order and each part's own order, then their text joined
- * into one text block, left out when the parts hold no text. Non-text
+ * into one text block, left out when the parts hold no text. A Responses
+ * `image_generation_call`'s carrier is an image, not text. Non-text
  * blocks go first because a turn's tool results must lead it for the API to
  * pair them with the call before, and a reply's thinking leads its turn.
  * Each part is given as it is to be sent: a raw part's content, cut as its
@@ -29,7 +31,7 @@ export function joinBodyParts(parts: readonly (readonly ContentBlock[])[]): Cont
   const text: string[] = [];
   for (const part of parts) {
     for (const block of part) {
-      if (block.type === 'text') text.push(block.text);
+      if (block.type === 'text' && !isImageBlock(block)) text.push(block.text);
       else others.push(block);
     }
   }

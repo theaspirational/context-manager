@@ -102,7 +102,7 @@ import { observeStoreBranch } from '../branch-generation.js';
 import { bodyBoundsIn, bodyEnd, bodyStart } from '../body-runs.js';
 import { canonicalJson } from '../canonical-json.js';
 import { isThinkingBlock, withoutThinking } from '../thinking-binding.js';
-import { releaseEditedRawForms, releaseSharedRawFormsOnMove, releaseTrailingReasoning, releaseVanishedRawForms, withoutRawForms } from '../raw-forms.js';
+import { isOpaqueCarrier, releaseEditedRawForms, releaseSharedRawFormsOnMove, releaseTrailingReasoning, releaseVanishedRawForms, withoutRawForms } from '../raw-forms.js';
 import { CompressionWithdrawn, isCompressionWithdrawn } from '../compression-withdrawn.js';
 import { hasImage, imagePayload, imagesIn, inlineImageBytes, isImageBlock, replaceImages, strippedImageSaving } from '../inline-images.js';
 import { CAP_OMISSION_TEXT, capContent, cappedPriceExtra, cappedWhole, isCapMarker, isEmptyTextBlock } from './message-cap.js';
@@ -2128,16 +2128,22 @@ export function stripEmptyTextBlocks(content: ContentBlock[]): ContentBlock[] {
  */
 const stripThinkingBlocks = withoutThinking;
 
+/** The text shown for an image left out (AutobiographicalStrategy.IMAGE_PLACEHOLDER). */
+const IMAGE_PLACEHOLDER = '[image not shown: this context keeps only some images]';
+
 /**
  * A raw message's content as it enters compression input: its thinking
  * stripped (stripThinkingBlocks), and its system changes left out. A system
  * change alters the request's tools and system text, not the conversation, and
  * a summarizer's request would apply it, or be refused for it
  * (system-changes.ts). A message of system changes alone enters empty, and
- * every request path drops an empty message before sending.
+ * every request path drops an empty message before sending. An
+ * `image_generation_call` enters as the image placeholder: no opaque item
+ * rides a compression request (stripEmptyTextBlocks), and dropped without a
+ * word, the summarizer couldn't tell there was an image.
  */
 function compressionInputContent(content: ContentBlock[]): ContentBlock[] {
-  const stripped = stripThinkingBlocks(content);
+  const stripped = replaceImages(stripThinkingBlocks(content), isOpaqueCarrier, IMAGE_PLACEHOLDER);
   return holdsSystemChange(stripped) ? stripped.filter((b) => !isSystemChange(b)) : stripped;
 }
 
@@ -3573,7 +3579,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     const textParts: string[] = [];
     const nonTextBlocks: ContentBlock[] = [];
     for (const block of content) {
-      if (block.type === 'text') {
+      if (block.type === 'text' && !isImageBlock(block)) {
         textParts.push(block.text);
       } else {
         nonTextBlocks.push(block);
@@ -17262,7 +17268,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     let substantiveChars = 0;
     for (const m of chunk.messages) {
       for (const b of m.content) {
-        if (b.type !== 'text') return undefined;
+        if (b.type !== 'text' || isImageBlock(b)) return undefined;
         substantiveChars += b.text.trim().length;
       }
     }
@@ -19321,6 +19327,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    *      its other blocks and each part cut at `maxMessageTokens`, where the
    *      middle sent its parts' text alone, uncut, and a result after a call
    *      that text left out was dropped after the plan counted it
+   *   8: a Responses `image_generation_call` holding its image priced as an
+   *      image, where the text block that carries it had estimated as 0
    *
    * A record without a stamp was written by 0.13.0 or earlier: by 0.11.0 to
    * 0.13.0 under epoch 1's pricing, or by a release before 0.11.0, under
@@ -19354,7 +19362,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    * (reportRealInputTokens); rolling forward again treats that as an older
    * record.
    */
-  static readonly CALIBRATION_PRICING_EPOCH = 7;
+  static readonly CALIBRATION_PRICING_EPOCH = 8;
 
   /**
    * For each pricing epoch, the content it repriced: a predicate over the
@@ -19454,6 +19462,11 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       return messages.some((m) => !!m.bodyGroupId &&
         (m.content.some((b) => b.type !== 'text') || (capped && strategy.estimateTextOnlyTokens(m) > cap)));
     },
+    // 8: an image_generation_call's image, the only image on a text block.
+    8: (messages) => messages.some((m) => {
+      for (const image of imagesIn(m.content)) if (image.type === 'text') return true;
+      return false;
+    }),
   };
 
   /** Whether any epoch in (fromEpoch, CALIBRATION_PRICING_EPOCH] repriced content in this store. */
@@ -20582,7 +20595,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
   protected joinParts(parts: ReadonlyArray<{ sourceMessageId?: MessageId; content: ContentBlock[] }>): ContentBlock[] {
     for (const part of parts) {
       if (part.sourceMessageId === undefined) continue;
-      for (const block of part.content) if (block.type !== 'text') this._storedOn.set(block, part.sourceMessageId);
+      for (const block of part.content) if (block.type !== 'text' || isImageBlock(block)) this._storedOn.set(block, part.sourceMessageId);
     }
     return joinBodyParts(parts.map((part) => part.content));
   }
@@ -22823,7 +22836,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    *  hysteresis rule, which trims to a fraction of them, and the compression
    *  request's own image byte and count caps. Windowed passthrough uses the
    *  same text. */
-  private static readonly IMAGE_PLACEHOLDER = '[image not shown: this context keeps only some images]';
+  private static readonly IMAGE_PLACEHOLDER = IMAGE_PLACEHOLDER;
 
   /** Post-pass over compiled entries: replace image blocks with a text
    *  placeholder once they fall outside the live-image window — either deeper
@@ -24912,7 +24925,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     for (const msg of chunk.messages) {
       lines.push(`# ${msg.participant.toUpperCase()}`);
       for (const block of msg.content) {
-        if (block.type === 'text') {
+        if (block.type === 'text' && !isImageBlock(block)) {
           lines.push(block.text);
         } else if (block.type === 'tool_use') {
           lines.push(`[Tool: ${block.name}]`);
@@ -25256,7 +25269,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       // nothing (isEmptyTextBlock) only before the cap, as it was or as a
       // copy that gave up a raw form, and every
       // non-text block, before the cap or past it (a tool_result possibly
-      // shortened). Align the two arrays: an unchanged block is the same
+      // shortened), as well as an image_generation_call's carrier, which is
+      // only ever its own counterpart, since no cut copies one. Align the two arrays: an unchanged block is the same
       // object, and a cut, shortened or copied one (a copy that gave up a
       // raw form) is a new block of the same type in the same position. A
       // block that holds nothing loses nothing either way: kept, it may be
@@ -25297,7 +25311,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
             if (tally) tally.reached++;
           }
           if (tally) tally.whole++;
-        } else if (counterpart && counterpart.type === block.type) {
+        } else if (counterpart && counterpart.type === block.type && !isOpaqueCarrier(counterpart)) {
           j++;
           if (tally && !isCapMarker(counterpart)) { tally.reached++; tally.shown++; }
         }

@@ -12,6 +12,7 @@ import { BlobManager } from './blob-manager.js';
 import { MessageStore } from './message-store.js';
 import { MalformedContentError, contentForWrite, malformedContentPlaces, wellFormedContent } from './well-formed-content.js';
 import { storedJson } from './stored-json.js';
+import { imagePrice, isImageBlock } from './inline-images.js';
 
 const DEFAULT_CONTEXT_STATE_ID = 'context';
 
@@ -302,7 +303,8 @@ export class ContextLog {
   private estimateBlockTokens(block: ContentBlock): number {
     switch (block.type) {
       case 'text':
-        return this.tokenEstimator(block.text);
+        // Mirrors MessageStore.computeBlockTokensRaw: an image_generation_call's image.
+        return isImageBlock(block) ? imagePrice(block) : this.tokenEstimator(block.text);
       case 'thinking': {
         // Mirrors MessageStore.computeBlockTokensRaw: stamped price wins;
         // a signed block is a full hidden chain of thought, priced by the

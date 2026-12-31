@@ -8,7 +8,8 @@
  * `imageByteCeiling`) bound those limits: an unlimited (0) limit means "up to
  * the ceiling", and a limit above the ceiling keeps the ceiling's worth. They
  * bound what the window counts and what a compression prompt carries, not a
- * whole request: an image inside an opaque provider item isn't counted, nor
+ * whole request: an image inside an opaque provider item, other than a
+ * Responses `image_generation_call`, isn't counted, nor
  * is anything a caller injects at compile time or appends to a compiled
  * request. A caller that wants a request within the ceilings counts that
  * request's images itself and compares them with the strategy's
@@ -19,7 +20,7 @@
  * The provider refuses a request carrying more than 600 images and documents
  * together ("too many images and documents: 601 + 0 > 600", measured
  * 2026-10-13 and again on 2026-10-19). 500 leaves room for what the ceilings
- * don't count: documents, images inside opaque provider items, and images a
+ * don't count: documents, images inside other opaque provider items, and images a
  * caller injects or appends.
  */
 export const DEFAULT_IMAGE_CEILING = 500;

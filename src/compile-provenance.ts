@@ -15,6 +15,7 @@
 
 import type { ContentBlock } from '@animalabs/membrane';
 import { bodyBoundsIn } from './body-runs.js';
+import { imagePayload, isImageBlock } from './inline-images.js';
 import type {
   CompiledMessageSources,
   ContextEntry,
@@ -427,12 +428,14 @@ function carriesWithRelocated(
 function compositeCovers(content: ContentBlock[], members: StoredMessage[]): boolean {
   const ordered = [...members].sort((a, b) => (a.shardIndex ?? 0) - (b.shardIndex ?? 0));
   const storedBlocks = ordered.flatMap((msg) => msg.content);
+  // An image_generation_call's image rides on a text block that holds no text.
+  const isText = (b: ContentBlock): boolean => b.type === 'text' && !isImageBlock(b);
   const textOf = (blocks: readonly ContentBlock[]): string =>
-    blocks.filter((b) => b.type === 'text').map((b) => (b as { text: string }).text).join('');
+    blocks.filter(isText).map((b) => (b as { text: string }).text).join('');
   if (!textOf(content).includes(textOf(storedBlocks))) return false;
   return coversStoredContent(
-    content.filter((b) => b.type !== 'text'),
-    storedBlocks.filter((b) => b.type !== 'text'),
+    content.filter((b) => !isText(b)),
+    storedBlocks.filter((b) => !isText(b)),
   );
 }
 
@@ -444,7 +447,8 @@ function compositeCovers(content: ContentBlock[], members: StoredMessage[]): boo
  * partial. Each stored block must be covered, in order, by a rendered block
  * of the same kind: a text block by one that contains its whole text, where
  * consecutive stored texts may share one rendered text block that joins
- * them, each found after the one before.
+ * them, each found after the one before. The text block carrying a Responses
+ * `image_generation_call` is an image, not text: only the same image covers it.
  */
 export function coversStoredContent(rendered: readonly ContentBlock[], stored: readonly ContentBlock[]): boolean {
   if (rendered === stored) return true;
@@ -453,11 +457,12 @@ export function coversStoredContent(rendered: readonly ContentBlock[], stored: r
   // start, since a strategy can join several text blocks into one.
   let from = 0;
   for (const block of stored) {
-    if (block.type === 'text' && block.text === '') continue; // carries nothing
+    const image = isImageBlock(block);
+    if (block.type === 'text' && block.text === '' && !image) continue; // carries nothing
     for (;;) {
       if (j >= rendered.length) return false;
       const r = rendered[j]!;
-      if (block.type === 'text' && r.type === 'text') {
+      if (block.type === 'text' && r.type === 'text' && !image) {
         const at = r.text.indexOf(block.text, from);
         if (at !== -1) {
           from = at + block.text.length;
@@ -477,7 +482,7 @@ export function coversStoredContent(rendered: readonly ContentBlock[], stored: r
 
 function covers(rendered: ContentBlock, stored: ContentBlock): boolean {
   if (rendered === stored) return true;
-  if (rendered.type === 'text' && stored.type === 'text') return rendered.text.includes(stored.text);
+  if (rendered.type === 'text' && stored.type === 'text' && !isImageBlock(stored)) return rendered.text.includes(stored.text);
   return sameBlock(rendered, stored);
 }
 
@@ -497,7 +502,8 @@ function sameBlock(x: ContentBlock, y: ContentBlock): boolean {
   const b = y as unknown as Record<string, unknown>;
   switch (x.type) {
     case 'text':
-      return a.text === b.text;
+      return a.text === b.text &&
+        (!(isImageBlock(x) || isImageBlock(y)) || imagePayload(x) === imagePayload(y));
     case 'thinking':
       return a.thinking === b.thinking && a.signature === b.signature;
     case 'redacted_thinking':
