@@ -174,32 +174,26 @@ interface ContextManagerBaseConfig {
    * what the strategy sees from now on. Derived state a strategy persisted
    * earlier — autobiographical summaries written while a message was still
    * visible — is neither invalidated nor re-filtered when a predicate is
-   * introduced on an existing store or tightened later. A summary of
-   * messages some of which are now hidden can still compile, and is still in
-   * view when later summaries are written. One whose messages are all hidden
-   * isn't recalled for later summaries, nor compiled under
-   * `adaptiveResolution`, but it stays stored, still compiles without
-   * `adaptiveResolution`, and is back once the filter shows them again. That
-   * is deliberate (#91): a change of configuration shouldn't delete an
-   * agent's memory. (KnowledgeStrategy doesn't keep to this yet: see its
-   * doc.) So a host that gives a predicate which can hide a message seen
-   * before decides itself what happens to the summaries. Predicates keyed on
-   * ingestion-time stamps that never change (tune-out's `metadata.tuneOut`)
-   * are unaffected by this caveat: such a message is hidden from its first
-   * instant and can never have been summarized.
+   * introduced on an existing store or tightened later: such a summary
+   * stays stored, and can still compile and be in view when later summaries
+   * are written. While all its messages are hidden it may be left out, and
+   * it is back once they show again. That is deliberate (#91): a change of
+   * configuration shouldn't delete an agent's memory, so a host whose
+   * predicate can hide a message seen before decides itself what happens to
+   * the summaries. (KnowledgeStrategy doesn't keep to this: see its doc.)
+   * Predicates keyed on ingestion-time stamps that never change (tune-out's
+   * `metadata.tuneOut`) are unaffected by this caveat: such a message is
+   * hidden from its first instant and can never have been summarized.
    *
-   * To take content out of an agent's memory once it may have been
-   * summarized, go to a branch from before it entered: `branchAt` a message
-   * before it (once a host presents rows, one from an earlier `presentRows`
-   * call), then `switchBranch`. Strategy state follows the branch, so no
-   * summary there was written with the content in view. Messages stored
-   * after the branch point aren't on the new branch, and the old branch
-   * still holds everything. Removing the message does less. In legacy mode
-   * `removeMessage` leaves the summaries as they are, as a filter does. Once
-   * a host presents rows, the strategy is told (ContextStrategy.onRetracted),
-   * and one that folds rows, such as the autobiographical one, drops the
-   * summaries that cover the message, but summaries of later messages, which
-   * may repeat what those said, stay.
+   * To excise content that may already have been folded into memory, branch
+   * the chronicle before it entered: `branchAt` a message that was in the
+   * window before the content was stored, then `switchBranch` (strategy
+   * state follows the branch). Removing the message isn't enough. In legacy
+   * mode `removeMessage` leaves the summaries as they are. Once a host
+   * presents rows, a removal takes the row out of the window too, and the
+   * strategy is told (ContextStrategy.onRetracted): a strategy that folds
+   * rows, such as the autobiographical one, lets go of what covers it, but
+   * summaries of later messages, which may repeat it, stay.
    */
   viewFilter?: (message: StoredMessage) => boolean;
   /**
@@ -299,13 +293,15 @@ export interface DeriveContextOptions {
    * adding to them. Default: the parent's. The inherited memory was built
    * under the parent's view, so this one keeps and leaves out what the
    * parent's does of the history that memory covers, and may differ on rows
-   * the parent hasn't folded, such as those stored after the checkpoint: a
-   * row it hides that the parent did fold stays in the summaries the child
-   * inherits. A host whose forks see what their parent sees and their own
-   * rows besides (agent-framework's shared forks, whose stored context
-   * injections carry the fork's name) passes the composed predicate here, so
-   * the first compile already reads through it. A predicate isn't part of the derivation
+   * the parent hasn't folded, such as those stored after the checkpoint. A
+   * host whose forks see what their parent sees and their own rows besides
+   * (agent-framework's shared forks, whose stored context injections carry
+   * the fork's name) passes the composed predicate here, so the first compile
+   * already reads through it. A predicate isn't part of the derivation
    * record: reopening takes it again (ReopenDerivedOptions.viewFilter).
+   * A row it hides that the parent did fold stays in the summaries the
+   * child inherits. To leave content out of those, derive from before it
+   * entered (`atSequence`).
    */
   viewFilter?: (message: StoredMessage) => boolean;
   debugLogContext?: boolean;
@@ -348,7 +344,7 @@ export interface ReopenDerivedOptions {
    * The view the derived manager read through: the one given to `derive`,
    * else the parent's exclusion predicate, if it had one.
    * One that hides more leaves the stored summaries as they are (see
-   * ContextManagerBaseConfig.viewFilter).
+   * ContextManagerConfig's `viewFilter`).
    */
   viewFilter?: (message: StoredMessage) => boolean;
   debugLogContext?: boolean;

@@ -78,15 +78,20 @@ async function drain(manager: ContextManager): Promise<void> {
   throw new Error('strategy never became ready');
 }
 
-function strategy() {
+function strategy(options: { adaptiveResolution?: boolean; mergeThreshold?: number } = {}) {
   return new AutobiographicalStrategy({
     compressionModel: 'test-compression-model',
     targetChunkTokens: 300,
     headWindowTokens: 0,
     recentWindowTokens: 0,
     hierarchical: true,
+    ...options,
   });
 }
+
+interface Summary { id: string; level: number; content: string; sourceIds: string[] }
+const summaries = (m: ContextManager): Summary[] => (m.getStrategy() as unknown as { summaries: Summary[] }).summaries;
+const idsOf = (list: Summary[]): string[] => list.map((s) => s.id);
 
 const payloadText = (calls: Array<{ messages: ApiMessage[] }>): string =>
   calls.flatMap((c) => c.messages).flatMap((m) => m.content).map((b) => (b as { text?: string }).text ?? '').join('\n');
@@ -173,19 +178,10 @@ describe('viewFilter under AutobiographicalStrategy', () => {
       const open = (hidden: string[] = []) =>
         ContextManager.open({
           path,
-          strategy: new AutobiographicalStrategy({
-            compressionModel: 'test-compression-model',
-            targetChunkTokens: 300,
-            headWindowTokens: 0,
-            recentWindowTokens: 0,
-            hierarchical: true,
-            adaptiveResolution,
-          }),
+          strategy: strategy({ adaptiveResolution }),
           membrane: membrane as never,
           viewFilter: (m) => !hidden.includes(m.id),
         });
-      const summaries = (m: ContextManager) =>
-        (m.getStrategy() as unknown as { summaries: Array<{ id: string; content: string; sourceIds: string[] }> }).summaries;
       // Tight enough that the adaptive plan has to show summaries.
       const shows = async (m: ContextManager, text: string) =>
         compiledText(await m.compile({ maxTokens: 1200, reserveForResponse: 0 })).includes(text);
@@ -195,13 +191,14 @@ describe('viewFilter under AutobiographicalStrategy', () => {
         manager.addMessage(i % 2 ? 'agent' : 'user', [t(`message ${i} ` + 'word '.repeat(8))]);
       }
       await drain(manager);
+      const ids = idsOf(summaries(manager));
       const first = summaries(manager)[0]!;
+      assert.equal(summaries(manager).filter((s) => s.content === first.content).length, 1, 'precondition: its text is its own');
       assert.ok(await shows(manager, first.content), 'precondition: it compiles at this budget');
-      const ids = summaries(manager).map((s) => s.id);
       await manager.close();
 
       manager = await open(first.sourceIds);
-      assert.deepEqual(summaries(manager).map((s) => s.id), ids, 'every summary stays stored');
+      assert.deepEqual(idsOf(summaries(manager)), ids, 'every summary stays stored');
       assert.equal(await shows(manager, first.content), !adaptiveResolution, 'it still compiles, except under adaptive resolution');
       await manager.close();
 
@@ -218,20 +215,10 @@ describe('viewFilter under AutobiographicalStrategy', () => {
         const open = (viewFilter?: (m: { id: string }) => boolean) =>
           ContextManager.open({
             path,
-            strategy: new AutobiographicalStrategy({
-              compressionModel: 'test-compression-model',
-              targetChunkTokens: 300,
-              headWindowTokens: 0,
-              recentWindowTokens: 0,
-              hierarchical: true,
-              mergeThreshold: 4,
-              adaptiveResolution,
-            }),
+            strategy: strategy({ adaptiveResolution, mergeThreshold: 4 }),
             membrane: membrane as never,
             ...(viewFilter ? { viewFilter } : {}),
           });
-        const summaries = (m: ContextManager) =>
-          (m.getStrategy() as unknown as { summaries: Array<{ id: string; content: string; sourceIds: string[] }> }).summaries;
         const carriers = (m: ContextManager) => summaries(m).filter((s) => s.content.includes(SECRET));
         // Tight enough that the adaptive plan has to show summaries.
         const compiled = async (m: ContextManager) => compiledText(await m.compile({ maxTokens: 3000, reserveForResponse: 0 }));
@@ -243,34 +230,45 @@ describe('viewFilter under AutobiographicalStrategy', () => {
           if (presents) manager.presentRows([id]);
           return id;
         };
-        let before = '';
-        for (let i = 0; i < 100; i++) before = add(i, 'plain');
+        for (let i = 0; i < 100; i++) add(i, 'plain');
         await drain(manager);
-        assert.ok(summaries(manager).length > 0, 'precondition: there is memory from before the content');
-        const secret = add(100, SECRET);
-        for (let i = 101; i < 400; i++) add(i, 'plain');
+        const older = idsOf(summaries(manager));
+        assert.ok(older.length > 0, 'precondition: there is memory from before the content');
+        // Stored after those summaries, so a branch at it holds them.
+        const before = add(100, 'plain');
+        const secret = add(101, SECRET);
+        for (let i = 102; i < 400; i++) add(i, 'plain');
         await drain(manager);
-        const all = carriers(manager).map((s) => s.id);
-        const covering = carriers(manager).filter((s) => s.sourceIds.includes(secret)).map((s) => s.id);
-        assert.ok(covering.length > 0 && all.length > covering.length, 'precondition: later summaries repeat it too');
+
+        const byId = new Map(summaries(manager).map((s) => [s.id, s]));
+        // An L1's sources are messages, a merged summary's are summaries.
+        const covers = (s: Summary): boolean =>
+          s.level === 1 ? s.sourceIds.includes(secret) : s.sourceIds.some((id) => covers(byId.get(id)!));
+        const all = idsOf(carriers(manager));
+        const covering = idsOf(summaries(manager).filter(covers));
+        const later = all.filter((id) => !covering.includes(id));
+        assert.ok(covering.length > 1, 'precondition: a merged summary covers the message too');
+        assert.ok(later.length > 0, 'precondition: later summaries repeat it');
 
         // A filter that hides the message: every summary stays, and compiles.
         await manager.close();
         manager = await open((m) => m.id !== secret);
-        assert.deepEqual(carriers(manager).map((s) => s.id), all, 'the filter takes no summary away');
+        assert.deepEqual(idsOf(carriers(manager)), all, 'the filter takes no summary away');
         assert.ok((await compiled(manager)).includes(SECRET), 'and memory still says what the hidden message said');
 
         // A removal: at most the summaries over the message go.
         manager.removeMessage(secret);
         await drain(manager);
-        const left = carriers(manager).map((s) => s.id);
-        assert.equal(covering.some((id) => left.includes(id)), !presents, 'the summaries over it go only once a host presents');
-        assert.ok(left.length > 0 && (await compiled(manager)).includes(SECRET), 'and the later ones still repeat it');
+        const left = idsOf(carriers(manager));
+        assert.deepEqual(covering.filter((id) => left.includes(id)), presents ? [] : covering, 'the summaries over it go only once a host presents');
+        assert.ok(later.some((id) => left.includes(id)), 'later ones that repeat it stay');
+        assert.ok((await compiled(manager)).includes(SECRET), 'and still compile');
 
         // A branch from before the message: the older memory, without it.
+        // Read before any tick, which could write the older summaries anew.
         await manager.switchBranch(manager.branchAt(before));
-        await drain(manager);
-        assert.ok(summaries(manager).length > 0, 'the branch keeps the memory from before');
+        assert.deepEqual(idsOf(summaries(manager)), older, 'the branch keeps the summaries from before');
+        assert.equal(manager.getMessage(secret), null, 'and does not hold the message');
         assert.equal(carriers(manager).length, 0, 'no summary on it carries the content');
         assert.ok(!(await compiled(manager)).includes(SECRET), 'nor does its context');
         await manager.close();

@@ -2478,7 +2478,7 @@ export interface StrandedSummary {
  * written while a message was visible is kept after a filter hides that
  * message, and can still compile and be recalled as later summaries are
  * written. A branch from before the content entered is free of it (see
- * ContextManagerBaseConfig.viewFilter).
+ * ContextManagerConfig's `viewFilter`).
  */
 export class AutobiographicalStrategy implements ResettableStrategy {
   readonly name: string = 'autobiographical';
