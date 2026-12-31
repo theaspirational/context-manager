@@ -20,6 +20,8 @@
   in which nothing happened.
 - **Hosts whose stores hold such calls:** the first compile after the upgrade
   can fold or strip more, since these images now take room, and the provider's
-  cached prefix then misses once. The calibration's pricing epoch is 8: a
-  multiplier learned before the upgrade is discarded in a store that holds one
-  and learned again from the next provider sample. Other stores keep theirs.
+  cache then misses from the first changed message on. The calibration's
+  pricing epoch is 8: with `adaptiveResolution`, a multiplier learned before
+  the upgrade is discarded in a store that holds such a call. It restarts from
+  1 until the calibration accepts a provider sample, which can change the
+  folding again. This change leaves other stores' multipliers as they are.

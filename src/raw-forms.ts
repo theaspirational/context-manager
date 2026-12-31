@@ -50,7 +50,8 @@
  * stays, it ships with its id and no reasoning, as main sends it: that is the
  * live-strip recall answer (see liveWindowAnswerProse). Compression input
  * strips the reasoning too, but drops every carrier with the other empty text
- * (stripEmptyTextBlocks), so there it doesn't ship at all.
+ * (stripEmptyTextBlocks), so there it doesn't ship at all; an
+ * `image_generation_call` holding its image shows as the image placeholder.
  */
 
 import type { ContentBlock } from '@animalabs/membrane';
