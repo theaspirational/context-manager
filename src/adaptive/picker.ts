@@ -514,6 +514,8 @@ export interface PickerResult {
    *  grace-expanded hard rejection budget. Not proof compression cannot help.
    *  Falls back to the greedy formula when a solver doesn't set it. */
   exhausted: boolean;
+  /** See FoldingSolution.fitsWithoutCostlyFolds. */
+  fitsWithoutCostlyFolds?: boolean;
   /** Number of chunks whose resolution changed from the `currentResolution`
    *  they started at. */
   moves: number;
@@ -655,6 +657,7 @@ export class Picker {
       finalTokens: tokens,
       budgetMet: tokens <= budget.targetBudget,
       exhausted: solution.exhausted ?? (produced.length === 0 && tokens > budget.targetBudget),
+      ...(solution.fitsWithoutCostlyFolds ? { fitsWithoutCostlyFolds: true } : {}),
       moves,
       deadFrontierIds,
       unrealizable: unrealizable.length,

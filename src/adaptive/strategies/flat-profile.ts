@@ -7,11 +7,12 @@
  * Tiebreak on level: lower level wins (fold finer detail before consolidating
  * coarser regions).
  *
- * Monotonic within a solve (never lowers). Memory-fading by construction: a
- * given chunk's resolution only ever increases within a solve, and the carried
- * resolutions seed the next one, except that a pinned chunk is seeded raw and
- * a chunk carried at a level where it has no summary starts at the next level
- * down where it has one (greedy-fold.ts).
+ * Memory-fading by construction: a step only ever raises, and the carried
+ * resolutions seed the next solve, except that a pinned chunk is seeded raw
+ * and a chunk carried at a level where it has no summary starts at the next
+ * level down where it has one. Asked to, before a refusal, a solve then undoes
+ * the folds that cost more than what they replace, which can leave older
+ * messages raw while younger ones fold (greedy-fold.ts).
  *
  * See `docs/adaptive-resolution-design.md` §3.7.
  */

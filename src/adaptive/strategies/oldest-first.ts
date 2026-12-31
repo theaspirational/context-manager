@@ -5,10 +5,12 @@
  * of level distribution. This is the "memory fades chronologically" policy
  * — the simplest possible monotonic policy and the one originally proposed
  * in rev 1 of the design doc. A chunk with no summary above it is passed
- * over, so it can stay shallower than younger chunks. Like flat-profile, it
- * never lowers a chunk within a solve, a pinned chunk is seeded raw, and a
- * chunk carried at a level where it has no summary starts at the next level
- * down where it has one (greedy-fold.ts).
+ * over, so it can stay shallower than younger chunks. As in flat-profile, a
+ * step only ever raises, a pinned chunk is seeded raw, and a chunk carried
+ * at a level where it has no summary starts at the next level down where it
+ * has one. Asked to, before a refusal, a solve then undoes the
+ * folds that cost more than what they replace, which can leave older messages
+ * raw while younger ones fold (greedy-fold.ts).
  *
  * Kept for comparison against FlatProfileStrategy and as a fallback during
  * early rollout.

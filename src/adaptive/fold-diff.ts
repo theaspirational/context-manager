@@ -16,7 +16,10 @@
  * in source order by (from → to) level. Where the request first changed is
  * measured, not modelled: the strategy compares this compile's entries with
  * those of the last request it returned, by their bytes (the comparison that
- * places its stable-prefix cache marker), and passes the result in.
+ * places its stable-prefix cache marker), and passes the result in. A request
+ * sent without being saved, a greedy solver's last try before a refusal, is
+ * passed over: the comparison is with the one before it, so after one the
+ * divergence doesn't say how far the provider's cache reaches.
  * `formatFoldDiff` renders one log line.
  *
  * Levels are the levels chunks render at (`renderedAncestor`, the rule
@@ -62,7 +65,7 @@ export interface RequestDivergence {
  * summary lost or a lock released since the previous request changes the
  * request without a move, and the divergence shows where. The divergence
  * compares this request's entries, its messages, with those of the last
- * request the strategy returned (after a branch switch, the other branch's);
+ * request the strategy returned and saved (after a branch switch, the other branch's);
  * the system prompt and tools come before the entries and are neither
  * compared nor counted. Nor are the injections ContextManager.compile adds
  * after the comparison: one placed before the last user message moves with

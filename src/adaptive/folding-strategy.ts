@@ -61,10 +61,17 @@ export interface FoldingBudget {
   /** The plan size above which the caller refuses the compile, which
    *  AutobiographicalStrategy passes as floor(totalBudget × (1 +
    *  overBudgetGraceRatio)). totalBudget when absent. Solvers still fold
-   *  toward targetBudget within totalBudget; the greedy solvers read it
-   *  only to return the plan their earlier rule gives wherever the caller
-   *  accepts that plan (runGreedy). */
+   *  toward targetBudget within totalBudget; the greedy solvers read it to
+   *  return the plan their earlier rule gives wherever the caller accepts
+   *  that plan, and to tell whether undoing costly folds would avert a
+   *  refusal (runGreedy). */
   rejectionBudget?: number;
+  /** Where the caller would refuse every plan a greedy solver passes
+   *  through, undo the folds that cost more than what they replace.
+   *  AutobiographicalStrategy sets it for a last select, once it has refused
+   *  a plan with `FoldingSolution.fitsWithoutCostlyFolds`. The other solvers
+   *  don't read it. */
+  undoCostlyFolds?: boolean;
 }
 
 /** The complete result of one solve. */
@@ -106,12 +113,18 @@ export interface FoldingSolution {
    * the greedy formula over the APPLIED frontier's tokens.
    */
   exhausted?: boolean;
+  /** Set by the greedy solvers on a plan above `rejectionBudget`, where one
+   *  within it exists that `FoldingBudget.undoCostlyFolds` would give. Not set
+   *  on a plan within `totalBudget`, which a fractional one can put above the
+   *  floored `rejectionBudget`. */
+  fitsWithoutCostlyFolds?: boolean;
 }
 
 /**
  * Pluggable folding solver.
  *
- * `solve` is called once per compile with the full inputs and must return a
+ * `solve` is called once per picker run (a compile's retries run the picker
+ * again) with the full inputs and must return a
  * complete frontier deterministically. Solvers that iterate internally
  * (greedy strategies) do so on their own state — the picker never sees
  * intermediate steps.

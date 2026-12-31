@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
-import { Picker, UncoveredDropError } from '../../src/adaptive/picker.js';
+import { accountFrontier, Picker, UncoveredDropError } from '../../src/adaptive/picker.js';
 import { namespaceDiagnostics } from '../../src/diagnostics.js';
 import type { PickerChunk, PickerInputs } from '../../src/adaptive/picker.js';
 import type { SummaryEntry } from '../../src/types/strategy.js';
@@ -975,6 +975,145 @@ test('picker (flat-profile): passing over a chunk, a step takes the next chunk a
   assert.equal(result.finalTokens, 160);
   assert.deepEqual(unrealizable, []);
 });
+
+// Chunks with their own costs, levels and flags, over `greedyStore`'s
+// summaries.
+function carriedStore(
+  chunks: Array<[id: string, l1Id: string, rawTokens: number, level: number, flag?: 'pinned' | 'locked']>,
+  summaries: Parameters<typeof greedyStore>[1],
+): PickerInputs {
+  const inputs = greedyStore(chunks.map(([id, l1Id]): [string, string] => [id, l1Id]), summaries);
+  chunks.forEach(([, , rawTokens, currentResolution, flag], i) => {
+    Object.assign(inputs.chunks[i]!, { rawTokens, currentResolution, pinned: flag === 'pinned', lockedByAgent: flag === 'locked' });
+  });
+  return inputs;
+}
+
+for (const [name, make] of greedySolvers) {
+  // S was folded, then all of it but s0 and s1 was pinned: its 100 tokens
+  // stand for 40. The plan is 420 with it and 360 without.
+  test(`picker (${name}): a carried fold that costs more than what it replaces is undone where the plan is refused with it (#568)`, () => {
+    const store = () => carriedStore(
+      [['s0', 'S', 20, 1], ['s1', 'S', 20, 1], ['s2', 'S', 150, 1, 'pinned'], ['s3', 'S', 160, 1, 'pinned']],
+      [['S', 1, ['s0', 's1', 's2', 's3'], 100]],
+    );
+    const { result, unrealizable } = runQuietly(make(), store(), { totalBudget: 400, targetBudget: 360, slack: 0.1, undoCostlyFolds: true });
+    assert.equal(result.finalTokens, 360);
+    assert.deepEqual([...result.finalResolutions.values()], [0, 0, 0, 0, 0]);
+    assert.deepEqual(result.produced, [], 'within the soft target, so nothing is asked for');
+    assert.equal(result.exhausted, false);
+    assert.deepEqual(unrealizable, []);
+
+    // Between the soft target and the line, the solve's request comes along.
+    const above = runQuietly(make(), store(), { totalBudget: 365, targetBudget: 328.5, slack: 0.1, undoCostlyFolds: true }).result;
+    assert.equal(above.finalTokens, 360);
+    assert.deepEqual(above.produced, [{ level: 2, range: { firstChunkId: 's0', lastChunkId: 's3' } }]);
+
+    // The caller's grace is part of its line; a plan within it is kept.
+    const grace = runQuietly(make(), store(), { totalBudget: 400, targetBudget: 360, slack: 0.1, undoCostlyFolds: true, rejectionBudget: 420 }).result;
+    assert.equal(grace.finalTokens, 420);
+    assert.equal(grace.finalResolutions.get('s0'), 1);
+
+    // Not asked to undo folds, the solver returns the plan it always did.
+    const kept = runQuietly(make(), store(), { totalBudget: 400, targetBudget: 360, slack: 0.1 }).result;
+    assert.equal(kept.finalTokens, 420);
+    assert.equal(kept.finalResolutions.get('s0'), 1);
+    assert.equal(kept.fitsWithoutCostlyFolds, true, 'and says that undoing them would fit');
+
+    // Where it doesn't fit without the fold either, the refused plan is the one it was.
+    const refused = runQuietly(make(), store(), { totalBudget: 350, targetBudget: 315, slack: 0.1, undoCostlyFolds: true }).result;
+    assert.equal(refused.finalTokens, 420);
+    assert.equal(refused.finalResolutions.get('s0'), 1);
+    assert.equal(refused.fitsWithoutCostlyFolds, undefined);
+    const unasked = runQuietly(make(), store(), { totalBudget: 350, targetBudget: 315, slack: 0.1 }).result;
+    assert.equal(unasked.fitsWithoutCostlyFolds, undefined, 'and says so, with no last try to make');
+  });
+
+  // S (100 tokens for s0's 20) is the oldest, so no solve reaches A without
+  // it, whether s0 carries the fold or starts raw: 730 with S and A, 650
+  // without S. B needn't fold, and doesn't.
+  for (const carried of [1, 0]) {
+    test(`picker (${name}): without the costly fold, another chunk still folds, and no more than needed (#568, s0 at ${carried})`, () => {
+      const inputs = carriedStore(
+        [['s0', 'S', 20, carried], ['s1', 'S', 300, 0, 'pinned'], ['a0', 'A', 300, 0], ['b0', 'B', 290, 0]],
+        [['S', 1, ['s0', 's1'], 100], ['A', 1, ['a0'], 30], ['B', 1, ['b0'], 280]],
+      );
+      const { result } = runQuietly(make(), inputs, { totalBudget: 660, targetBudget: 650, slack: 1 / 66, undoCostlyFolds: true });
+      assert.equal(result.finalTokens, 650);
+      assert.deepEqual(['s0', 'a0', 'b0'].map((id) => result.finalResolutions.get(id)), [0, 1, 0]);
+    });
+  }
+
+  // P (200) stands for x0's 20 and for y0 and y1, whose own Y is 100. Raw,
+  // the three would cost 620.
+  test(`picker (${name}): a costly merged summary gives way to the one under it that is worth its tokens (#568)`, () => {
+    const inputs = carriedStore(
+      [['x0', 'X', 20, 2], ['x1', 'X', 300, 0, 'pinned'], ['y0', 'Y', 300, 2], ['y1', 'Y', 300, 2]],
+      [['X', 1, ['x0', 'x1'], 100, 'P'], ['Y', 1, ['y0', 'y1'], 100, 'P'], ['P', 2, ['X', 'Y'], 200]],
+    );
+    const { result, unrealizable } = runQuietly(make(), inputs, { totalBudget: 480, targetBudget: 432, slack: 0.1, undoCostlyFolds: true });
+    assert.equal(result.finalTokens, 430);
+    assert.deepEqual(['x0', 'y0', 'y1'].map((id) => result.finalResolutions.get(id)), [0, 1, 1]);
+    assert.deepEqual(unrealizable, []);
+  });
+
+  // The locked s1 renders S whatever s0 does, so s0 raw would only add to
+  // the plan. T, which no locked chunk renders, is undone.
+  test(`picker (${name}): a costly fold stays while a locked chunk renders its summary (#568)`, () => {
+    const inputs = carriedStore(
+      [['s0', 'S', 20, 1], ['s1', 'S', 20, 1, 'locked'], ['u0', 'T', 20, 1], ['u1', 'T', 300, 0, 'pinned']],
+      [['S', 1, ['s0', 's1'], 100], ['T', 1, ['u0', 'u1'], 100]],
+    );
+    const { result } = runQuietly(make(), inputs, { totalBudget: 480, targetBudget: 432, slack: 0.1, undoCostlyFolds: true });
+    assert.equal(result.finalTokens, 430);
+    assert.deepEqual(['s0', 's1', 'u0'].map((id) => result.finalResolutions.get(id)), [1, 1, 0]);
+  });
+
+  // A fractional budget's soft target can be above the floored line: 181.25
+  // is within the one and over the other.
+  test(`picker (${name}): the plan without costly folds is within the caller's line, not only the soft target (#568)`, () => {
+    const inputs = carriedStore(
+      [['s0', 'S', 10, 1], ['s1', 'S', 80, 0, 'pinned'], ['a0', 'A', 50, 0], ['b0', 'B', 70, 0]],
+      [['S', 1, ['s0', 's1'], 200], ['A', 1, ['a0'], 11.25], ['B', 1, ['b0'], 30]],
+    );
+    const { result } = runQuietly(make(), inputs, { totalBudget: 181.5, targetBudget: 181.5, slack: 0, rejectionBudget: 181, undoCostlyFolds: true });
+    assert.ok(result.finalTokens <= 181, `${result.finalTokens}`);
+    assert.equal(result.finalResolutions.get('s0'), 0);
+  });
+
+  // Every plan of small generated stores, against the one the solver gives.
+  test(`picker (${name}): refuses only what no plan fits (#568)`, () => {
+    let seed = 568;
+    const below = (n: number) => (seed = (seed * 48271) % 2147483647) % n;
+    for (let round = 0; round < 100; round++) {
+      const chunks: Parameters<typeof carriedStore>[0] = [];
+      const summaries: Parameters<typeof carriedStore>[1] = [];
+      for (const top of ['P', 'Q']) {
+        for (const l1 of [`${top}0`, `${top}1`]) {
+          const ids = [`${l1}a`, `${l1}b`];
+          for (const id of ids) {
+            const roll = below(10);
+            chunks.push([id, l1, 10 + below(200), below(3), roll < 4 ? 'pinned' : roll < 5 ? 'locked' : undefined]);
+          }
+          summaries.push([l1, 1, ids, 10 + below(200), top]);
+        }
+        summaries.push([top, 2, [`${top}0`, `${top}1`], 10 + below(200)]);
+      }
+      const inputs = carriedStore(chunks, summaries);
+      const free = inputs.chunks.filter((c) => !c.pinned && !c.lockedByAgent && c.id !== 't0');
+      let smallest = Infinity;
+      for (let plan = 0; plan < 3 ** free.length; plan++) {
+        const levels = new Map(inputs.chunks.map((c) => [c.id, c.currentResolution]));
+        free.forEach((c, i) => levels.set(c.id, Math.floor(plan / 3 ** i) % 3));
+        smallest = Math.min(smallest, accountFrontier(inputs, levels).tokens);
+      }
+      const { result, unrealizable } = runQuietly(make(), inputs, { totalBudget: smallest, targetBudget: smallest * 0.9, slack: 0.1, undoCostlyFolds: true });
+      assert.equal(result.finalTokens, smallest, `round ${round}`);
+      for (const c of inputs.chunks) if (c.lockedByAgent) assert.equal(result.finalResolutions.get(c.id), c.currentResolution);
+      assert.deepEqual(unrealizable, []);
+    }
+  });
+}
 
 function greedyEngines<T>(run: () => T): { value: T; engines: number } {
   const original = SummaryTree.prototype.renderableLevel;

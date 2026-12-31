@@ -1372,6 +1372,14 @@ interface MergeOfferView {
   lineage?: ReadonlyMap<string, SummaryEntry | undefined> | null;
 }
 
+/** One select's folds that cost more than what they replace: whether its picks
+ * may undo them, and whether a plan one of them gave over the line would fit
+ * without them. */
+interface CostlyFolds {
+  undo: boolean;
+  undoingFits: boolean;
+}
+
 /** One summary whose leaves are not contiguous among chunk-owned messages. */
 export interface TopologyViolation {
   id: string;
@@ -1969,9 +1977,8 @@ function unreadableSourcesOrRange(summary: SummaryEntry): string | null {
  * over it reach that level, else the deepest one at or below it that they
  * reach, walking up from its L1. A saved level names a summary's level, and
  * the load repair can drop that summary while the message's L1 survives. The
- * greedy solvers never lower a level and price one with no summary as raw,
- * so such a message stayed raw, and a compile that its L1 would have fit
- * failed.
+ * greedy steps only raise a level and price one with no summary as raw, so
+ * such a message stayed raw, and a compile that its L1 would have fit failed.
  */
 function reachableLevel(saved: number, l1Id: SummaryId | undefined, summariesById: ReadonlyMap<SummaryId, SummaryEntry>): number {
   // Every parent sits above its summary: the load repair keeps no other, a
@@ -3528,6 +3535,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    * reports a conflict when they are incompatible. A pin on another part
    * of a message stored in parts doesn't cover a locked part outside the span
    * its ids name (`pinPositions`): there the lock holds, under every solver.
+   * A message a last try sent at another level (lastTry) is locked at its
+   * stored one, not at the one sent.
    * No-op when adaptiveResolution is false. Set-only programmatic API per
    * the design (no agent-facing tool in V1). Persisted to chronicle.
    */
@@ -4258,7 +4267,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       // strategy, or a compile with `dryRun: true`, must leave the receipt
       // alone. Only note here that a receipt exists; the first non-dry-run
       // ADAPTIVE select by a non-kv-unified strategy (selectAdaptive, after
-      // the resolutions commit) supersedes it. A caller that previews through
+      // the resolutions commit, or lastTry, which commits none) supersedes it. A caller that previews through
       // a non-dry-run compile is presenting as far as this class can tell,
       // and `adaptiveResolution: false` (selectHierarchical writes nothing by
       // design) never supersedes.
@@ -10853,12 +10862,15 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     // A listener can preview in the middle of a compile: that select's steps
     // are its own, and the compile's stay as they were.
     const outer = this.heldCommits;
+    const outerIsSent = this.lastTryIsSent;
     this.heldCommits = null;
+    this.lastTryIsSent = false;
     this.selects++;
     try {
       return this.selectOnce(store, budget, opts);
     } finally {
       this.heldCommits = outer;
+      this.lastTryIsSent = outerIsSent;
     }
   }
 
@@ -10877,7 +10889,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       this.letGoOfRowsLeftUnheard(this.hostContext, 'select');
       this.rebuildChunks(store);
       if (_diag) this.diag.error(`[cm-cache] select: rebuildChunks ${Date.now() - _t0}ms`);
-      // The cache-marker baseline is the last request this strategy returned.
+      // The cache-marker baseline is the last request this strategy returned,
+      // a last try's aside (lastTry).
       // A select refused after it placed its markers (assertMiddleCoverage,
       // kv-unified's marker reconcile) returns none, so its keys go back, and
       // the next compile's stable prefix and fold diff are measured against
@@ -11003,22 +11016,25 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     const dryRun = opts?.dryRun === true;
     if (this.config.adaptiveResolution) {
       const mergeView: MergeOfferView = {};
+      const costlyFolds: CostlyFolds = { undo: false, undoingFits: false };
       const adaptive = (dry: boolean): ContextEntry[] =>
-        this.selectAdaptive(store, budget, dry === dryRun ? opts : { ...opts, dryRun: dry }, mergeView);
+        this.selectAdaptive(store, budget, dry === dryRun ? opts : { ...opts, dryRun: dry }, mergeView, costlyFolds);
+      const prevCacheKeys = this._prevCacheKeys;
       try {
-        return this.withRoomForStubs(() => this.selectByWindowRule(store, adaptive, dryRun));
+        return this.withCalibrationRetry(
+          () => this.withRoomForStubs(() => this.selectByWindowRule(store, adaptive, dryRun)), dryRun);
       } catch (err) {
-        // A provisional multiplier above 1 that puts the compile over budget
-        // is dropped to 1 and the select runs again: with the refusal
-        // standing, no inference would run, so no sample could ever correct
-        // it (#179, the startup wedge). Any other refusal stands, and so does
-        // one the request limit made (dropProvisionalCalibration).
-        if (!(err instanceof OverBudgetError) || !this.dropProvisionalCalibration(err, dryRun)) throw err;
-        // The retry answers for the select: a preview the discarded attempt
-        // recorded mustn't stand in for a retry that refuses before recording
-        // its own (previewContext reads _lastPreview).
-        this._lastPreview = undefined;
-        return this.withRoomForStubs(() => this.selectByWindowRule(store, adaptive, dryRun));
+        // A greedy solver only raises, so a summary whose messages were mostly
+        // pinned after it was folded stays, at more than the few left cost
+        // (#568). Undoing such folds comes last, after every other retry, so
+        // that a select one of them saves keeps the layout it gives. For a
+        // model that binds thinking the refusal stands: the manager would
+        // record this request as sent, and later ones could lose thinking.
+        if (!(err instanceof OverBudgetError) || !costlyFolds.undoingFits || opts?.thinkingBinding?.binds === true) throw err;
+        costlyFolds.undo = true;
+        const entries = this.lastTry(store, dryRun, prevCacheKeys, () => this.selectByWindowRule(store, adaptive, true));
+        if (!entries) throw err;
+        return entries;
       } finally {
         // The last solver is retained for timings, not its durable offer view.
         mergeView.lineage = undefined;
@@ -11028,6 +11044,83 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     // selectHierarchical persists and enqueues nothing; what it leaves for
     // observers (render stats) select() restores for a dry run.
     return this.withRoomForStubs(() => this.selectByWindowRule(store, () => this.selectHierarchical(store, budget), dryRun));
+  }
+
+  /**
+   * The last try of a select that would be refused, or null where it fails
+   * too. It runs dry even in a live select, so what it finds is sent but not
+   * saved: the strategy stays as the refusal left it, and the next compile
+   * plans from the same levels. Saved, the levels could make a later compile
+   * fail that would have worked from the old ones. Each try is measured
+   * against `prevCacheKeys`, the last request saved, not against a layout the
+   * tool-result stubs refused, so the same compile places the same markers.
+   * The one thing a sent try writes is the end of a kv-unified receipt: it is
+   * a presentation, which that receipt no longer describes (#97).
+   */
+  private lastTry(
+    store: MessageStoreView,
+    dryRun: boolean,
+    prevCacheKeys: string[] | undefined,
+    select: () => ContextEntry[],
+  ): ContextEntry[] | null {
+    this._prevCacheKeys = prevCacheKeys;
+    const refusedPreview = this._lastPreview;
+    const restore = this.saveDryRunState(store);
+    const dryBefore = this._dryRunSelect;
+    this._dryRunSelect = true;
+    this.lastTryIsSent = !dryRun;
+    let entries: ContextEntry[] | null = null;
+    let stats: RenderStats | null = null;
+    try {
+      entries = this.withRoomForStubs(() => {
+        this._prevCacheKeys = prevCacheKeys;
+        return select();
+      });
+      stats = this._lastRenderStats;
+    } catch (err) {
+      // The refusal stands whatever stopped this try.
+      if (!(err instanceof OverBudgetError || err instanceof UncoveredDropError)) {
+        this.diag.warn('[autobiographical] the select without costly folds failed:', describeFailure(err));
+      }
+    } finally {
+      this.lastTryIsSent = false;
+      this._dryRunSelect = dryBefore;
+      restore();
+    }
+    // As where a compile commits: if the write fails, so does the compile, and
+    // the next one tries it again.
+    if (entries && !dryRun && this.kvUnifiedReceiptSupersedePending) this.supersedeKvUnifiedReceipt();
+    // The render stats are this try's output, as a dry select's are.
+    if (entries) this._lastRenderStats = stats;
+    if (!entries || !dryRun) this._lastPreview = refusedPreview;
+    if (entries && !dryRun) {
+      // What the provider reports for this request says nothing about the
+      // saved compile's estimate, so no calibration sample is taken from it.
+      this._calibrationArmed = false;
+      this.pendingSelectionCause = 'budget-fit';
+    }
+    return entries;
+  }
+
+  /** Set while a live select's last try runs, which is dry but sent. */
+  private lastTryIsSent = false;
+
+  private withCalibrationRetry(attempt: () => ContextEntry[], dryRun: boolean): ContextEntry[] {
+    try {
+      return attempt();
+    } catch (err) {
+      // A provisional multiplier above 1 that puts the compile over budget
+      // is dropped to 1 and the select runs again: with the refusal
+      // standing, no inference would run, so no sample could ever correct
+      // it (#179, the startup wedge). Any other refusal stands, and so does
+      // one the request limit made (dropProvisionalCalibration).
+      if (!(err instanceof OverBudgetError) || !this.dropProvisionalCalibration(err, dryRun)) throw err;
+      // The retry answers for the select: a preview the discarded attempt
+      // recorded mustn't stand in for a retry that refuses before recording
+      // its own (previewContext reads _lastPreview).
+      this._lastPreview = undefined;
+      return attempt();
+    }
   }
 
   private withRoomForStubs(select: () => ContextEntry[]): ContextEntry[] {
@@ -11129,7 +11222,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     restore();
     this._lastPreview = undefined;
     const entries = run('take', dryRun);
-    if (!dryRun) {
+    if (!dryRun || this.lastTryIsSent) {
       this._acrossFallbacks++;
       this.diag.warn(
         `[autobiographical] the select that leaves out the ${leftOut} summaries over messages a window sends raw or over the partner of a tool call or result that this leaves raw ` +
@@ -12208,7 +12301,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       const messages = this._selectMessages;
       // Dry runs and previews log the line too, and skip work a live compile
       // does, so a journal reader must be able to drop them.
-      const dryRun = this._dryRunSelect;
+      const dryRun = this._dryRunSelect && !this.lastTryIsSent;
       r.planVsActual = {
         planned,
         actual,
@@ -17797,6 +17890,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     budget: TokenBudget,
     opts?: SelectOptions,
     mergeView?: MergeOfferView,
+    costlyFolds?: CostlyFolds,
   ): ContextEntry[] {
     const dryRun = opts?.dryRun === true;
     const commits = !dryRun || this.heldCommits !== null;
@@ -18118,6 +18212,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       slack,
       // The line the plan check below refuses above.
       rejectionBudget,
+      ...(costlyFolds?.undo ? { undoCostlyFolds: true } : {}),
     };
 
     const headSetForPicker = new Set<ChunkId>(headMessageIds);
@@ -18165,6 +18260,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     // also restore it here, or the two owners will disagree.
     if (_diag) { this.diag.error(`[cm-cache] selectAdaptive: inputs-built ${Date.now() - _t}ms`); _t = Date.now(); }
     const result = picker.run(pickerInputs, foldingBudget);
+    if (costlyFolds && result.fitsWithoutCostlyFolds) costlyFolds.undoingFits = true;
     // A picker result answers by position; a stubbed result (tests, hosts
     // that wrap the picker) may only carry the map.
     const levelAt: PickerResult['levelAt'] = typeof result.levelAt === 'function'
@@ -18894,7 +18990,9 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    * multiplier learns them as a per-token rate, which no value of it can be
    * (see RequestOverhead). Maintains an EMA of real/estimated and applies
    * it as the store's global multiplier, persisted across restarts. The
-   * per-class rates carry the shape; this carries the residual level.
+   * per-class rates carry the shape; this carries the residual level. A
+   * request sent by a select's last try (lastTry) takes no sample: its usage
+   * is ignored.
    */
   reportRealInputTokens(realTotal: number, overhead?: RequestOverhead): void {
     this.requireLoadedBranch('reportRealInputTokens');
@@ -19667,7 +19765,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    * Per-entry cache identities (participant + content bytes) of the last
    * request this strategy returned, used to find the measured stable-prefix
    * boundary, which the fold diff also reports. A select that throws puts the
-   * previous ones back (select). In-memory only: after a restart the first
+   * previous ones back (select), and so does a last try, whose request is sent
+   * but not saved (lastTry). In-memory only: after a restart the first
    * compile falls back to seam placement.
    */
   protected _prevCacheKeys?: string[];
@@ -25464,7 +25563,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     return out;
   }
 
-  /** 'budget-fit' when the last committed adaptive select moved resolutions. */
+  /** 'budget-fit' when the last committed adaptive select moved resolutions,
+   *  or was sent by its last try (lastTry). */
   takeSelectionCause(): string | undefined {
     const cause = this.pendingSelectionCause;
     this.pendingSelectionCause = undefined;

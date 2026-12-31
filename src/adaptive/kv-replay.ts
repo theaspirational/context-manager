@@ -12,8 +12,9 @@
  *   1. exposes only the chunks/summaries that existed by that point
  *      (a summary is available once its youngest covered message has happened —
  *      `SummaryNode.lastSequence <= now`; compression is bottom-up over time);
- *   2. folds the middle to a FIXED token cap, carrying F_prev forward, with the
- *      newest `rawTailTokens` pinned raw (the flat zone);
+ *   2. folds the middle to a FIXED token cap, starting from the levels the
+ *      input chunks carry (F_prev only locates where the prefix changed), with
+ *      the newest `rawTailTokens` pinned raw (the flat zone);
  *   3. READS a PERSISTENT provider cache (`CacheStore`, Anthropic ≤4
  *      breakpoints) for the longest live stored prefix still byte-identical to
  *      this render — entries written ANY prior turn — then WRITES this render's

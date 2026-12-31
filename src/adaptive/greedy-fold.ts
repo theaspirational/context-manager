@@ -5,10 +5,12 @@
  * algorithm, so it lives here as a private implementation detail behind the
  * solver protocol — the picker never sees intermediate steps. Monotonic by
  * construction: greedy steps only raise (kv-stable is the only solver that
- * plans bidirectionally, and it solves in closed form). The one exception is
- * the seed: a pinned chunk starts at 0, whatever it carried, and a chunk
- * carried at a level where it has no summary starts at the next level down
- * where it has one.
+ * plans bidirectionally, and it solves in closed form). There are two
+ * exceptions. The seed: a pinned chunk starts at 0, whatever it carried, and
+ * a chunk carried at a level where it has no summary starts at the next level
+ * down where it has one. And, where the caller asks for it, a solve whose
+ * plans it would all refuse, which undoes the folds that cost more than what
+ * they replace (`withoutCostlyFolds`).
  *
  * A chunk's summary at a level is the one `SummaryTree.ancestorAt` gives, so
  * it lists the chunk. Raising a summary moves the leaves whose summary at its
@@ -88,11 +90,18 @@ export type GreedyStep = (state: GreedyState, budget: FoldingBudget) => GreedyOp
  * window, the summary can cost more than what it replaces. So otherwise the
  * solution is the plan with the fewest tokens that any solve passed through,
  * the starting plan included, with the produce that solve asked for, the
- * first solve's winning a tie. The caller refuses it if it's over the
- * caller's line.
+ * first solve's winning a tie. Where that is over the caller's line too, but
+ * one of the plans fits without its costly folds, the solution says so
+ * (`fitsWithoutCostlyFolds`), and with `undoCostlyFolds` set it is that plan
+ * (`withoutCostlyFolds`).
  */
 export function runGreedy(inputs: PickerInputs, budget: FoldingBudget, steps: readonly GreedyStep[]): FoldingSolution {
   const accepted = budget.rejectionBudget ?? budget.totalBudget;
+  // The caller's line is floored, so a fractional budget can be above it: the
+  // last solve must not stop between the two, where it would be refused.
+  if (budget.undoCostlyFolds && accepted < budget.totalBudget) {
+    budget = { ...budget, totalBudget: accepted, targetBudget: Math.min(budget.targetBudget, accepted) };
+  }
   const solves: Solve[] = [];
   for (const step of steps) {
     const solve = solveWith(inputs, budget, step);
@@ -103,10 +112,52 @@ export function runGreedy(inputs: PickerInputs, budget: FoldingBudget, steps: re
   }
   let best = solves[0]!;
   for (const solve of solves) if (solve.fewest.tokens < best.fewest.tokens) best = solve;
-  if (best.fewest.raises === best.raises.length) return solutionOf(best.engine, best.produced, budget);
-  const replayed = new GreedyEngine(inputs);
-  for (const groupRoot of best.raises.slice(0, best.fewest.raises)) replayed.applyRaise(groupRoot);
-  return solutionOf(replayed, best.produced, budget);
+  const engine = best.fewest.raises === best.raises.length ? best.engine : replay(inputs, best, best.fewest.raises);
+  const solution = solutionOf(engine, best.produced, budget);
+  if (best.fewest.tokens <= accepted) return solution;
+  // The first rule passes over, so its last plan has every chunk as high as
+  // it goes, and no plan is smaller than that one without its costly folds.
+  const smallest = solves[0]!.engine.cheapestLevels().tokens;
+  if (smallest > accepted) return solution;
+  if (budget.undoCostlyFolds) return withoutCostlyFolds(inputs, budget, solves[0]!, smallest);
+  return { ...solution, fitsWithoutCostlyFolds: true };
+}
+
+/** The plan a solve had after its first `raises` raises. */
+function replay(inputs: PickerInputs, solve: Solve, raises: number): GreedyEngine {
+  const engine = new GreedyEngine(inputs, solve.engine.tree);
+  for (const groupRoot of solve.raises.slice(0, raises)) engine.applyRaise(groupRoot);
+  return engine;
+}
+
+/**
+ * One of the solve's plans, without the folds that cost more than what they
+ * replace (`GreedyEngine.cheapestLevels`). `smallest` is the size its last
+ * plan has that way, the smallest there is.
+ *
+ * A summary whose chunks were mostly pinned after it was folded stands for
+ * the few left and can cost more than they do raw, and no raise lowers it.
+ *
+ * So as not to fold everything as deep as that last plan does, a binary
+ * search looks for an earlier one that gets within the soft target this way,
+ * or, where the last doesn't, for one that gets as small as it. A raise adds
+ * folds to choose from, so the plans mostly shrink along the solve. Where a
+ * group was carried half folded, one can grow on the way, and the search can
+ * then settle on a later plan than the first that would do.
+ */
+function withoutCostlyFolds(inputs: PickerInputs, budget: FoldingBudget, solve: Solve, smallest: number): FoldingSolution {
+  const line = Math.max(smallest, budget.targetBudget);
+  let low = 0;
+  let high = solve.raises.length;
+  while (low < high) {
+    const middle = (low + high) >> 1;
+    if (replay(inputs, solve, middle).cheapestLevels().tokens <= line) high = middle;
+    else low = middle + 1;
+  }
+  const engine = replay(inputs, solve, high);
+  engine.lowerTo(engine.cheapestLevels().levels);
+  // Within the soft target a step asks for nothing.
+  return solutionOf(engine, engine.tokenCount() > budget.targetBudget ? solve.produced : [], budget);
 }
 
 /** A whole solve under one step rule: its last plan, the produce it asked
@@ -164,7 +215,6 @@ function solutionOf(engine: GreedyEngine, produced: ProduceRequest[], budget: Fo
 class GreedyEngine implements GreedyState {
   private readonly chunkOrder: PickerChunk[];
   private readonly chunkById = new Map<ChunkId, PickerChunk>();
-  private readonly tree: SummaryTree;
   private readonly headChunkIds: ReadonlySet<ChunkId>;
   private readonly tailChunkIds: ReadonlySet<ChunkId>;
   private readonly headTokens: number;
@@ -174,8 +224,8 @@ class GreedyEngine implements GreedyState {
   private tokenCacheValid = false;
   private tokenCacheValue = 0;
 
-  constructor(inputs: PickerInputs) {
-    this.tree = new SummaryTree(inputs);
+  /** `tree` is one built from the same inputs, when there is one already. */
+  constructor(inputs: PickerInputs, readonly tree = new SummaryTree(inputs)) {
     this.chunkOrder = [...inputs.chunks].sort((a, b) => a.sequence - b.sequence);
     for (const c of this.chunkOrder) {
       this.chunkById.set(c.id, c);
@@ -245,6 +295,83 @@ class GreedyEngine implements GreedyState {
       const current = this.resolutions.get(id) ?? 0;
       if (current < targetLevel) this.resolutions.set(id, targetLevel);
     }
+    this.foldableCache = null;
+    this.tokenCacheValid = false;
+  }
+
+  /**
+   * The levels, none above the current ones, that render in the fewest
+   * tokens, and that token count. From the lowest level up, each summary's
+   * chunks fold into it together unless it costs more than what they render
+   * as below it; at the same cost the fold stays. A summary is free where a
+   * chunk that can't move, one the agent locked, renders it already, and
+   * what a chunk outside the group still renders isn't saved. So where some
+   * chunks of a group sit lower than the rest, a smaller plan can be missed;
+   * at the end of a solve that passes over, none do.
+   */
+  cheapestLevels(): { levels: ReadonlyMap<ChunkId, number>; tokens: number } {
+    const foldable = this.foldableMiddle();
+    const levels = new Map<ChunkId, number>();
+    /** How many chunks render each summary. */
+    const rendering = new Map<SummaryId, number>();
+    let tokens = this.headTokens + this.tailTokens;
+    for (const c of foldable) {
+      levels.set(c.id, 0);
+      tokens += c.rawTokens;
+    }
+    for (const c of this.chunkOrder) {
+      if (levels.has(c.id) || this.headChunkIds.has(c.id) || this.tailChunkIds.has(c.id)) continue;
+      const summary = this.tree.ancestorAt(c.id, this.resolutions.get(c.id) ?? 0);
+      if (!summary) {
+        tokens += c.rawTokens;
+        continue;
+      }
+      if (!rendering.has(summary.id)) tokens += summary.recallTokens;
+      rendering.set(summary.id, (rendering.get(summary.id) ?? 0) + 1);
+    }
+    // The levels there are summaries at: a damaged store can skip many.
+    const summaryLevels = [...new Set(this.tree.allSummaries().map((s) => s.level))].sort((a, b) => a - b);
+    for (const level of summaryLevels) {
+      const groups = new Map<SummaryNode, GreedyChunkView[]>();
+      for (const c of foldable) {
+        const summary = c.currentResolution >= level ? c.ancestorAt(level) : null;
+        if (!summary) continue;
+        const group = groups.get(summary);
+        if (group) group.push(c);
+        else groups.set(summary, [c]);
+      }
+      for (const [summary, group] of groups) {
+        const below = new Map<SummaryId, number>();
+        let saved = 0;
+        for (const c of group) {
+          const rendered = c.ancestorAt(levels.get(c.id)!);
+          if (!rendered) {
+            saved += c.rawTokens;
+            continue;
+          }
+          const count = (below.get(rendered.id) ?? 0) + 1;
+          below.set(rendered.id, count);
+          if (count === rendering.get(rendered.id)) saved += rendered.recallTokens;
+        }
+        const already = rendering.get(summary.id) ?? 0;
+        const cost = already > 0 ? 0 : summary.recallTokens;
+        if (cost > saved) continue;
+        tokens += cost - saved;
+        for (const [id, count] of below) {
+          const left = rendering.get(id)! - count;
+          if (left > 0) rendering.set(id, left);
+          else rendering.delete(id);
+        }
+        rendering.set(summary.id, already + group.length);
+        for (const c of group) levels.set(c.id, level);
+      }
+    }
+    return { levels, tokens };
+  }
+
+  /** Put the chunks in `levels` at theirs. */
+  lowerTo(levels: ReadonlyMap<ChunkId, number>): void {
+    for (const [id, level] of levels) this.resolutions.set(id, level);
     this.foldableCache = null;
     this.tokenCacheValid = false;
   }

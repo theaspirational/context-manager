@@ -995,11 +995,12 @@ export interface PreviewResult {
   deepestLevel: number;
   /** Fold level per chunk the layout would settle on. */
   resolutions: Record<string, number>;
-  /** Chunks whose saved fold level this layout changes, which are the levels
-   *  a compile that commits this layout saves. They're counted whether or not
-   *  the layout fits. A locked chunk keeps its saved level, so it isn't
-   *  counted. The picker's own `moves` compares each chunk with the level it
-   *  was planned from instead. */
+  /** Chunks whose level in this layout differs from their saved one, whether
+   *  or not the layout fits, or a compile would save it
+   *  (AutobiographicalStrategy's last try before a refusal is sent but not
+   *  saved). A locked chunk keeps its saved level, so it isn't counted. The
+   *  picker's own `moves` compares each chunk with the level it was planned
+   *  from instead. */
   moves: number;
   /** Summaries the layout needs that do not exist yet — real LLM work. */
   producedCount: number;
@@ -1045,7 +1046,9 @@ export interface HotContextSettingsUpdate {
 }
 
 export interface HotContextSettingsStatus extends HotContextSettings {
-  /** Tokens in the most recently selected adaptive frontier, when available. */
+  /** Tokens in the most recently selected adaptive frontier, when available.
+   *  One a compile sent without saving it (AutobiographicalStrategy's last
+   *  try before a refusal) isn't counted. */
   currentFrontierTokens?: number;
   /** True once the selected frontier fits the prepared window. */
   prepared: boolean;
@@ -1501,9 +1504,10 @@ export interface RenderStats {
     budgetMet: boolean;
     exhausted: boolean;
     /** Chunks whose saved fold level this compile changed, or for a dry run
-     *  would change. A locked chunk keeps its saved level, so it isn't
-     *  counted. The picker's own `moves` compares each chunk with the level it
-     *  was planned from instead. */
+     *  would change, or that it sent at another level without saving it
+     *  (AutobiographicalStrategy's last try before a refusal). A locked chunk
+     *  keeps its saved level, so it isn't counted. The picker's own `moves`
+     *  compares each chunk with the level it was planned from instead. */
     moves: number;
     /** Name of the fold solver that planned this compile (e.g. 'kv-stable',
      *  'flat-profile'). Surfaces the policy actually in force — a config
@@ -1551,7 +1555,9 @@ export interface RenderStats {
     dryRun?: true;
     /** Which chunks moved between which levels, and where this request's
      *  entries first differ from those of the last request the strategy
-     *  returned, past which no cached prefix reaches. Present only when a
+     *  saved as its baseline. One it sent without saving it
+     *  (AutobiographicalStrategy's last try before a refusal) isn't that
+     *  baseline, so a cached prefix can end elsewhere. Present only when a
      *  compile that changed at least one saved level committed. */
     foldDiff?: FoldDiff;
     /** The floor (#415): the cheapest plan the summaries held allow for this
