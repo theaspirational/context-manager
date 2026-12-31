@@ -6,9 +6,10 @@
  * solver protocol — the picker never sees intermediate steps. Monotonic by
  * construction: greedy steps only raise (kv-stable is the only solver that
  * plans bidirectionally, and it solves in closed form). There are two
- * exceptions. The seed: a pinned chunk starts at 0, whatever it carried, and
- * a chunk carried at a level where it has no summary starts at the next level
- * down where it has one. And, where the caller asks for it, a solve whose
+ * exceptions. The seed: a pinned chunk starts at 0, whatever it carried, a
+ * chunk carried at a level where it has no summary starts at the next level
+ * down where it has one, and a group carried folded in part starts at a level
+ * all of it shares. And, where the caller asks for it, a solve whose
  * plans it would all refuse, which undoes the folds that cost more than what
  * they replace (`withoutCostlyFolds`).
  *
@@ -31,6 +32,7 @@ import type {
   ProduceRequest,
 } from './folding-strategy.js';
 import type { PickerInputs, PickerChunk } from './picker.js';
+import { projectToValidCut } from './kv-control.js';
 import { SummaryTree, type SummaryNode } from './summary-tree.js';
 
 /** Read-only chunk view for greedy step decisions. */
@@ -141,9 +143,10 @@ function replay(inputs: PickerInputs, solve: Solve, raises: number): GreedyEngin
  * So as not to fold everything as deep as that last plan does, a binary
  * search looks for an earlier one that gets within the soft target this way,
  * or, where the last doesn't, for one that gets as small as it. A raise adds
- * folds to choose from, so the plans mostly shrink along the solve. Where a
- * group was carried half folded, one can grow on the way, and the search can
- * then settle on a later plan than the first that would do.
+ * folds to choose from, so the plans shrink along the solve. On a non-nested
+ * tree a group can still be folded in part (`projectToValidCut`), so one can
+ * grow on the way, and the search can then settle on a later plan than the
+ * first that would do.
  */
 function withoutCostlyFolds(inputs: PickerInputs, budget: FoldingBudget, solve: Solve, smallest: number): FoldingSolution {
   const line = Math.max(smallest, budget.targetBudget);
@@ -243,14 +246,27 @@ class GreedyEngine implements GreedyState {
     this.tailChunkIds = inputs.tailChunkIds;
     this.headTokens = inputs.headTokens;
     this.tailTokens = inputs.tailTokens;
+    // Levels are carried one chunk at a time, so a summary can be carried for
+    // some of its chunks and not for others, as after an unpin: the others
+    // would render raw beside a recall that holds them, and count twice. Such
+    // a group starts where all of it can, as kv-control's carried frontier
+    // does. The chunks no raise moves keep their level and hold no group back.
+    const held = new Set<ChunkId>();
+    for (const c of this.chunkOrder) if (!this.isFoldable(c)) held.add(c.id);
+    projectToValidCut(this.resolutions, this.tree, this.chunkOrder, held, new Map(), held);
+  }
+
+  /** Whether a raise may move the chunk: it isn't in the head or tail window,
+   *  pinned or locked. */
+  private isFoldable(c: PickerChunk): boolean {
+    return !(c.pinned || c.lockedByAgent || this.headChunkIds.has(c.id) || this.tailChunkIds.has(c.id));
   }
 
   foldableMiddle(): readonly GreedyChunkView[] {
     if (this.foldableCache) return this.foldableCache;
     const out: GreedyChunkView[] = [];
     for (const c of this.chunkOrder) {
-      if (this.headChunkIds.has(c.id) || this.tailChunkIds.has(c.id)) continue;
-      if (c.pinned || c.lockedByAgent) continue;
+      if (!this.isFoldable(c)) continue;
       out.push(this.makeView(c));
     }
     this.foldableCache = out;
@@ -288,9 +304,7 @@ class GreedyEngine implements GreedyState {
     const targetLevel = summary.level;
     for (const id of summary.leafChunkIds) {
       const chunk = this.chunkById.get(id);
-      if (!chunk) continue;
-      if (chunk.pinned || chunk.lockedByAgent) continue;
-      if (this.headChunkIds.has(id) || this.tailChunkIds.has(id)) continue;
+      if (!chunk || !this.isFoldable(chunk)) continue;
       if (this.tree.ancestorAt(id, targetLevel)?.id !== groupRoot) continue;
       const current = this.resolutions.get(id) ?? 0;
       if (current < targetLevel) this.resolutions.set(id, targetLevel);
@@ -306,8 +320,9 @@ class GreedyEngine implements GreedyState {
    * as below it; at the same cost the fold stays. A summary is free where a
    * chunk that can't move, one the agent locked, renders it already, and
    * what a chunk outside the group still renders isn't saved. So where some
-   * chunks of a group sit lower than the rest, a smaller plan can be missed;
-   * at the end of a solve that passes over, none do.
+   * chunks of a group sit lower than the rest, as they can on a non-nested
+   * tree, a smaller plan can be missed; at the end of a solve that passes
+   * over, none do.
    */
   cheapestLevels(): { levels: ReadonlyMap<ChunkId, number>; tokens: number } {
     const foldable = this.foldableMiddle();

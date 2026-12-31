@@ -847,7 +847,7 @@ function suffixAdopt(
  * planner emitted therefore projects to itself on unchanged inputs, and the
  * next compile starts from what this one rendered.
  */
-function projectToValidCut(
+export function projectToValidCut(
   F: Map<ChunkId, number>,
   tree: SummaryTree,
   ordered: PickerChunk[],
