@@ -2763,8 +2763,9 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    */
   private compressionFailureOrder = new Map<string, number>();
   private mergeFailureOrder = new Map<string, number>();
-  /** Queue mirrors with a native, process-local retry rotation. A reload
-   * installs a different mirror and starts in durable order. */
+  /** Queue mirrors with a native, process-local retry rotation. A take-up of
+   * the store's state keeps it (installMergeQueue); an open starts in durable
+   * order. */
   private readonly rotatedMergeQueues = new WeakSet<typeof this.mergeQueue>();
   /** The failure mark of the head merge the relief rule last gave way for,
    *  and `l1Attempts` then (mergeTakesTurnByRelief): that merge competes by
@@ -4065,12 +4066,13 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    * this instance doesn't, or lacks (parentedMergeSources), and by an L1
    * whose chunk record the store no longer holds as it began
    * (chunkRecordChangedInStore). The store's queue of
-   * merges replaces this instance's, and may have been written by an
-   * instance that hadn't seen this one's later merges, so the threshold pass
-   * then queues again whatever the summaries make eligible. The store's merge
-   * quarantine replaces this instance's too, less what the load can't read,
-   * which it names and writes back without. Each caller has found its branch
-   * current.
+   * merges replaces this instance's, though a merge in both keeps its object
+   * and its place in the local retry order (installMergeQueue). It may have
+   * been written by an instance that hadn't seen this one's later merges, so
+   * the threshold pass then queues again whatever the summaries make
+   * eligible. The store's merge quarantine replaces this instance's too, less
+   * what the load can't read, which it names and writes back without. Each
+   * caller has found its branch current.
    */
   private takeUpStoreState(): void {
     this.loadPersistedState({ keepKvUnifiedPresentation: true });
@@ -4194,10 +4196,14 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     // summaries, as for a summary above L1.
     const keptIds = new Set(this.summaries.map((summary) => summary.id));
     const entries = Array.isArray(storedQueue) ? storedQueue : [];
-    this.mergeQueue = this.readableMergeQueue(entries, keptIds);
-    if (entries.length !== this.mergeQueue.length) {
-      this.store.setStateJson(this.mergeQueueStateId, this.mergeQueue);
-      this.diag.warn(`[autobiographical] removed ${entries.length - this.mergeQueue.length} merge queue item(s) with missing or unreadable sources`);
+    const queue = this.readableMergeQueue(entries, keptIds);
+    // A take-up keeps the object of a merge whose call is out, which tick
+    // dequeues or counts by it (#607). An open starts from an empty queue
+    // (clearBranchMirrors), so its entries are new.
+    this.installMergeQueue(queue);
+    if (entries.length !== queue.length) {
+      this.store.setStateJson(this.mergeQueueStateId, queue);
+      this.diag.warn(`[autobiographical] removed ${entries.length - queue.length} merge queue item(s) with missing or unreadable sources`);
     }
 
     this.compressionRefusalQuarantine = this.readCompressionQuarantineProjection();
@@ -10746,10 +10752,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    *   these sources was written, by another instance sharing the store
    *   (taken up here, as at entry) or by any other path that brings two
    *   merges of one group together. Its queue entry goes as a finished
-   *   merge's does. Where this instance took up the store's state, the
-   *   store's queue has replaced its own, and an entry for these sources
-   *   still in it goes when a later tick reaches it and the entry check
-   *   finds them parented.
+   *   merge's does, also where this instance took up the store's state and
+   *   the store's queue still held the entry (installMergeQueue).
    * - A source dropped, a row under it having left the window: this
    *   instance's onRetracted dropped it, or another instance sharing the
    *   store did, and the read above took up the store's state, which no
@@ -16046,9 +16050,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    * minted no summary, when authorization fails before send or after a
    * provider response (e.g. a hold, changed ownership or a stale branch). tick drops a skipped entry from the queue unless
    * the skip dropped it already, as a refused crossed merge and an entry
-   * holding a held source do, or replaced the queue with the store's, as one
-   * that took up another instance's state does: a later tick then drops
-   * the entry from that queue, if it holds it. Any answer
+   * holding a held source do, or took up the store's queue, which no longer
+   * holds it. Any answer
    * from the provider resumes the lane, a refusal included, but only a
    * written merge is a landing (noteCompressionLanded). A hold placed on the
    * span during the call keeps a valid answer out (MergeHoldDiscard).
