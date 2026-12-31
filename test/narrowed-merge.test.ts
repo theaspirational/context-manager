@@ -575,6 +575,66 @@ describe('compressionMergeSplitFallback: two instances sharing a store', () => {
     await g.fx.close();
   });
 
+  async function narrowedBeside(name: string): Promise<{ g: Group; other: Group }> {
+    const g = await group(name);
+    refuseMergesShowing(g, [1]);
+    g.fx.strategy.queueMerge(2, g.sources.map((s) => s.id));
+    const other = { ...g, fx: await Fixture.beside(g.fx, ON) };
+    refuseMergesShowing(other, [1]);
+    await g.fx.ticks(2);
+    assert.deepEqual({ one: waiting(g), other: waiting(other) }, { one: [[1, 2, 3], [4, 5, 6]], other: [[1, 2, 3, 4, 5, 6]] },
+      'premise: one narrowed the group, which the other holds whole');
+    return { g, other };
+  }
+  const QUEUE = 'default/autobio:mergeQueue';
+  const retractFirst = ({ fx, sources }: Group) => quietly(() => { fx.manager.retractRows([sources[0]!.sourceIds[0]!], { undone: true }); });
+
+  it("a removal through the one that didn't narrow the group keeps the try it doesn't touch (#590)", async () => {
+    const { g, other } = await narrowedBeside('removal');
+    const store = g.fx.manager.getStore();
+    const kept = (store.getStateJson(QUEUE) as unknown[])[1];
+    store.setStateJson(QUEUE, [...store.getStateJson(QUEUE) as unknown[], null, { level: 2, sourceIds: 'zz' }]);
+    await retractFirst(other);
+    assert.ok(!other.fx.strategy.all.some((s) => s.id === g.sources[0]!.id), 'premise: the removal dropped the first summary');
+    const pair = { level: 2, sourceIds: g.sources.slice(1, 3).map((s) => s.id) };
+    assert.deepEqual(store.getStateJson(QUEUE), [kept, pair],
+      'the store keeps the second half as it was queued, and no damaged entry; the merge check then queues what the first half leaves');
+    assert.deepEqual(other.fx.strategy.queue, store.getStateJson(QUEUE), 'memory holds the same');
+    await other.fx.close();
+    await g.fx.close();
+    const reopened = { ...g, fx: await Fixture.open(g.fx.path, ON) };
+    assert.deepEqual(waiting(reopened)[0], [4, 5, 6], 'and so does the next open');
+    await settle(reopened.fx);
+    assert.ok(merged(reopened).some((run) => run.join() === '4,5,6'), `the second half merges: ${JSON.stringify(merged(reopened))}`);
+    await reopened.fx.close();
+  });
+
+  it("a removal that can't read the stored queue doesn't write it, and lets go of its own merge", async () => {
+    const { g, other } = await narrowedBeside('removal-unread');
+    const store = g.fx.manager.getStore() as unknown as { getStateJson?: (id: string) => unknown; setStateJson?: (id: string, value: unknown) => unknown };
+    const before = store.getStateJson!(QUEUE);
+    const read = store.getStateJson!.bind(store);
+    const write = store.setStateJson!.bind(store);
+    let writes = 0;
+    store.getStateJson = (id) => {
+      if (id === QUEUE) throw new Error('zz the queue is unreadable');
+      return read(id);
+    };
+    store.setStateJson = (id, value) => {
+      if (id === QUEUE) writes++;
+      return write(id, value);
+    };
+    let lines: string[];
+    try { ({ lines } = await retractFirst(other)); } finally {
+      delete store.getStateJson;
+      delete store.setStateJson;
+    }
+    assert.ok(lines.some((line) => line.includes('zz the queue is unreadable')), `the failure is logged: ${lines.join('\n')}`);
+    assert.deepEqual({ writes, stored: store.getStateJson!(QUEUE), memory: waiting(other) }, { writes: 0, stored: before, memory: [] });
+    await other.fx.close();
+    await g.fx.close();
+  });
+
   for (const ended of ['refused to the end', 'cleared'] as const) {
     it(`the one whose try the other ${ended} makes no call for it`, async () => {
       const g = await pairWaiting(`stale-${ended.replace(/\W+/g, '-')}`, [1, 2, 3]);

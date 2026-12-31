@@ -9941,7 +9941,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    * is the record of a dropped L1 over its own when `sourcesOf` gives none;
    * a record left with no source goes. A pointer naming a dropped summary
    * is cleared, so a summary the drop leaves without its parent renders and
-   * merges again, and a queued merge of a dropped summary goes. A copy is
+   * merges again, and a queued merge of a dropped summary goes, from the
+   * queue as the store holds it (unqueueMergesOf). A copy is
    * changed, as the open changes one, never a summary in place.
    *
    * The summaries are written first, then the records, then the queue,
@@ -10007,7 +10008,6 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       orphaned.push(summary.id);
       return copy;
     });
-    const mergeQueue = dropped.size === 0 ? this.mergeQueue : this.mergeQueue.filter((merge) => !merge.sourceIds.some((id) => dropped.has(id)));
 
     if (dropped.size > 0) {
       this.writeUnfolded(this.summariesStateId, summaries, () => { this.summaries = summaries; });
@@ -10015,10 +10015,31 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     if (refolded.length > 0 || emptied.length > 0) {
       this.writeUnfolded(this.chunksStateId, records, () => { this.chunkRecords = records; });
     }
-    if (mergeQueue.length !== this.mergeQueue.length) {
-      this.writeUnfolded(this.mergeQueueStateId, mergeQueue, () => { this.mergeQueue = mergeQueue; });
-    }
+    if (dropped.size > 0) this.unqueueMergesOf(dropped);
     return { dropped: [...dropped], orphaned, refolded, emptied };
+  }
+
+  /**
+   * unfold's last write: the merge queue without the merges of a `dropped`
+   * summary. It filters the queue as the store holds it, not this instance's:
+   * another instance sharing the store may have queued merges since, which
+   * this one didn't hear (#590). An entry the load wouldn't keep
+   * (readableMergeQueue) goes too, and memory takes the same list. Where the
+   * read throws, the queue isn't written: memory lets go of the dropped
+   * summaries' merges, and the error is thrown on, as a write's is.
+   */
+  private unqueueMergesOf(dropped: ReadonlySet<string>): void {
+    let stored: unknown[];
+    try {
+      stored = this.store ? this.readMergeOfferQueue() : this.mergeQueue;
+    } catch (error) {
+      this.mergeQueue = this.mergeQueue.filter((merge) => !merge.sourceIds.some((id) => dropped.has(id)));
+      throw error;
+    }
+    // The summaries are written by now, so one that was dropped isn't among them.
+    const kept = this.readableMergeQueue(stored, this.summaryIndex());
+    if (kept.length === stored.length) this.installMergeQueue(kept);
+    else this.writeUnfolded(this.mergeQueueStateId, kept, () => this.installMergeQueue(kept));
   }
 
   /**
