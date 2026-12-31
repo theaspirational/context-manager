@@ -997,10 +997,11 @@ export interface PreviewResult {
   resolutions: Record<string, number>;
   /** Chunks whose level in this layout differs from their saved one, whether
    *  or not the layout fits, or a compile would save it
-   *  (AutobiographicalStrategy sends but doesn't save its last try before a
-   *  refusal, nor a group a greedy solver lowers for one request). A locked
-   *  chunk keeps its saved level, so it isn't counted. The picker's own `moves`
-   *  compares each chunk with the level it was planned from instead. */
+   *  (AutobiographicalStrategy's last try before a refusal is sent but not
+   *  saved). A chunk a greedy solver lowers for one request alone counts at
+   *  the level a compile would save for it. A locked chunk keeps its saved
+   *  level, so it isn't counted. The picker's own `moves` compares each chunk
+   *  with the level it was planned from instead. */
   moves: number;
   /** Summaries the layout needs that do not exist yet — real LLM work. */
   producedCount: number;
@@ -1505,8 +1506,7 @@ export interface RenderStats {
     exhausted: boolean;
     /** Chunks whose saved fold level this compile changed, or for a dry run
      *  would change, or that it sent at another level without saving it
-     *  (AutobiographicalStrategy's last try before a refusal, or a group a
-     *  greedy solver lowers for one request). A locked chunk
+     *  (AutobiographicalStrategy's last try before a refusal). A locked chunk
      *  keeps its saved level, so it isn't counted. The picker's own `moves`
      *  compares each chunk with the level it was planned from instead. */
     moves: number;

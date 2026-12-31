@@ -92,11 +92,39 @@ describe('an unpin over part of a folded chunk, under the greedy solvers', () =>
         manager.unpin(pin);
         assert.deepEqual(await send(9_000), raw, 'with room, all four are sent raw');
         assert.equal(saved(), '1001000', 'which is not saved');
-        assert.equal(manager.getRenderStats()?.planVsActual?.moves, 2);
+        assert.equal(manager.getRenderStats()?.planVsActual?.moves, 0);
         await restart();
         assert.deepEqual(await send(9_000), raw, 'and stay so');
         assert.deepEqual(await send(3_200), folded, 'without, the memory stands for all four');
         assert.equal(saved(), '1111000');
+      }));
+
+    it(`${foldingStrategy}: a compile that begins or stops sending the chunk raw says why its layout changed`, () =>
+      withStore('cause', plain, 1_000, async ({ manager, ids }) => {
+        const cause = async (maxTokens: number, dryRun = false) => {
+          const { provenance } = await manager.compile({ maxTokens, reserveForResponse: 0 }, undefined, { dryRun });
+          return provenance!.layout!.cause;
+        };
+        await cause(3_200);
+        const pin = manager.pinRange(ids[1]!, ids[2]!);
+        await cause(9_000);
+        manager.unpin(pin);
+        assert.deepEqual([await cause(9_000, true), await cause(9_000), await cause(9_000)], [undefined, 'budget-fit', undefined]);
+        // 3,401 tokens with the memory beside M1 and M2, 4,147 without it.
+        assert.deepEqual([await cause(4_200), await cause(4_200)], ['budget-fit', undefined]);
+      }));
+
+    it(`${foldingStrategy}: the fold diff names the levels saved, not those sent`, () =>
+      withStore('diff', plain, 1_000, async ({ manager, ids, send, saved }) => {
+        await send(3_200);
+        const pin = manager.pinRange(ids[1]!, ids[2]!);
+        await send(9_000);
+        manager.unpin(pin);
+        manager.pinRange(ids[0]!, ids[0]!);
+        assert.equal((await send(9_000)).sent, 'M0 M1 M2 M3 M4 M5 M6');
+        assert.equal(saved(), '0001000');
+        const { runs } = manager.getRenderStats()!.planVsActual!.foldDiff!;
+        assert.deepEqual(runs, [], 'the saved change is the new pin\'s, and M3 is still saved folded');
       }));
 
     // Locked raw, they would leave no plan for 3,200.
@@ -180,9 +208,10 @@ describe('an unpin over part of a folded chunk, under the greedy solvers', () =>
     });
 
     // The pairing repair answers M5's call with a stub, which nothing has
-    // counted. It keeps one result for a call, and looks only a few entries ahead.
+    // counted, and drops a result without a call. It keeps one result for a call, and looks only a few entries ahead.
     for (const [name, contents] of [
       ['a call without a result', plain.map((content, i) => (i === 5 ? [...content, call('a')] : content))],
+      ['a result without a call', plain.map((content, i) => (i === 1 ? [...content, result('a', 5)] : content))],
       ['a call far from its result', [100, 100, 100, 100, 100, 100, 100, 100, 100, 0, 100, 600, 600, 600].map((n, i) =>
         i === 1 ? [...text(i, n), call('a')] : i === 9 ? [result('a', 100)] : text(i, n))],
       ['a call with two results', [250, 250, 250, 250, 600, 600, 600].map((n, i) =>

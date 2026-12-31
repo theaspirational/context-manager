@@ -1059,6 +1059,8 @@ for (const [name, make] of greedySolvers) {
     assert.deepEqual(levels(flat(1, 0)), ['0000', 410], 'the messages are sent once, raw');
     assert.deepEqual(levels(flat(1, 0), 410), ['0000', 410]);
     assert.deepEqual(levels(flat(1, 0), 409), ['1000', 330], 'where they would not all fit raw, the plan stays');
+    const line = runQuietly(make(), flat(1, 0), { totalBudget: 410.5, targetBudget: 410.5, slack: 0, rejectionBudget: 409 }).result;
+    assert.equal(line.finalTokens, 330, 'nor where the caller would refuse them raw');
     assert.deepEqual(levels(flat(1, 0), 329), ['1100', 230], 'and they fold together where the budget asks for it');
     assert.deepEqual(levels(flat(1, 1)), ['1100', 230], 'a group folded as a whole stays');
 
