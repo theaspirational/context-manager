@@ -5,6 +5,7 @@ import {
   ExactKvUnifiedPolicySolver, continuityLeafBase, fidelityLeafBase, fidelityLeafLoss, frontierSignature, normalizePolicy, withBestScoreUnder } from './kv-unified-policy.js';
 import { TerminalPolicyEvaluator, type FrontierTraceReference } from './kv-unified-terminal.js';
 import { scoreBoundedCandidates } from './kv-unified-selective.js';
+import { NO_PENDING, PendingReceipt, pendingKey } from './kv-unified-pending.js';
 import { PackedBuckets, PackedLabels, LABEL_STRIDE, LabelField } from './kv-unified-packed-storage.js';
 import type { ApproximationEnvelope, ParetoPolicySolveResult, ParetoSolveOptions } from './kv-unified-pareto.js';
 
@@ -43,6 +44,8 @@ export class PackedDagSolver {
   private readonly policy;
   private readonly cacheRelevant: boolean;
   private readonly markers: Map<number, number>;
+  /** Set while a relevant receipt meets a buffered forest. */
+  private readonly receipt: PendingReceipt | null;
   private readonly tail: Array<{ kind: 'raw' | 'tail'; key: string; tokens: number; sequence: number }>;
   private readonly cacheClasses: Map<number, number>;
   private readonly buckets: PackedBuckets;
@@ -65,7 +68,7 @@ export class PackedDagSolver {
   private readonly signatures = new Map<number, string>();
 
   constructor(private readonly inputs: PickerInputs, private readonly forest: CanonicalSummaryForest,
-    private readonly options: ParetoSolveOptions, private readonly buffered: boolean,
+    private readonly options: ParetoSolveOptions, buffered: boolean,
     private readonly approximationBound: (error: ApproximationEnvelope) => number,
     private readonly knownFeasibility: Extract<MinimumTokenResult, { feasible: true }>) {
     this.policy = normalizePolicy(options.policy);
@@ -100,6 +103,8 @@ export class PackedDagSolver {
     this.cacheRelevant = options.cache !== undefined && options.currentImmutablePrefixHash !== undefined &&
       options.cache.immutablePrefixHash === options.currentImmutablePrefixHash;
     this.markers = new Map((options.cache?.markers ?? []).map((marker) => [marker.unitIndex, marker.offset]));
+    this.receipt = this.cacheRelevant && buffered
+      ? new PendingReceipt(options.cache!.layout.units, this.markers, forest, inputs) : null;
     this.tail = tailUnits(inputs).map((unit) => ({ ...unit, sequence: unit.chunkId ? forest.leaf(unit.chunkId)?.sequence ?? Infinity : Infinity }));
     this.cacheClasses = new Map([...this.markers.keys()].filter((index) => index > 0).sort((a, b) => a - b)
       .map((index, i) => [index, i + 1]));
@@ -132,7 +137,7 @@ export class PackedDagSolver {
     const f = this.fBucket > 0 ? Math.floor(s.data[(id) * LABEL_STRIDE + LabelField.Fidelity] / this.fBucket) : 'f*';
     if (this.cacheRelevant && s.data[(id) * LABEL_STRIDE + LabelField.Intact]) return [
       '0', t, 1, s.data[(id) * LABEL_STRIDE + LabelField.Matched], s.data[(id) * LABEL_STRIDE + LabelField.CachedTokens],
-      s.pending[id].map((emission) => `${emission.sequence}/${emission.kind}/${emission.key}`).join(','), k, f,
+      pendingKey(s.pending[id]), k, f,
     ].join(':');
     const numeric = this.kBins > 0 && typeof k === 'number' && typeof f === 'number' &&
       k >= 0 && k < this.kBins && f >= 0 && f < this.fBins;
@@ -261,8 +266,8 @@ export class PackedDagSolver {
     const s = this.s;
     s.data[(id) * LABEL_STRIDE + LabelField.Tokens] += tokens;
     if (extension) s.data[(id) * LABEL_STRIDE + LabelField.Extension] += tokens;
-    if (this.buffered && s.data[(id) * LABEL_STRIDE + LabelField.Intact] && (kind === 'raw' || kind === 'recall')) {
-      s.pending[id] = [...s.pending[id], { kind, key, tokens, sequence }]; return;
+    if (this.receipt && s.data[(id) * LABEL_STRIDE + LabelField.Intact] && (kind === 'raw' || kind === 'recall')) {
+      s.pending[id] = this.receipt.admit(s.pending[id], { kind, key, tokens, sequence }, s.data[(id) * LABEL_STRIDE + LabelField.Matched]); this.settle(id); return;
     }
     if (s.data[(id) * LABEL_STRIDE + LabelField.Intact]) {
       const previous = this.options.cache?.layout.units[s.data[(id) * LABEL_STRIDE + LabelField.Matched]];
@@ -274,10 +279,18 @@ export class PackedDagSolver {
     }
   }
 
+  /** Treat the prefix as broken once no marker past the one it reached can be. */
+  private settle(id: number): void {
+    const s = this.s;
+    if (s.pending[id].limit > s.data[(id) * LABEL_STRIDE + LabelField.CachedUnits]) return;
+    s.data[(id) * LABEL_STRIDE + LabelField.Intact] = 0; s.pending[id] = NO_PENDING;
+  }
+
   private flush(id: number, before: number): void {
     const s = this.s;
-    if (!this.buffered || !s.data[(id) * LABEL_STRIDE + LabelField.Intact] || s.pending[id].length === 0) return;
-    const ordered = [...s.pending[id]].sort((a, b) => a.sequence - b.sequence || a.kind.localeCompare(b.kind) || a.key.localeCompare(b.key));
+    if (!this.receipt || !s.data[(id) * LABEL_STRIDE + LabelField.Intact]) return;
+    const { limit, emissions } = s.pending[id];
+    const ordered = [...emissions].sort((a, b) => a.sequence - b.sequence || a.kind.localeCompare(b.kind) || a.key.localeCompare(b.key));
     let consumed = 0;
     while (consumed < ordered.length && ordered[consumed].sequence < before) {
       const emission = ordered[consumed++];
@@ -286,9 +299,11 @@ export class PackedDagSolver {
         s.data[(id) * LABEL_STRIDE + LabelField.Matched]++;
         const marker = this.markers.get(s.data[(id) * LABEL_STRIDE + LabelField.Matched]);
         if (marker !== undefined) { s.data[(id) * LABEL_STRIDE + LabelField.CachedTokens] = marker; s.data[(id) * LABEL_STRIDE + LabelField.CachedUnits] = s.data[(id) * LABEL_STRIDE + LabelField.Matched]; }
-      } else { s.data[(id) * LABEL_STRIDE + LabelField.Intact] = 0; s.pending[id] = []; return; }
+      } else { s.data[(id) * LABEL_STRIDE + LabelField.Intact] = 0; s.pending[id] = NO_PENDING; return; }
     }
-    s.pending[id] = ordered.slice(consumed);
+    if (this.receipt.passed(s.data[(id) * LABEL_STRIDE + LabelField.Matched], before)) { s.data[(id) * LABEL_STRIDE + LabelField.Intact] = 0; s.pending[id] = NO_PENDING; return; }
+    if (consumed > 0) s.pending[id] = this.receipt.held(limit, ordered.slice(consumed), s.data[(id) * LABEL_STRIDE + LabelField.Matched]);
+    this.settle(id);
   }
 
   private action(ids: readonly string[], level: number, summaryId?: string, indices?: ArrayLike<number>): Action {
@@ -347,7 +362,7 @@ export class PackedDagSolver {
     let labels = incoming;
     for (let at = 0; at < children.length;) {
       const child = children[at];
-      if (this.cacheRelevant && this.buffered) for (const id of labels) this.flush(id, Math.min(child.firstSequence, limit));
+      if (this.receipt) for (const id of labels) this.flush(id, Math.min(child.firstSequence, limit));
       if (child.kind === 'summary') {
         labels = this.summary(child.id, labels, active, Math.min(limit, children[at + 1]?.firstSequence ?? Infinity));
         at++; continue;
@@ -409,11 +424,12 @@ export class PackedDagSolver {
     const feasibility = this.knownFeasibility;
     const s = this.s;
     const initial = s.initial(this.cacheRelevant, this.leaves.filter((leaf) => leaf.externallyAccounted).map((leaf) => leaf.id));
+    if (this.receipt) { s.pending[initial] = this.receipt.start; this.settle(initial); }
     if (this.inputs.headTokens > 0) this.emit(initial, 'head', 'head', this.inputs.headTokens, false);
     let labels = [initial];
     for (let at = 0; at < this.forest.roots.length; at++) {
       const root = this.forest.roots[at];
-      if (this.cacheRelevant && this.buffered) for (const id of labels) this.flush(id, root.firstSequence);
+      if (this.receipt) for (const id of labels) this.flush(id, root.firstSequence);
       if (root.kind === 'summary') labels = this.summary(root.id, labels, undefined, this.forest.roots[at + 1]?.firstSequence ?? Infinity);
       else {
         const leaf = this.forest.leaf(root.id)!;

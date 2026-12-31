@@ -27,6 +27,27 @@ mutate the original. Pruning reads every source envelope before updating a
 retained representative, then releases only discarded handles. The object
 engine remains available as `storage: 'objects'` for differential checks.
 
+## Buffered emissions
+
+On a forest with gap-bearing summaries or protected holes, a label whose cache
+prefix is intact holds emissions back until every chronologically earlier
+branch is decided. The cache term reads only the last receipt marker inside
+the matched prefix, so the state key carries what the buffer can still change
+about that and not the buffer itself (`src/adaptive/kv-unified-pending.ts`,
+shared by the packed, subtree and object engines):
+
+- `limit`, the last marker the prefix can still reach. An emission ends the
+  prefix at the first receipt unit that can't come before it, unless it is
+  that unit or an earlier one.
+- The buffered emissions that are receipt units below the limit, and the
+  earliest other one that could still come before one of those units that isn't
+  matched yet. The rest are dropped.
+
+A label whose limit is a marker it already passed is a broken one from then
+on. A receipt unit's possible positions come from today's constraints: a
+summary under an ancestor with holes in it can be shown over those holes
+alone, later than its first leaf.
+
 ## Exact selection without every leaf scan
 
 Each trace action caches its per-leaf fidelity/continuity sum, identity match,

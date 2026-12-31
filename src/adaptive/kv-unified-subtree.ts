@@ -8,6 +8,7 @@ import {
   type CanonicalSummary,
   type MinimumTokenResult,
 } from './kv-unified.js';
+import { NO_PENDING, PendingReceipt, pendingKey, type PendingWindow } from './kv-unified-pending.js';
 import { TerminalPolicyEvaluator, presentedLeavesByIndex, type FrontierTraceSource } from './kv-unified-terminal.js';
 import { scoreBoundedCandidates } from './kv-unified-selective.js';
 import {
@@ -64,13 +65,6 @@ interface CacheState {
   readonly cachedUnits: number;
 }
 
-interface PendingEmission {
-  readonly kind: 'raw' | 'recall';
-  readonly key: string;
-  readonly tokens: number;
-  readonly sequence: number;
-}
-
 export type TraceNode =
   | { readonly parent: TraceNode | null; readonly ids: readonly ChunkId[]; readonly level: number }
   | { readonly parent: TraceNode | null; readonly delta: TraceNode | null };
@@ -82,8 +76,9 @@ interface Label {
   readonly fidelity: number;
   readonly cache: CacheState;
   /** Cache-relevant units waiting for a chronologically earlier ownership
-   * branch; non-empty only for an intact label on a buffered forest. */
-  readonly pending: readonly PendingEmission[];
+   * branch, and the last marker they leave in reach; only for an intact
+   * label on a buffered forest. */
+  readonly pending: PendingWindow;
   readonly trace: TraceNode | null;
   readonly approximation: ApproximationEnvelope;
 }
@@ -175,7 +170,6 @@ export interface SubtreeSolveStats {
 
 const ZERO_APPROXIMATION: ApproximationEnvelope = Object.freeze({ token: 0, continuity: 0, fidelity: 0, cache: 0 });
 const BROKEN: CacheState = Object.freeze({ intact: false, matchedUnits: 0, cachedTokens: 0, cachedUnits: 0 });
-const NO_PENDING: readonly PendingEmission[] = Object.freeze([]);
 
 export class SubtreeMemoSolver {
   private readonly leaves: readonly CanonicalLeaf[];
@@ -194,6 +188,8 @@ export class SubtreeMemoSolver {
    * buffer their emissions until the chronological walk passes them, and
    * the intact entry of a subtree is walked, not memoized. */
   private readonly buffered: boolean;
+  /** Set while a relevant receipt meets a buffered forest. */
+  private readonly receipt: PendingReceipt | null;
   private readonly markers: ReadonlyMap<number, number>;
   private readonly units: readonly { kind: string; key: string }[];
   /** First sequence of each receipt unit, and how many leading units resolve
@@ -346,6 +342,7 @@ export class SubtreeMemoSolver {
     this.memo = options.reuse ? (options.reuse.subtree ??= new Map()) : null;
     this.markers = new Map((options.cache?.markers ?? []).map((marker) => [marker.unitIndex, marker.offset]));
     this.units = this.cacheRelevant ? options.cache!.layout.units : [];
+    this.receipt = this.cacheRelevant && buffered ? new PendingReceipt(this.units, this.markers, forest, inputs) : null;
     this.unitFirstSequence = new Float64Array(this.units.length);
     let resolvable = this.units.length;
     for (let k = 0; k < this.units.length; k++) {
@@ -385,8 +382,8 @@ export class SubtreeMemoSolver {
     let labels: Label[] = [{
       tokens: 0, extension: 0, continuity: 0, fidelity: 0,
       cache: this.cacheRelevant ? { intact: true, matchedUnits: 0, cachedTokens: 0, cachedUnits: 0 } : BROKEN,
-      pending: NO_PENDING, trace: null, approximation: ZERO_APPROXIMATION,
-    }];
+      pending: this.receipt?.start ?? NO_PENDING, trace: null, approximation: ZERO_APPROXIMATION,
+    }].map((label) => this.settle(label));
     const externalIds = this.leaves.filter((leaf) => leaf.externallyAccounted).map((leaf) => leaf.id);
     if (externalIds.length > 0) labels = [{ ...labels[0], trace: { parent: null, ids: externalIds, level: 0 } }];
     if (this.inputs.headTokens > 0) labels = [this.emit(labels[0], 'head', 'head', this.inputs.headTokens, false)];
@@ -808,8 +805,8 @@ export class SubtreeMemoSolver {
     const rendered = label.tokens + tokens;
     const extended = label.extension + (extension ? tokens : 0);
     if (!label.cache.intact) return { ...label, tokens: rendered, extension: extended };
-    if (this.buffered && (kind === 'raw' || kind === 'recall')) {
-      return { ...label, tokens: rendered, extension: extended, pending: [...label.pending, { kind, key, tokens, sequence }] };
+    if (this.receipt && (kind === 'raw' || kind === 'recall')) {
+      return this.settle({ ...label, tokens: rendered, extension: extended, pending: this.receipt.admit(label.pending, { kind, key, tokens, sequence }, label.cache.matchedUnits) });
     }
     return { ...label, tokens: rendered, extension: extended, cache: this.match(label.cache, kind, key) };
   }
@@ -826,11 +823,18 @@ export class SubtreeMemoSolver {
     return { ...cache, intact: false };
   }
 
+  /** `label` as a broken one once no marker past the one it reached can be. */
+  private settle(label: Label): Label {
+    return !label.cache.intact || label.pending.limit > label.cache.cachedUnits ? label
+      : { ...label, cache: { ...label.cache, intact: false }, pending: NO_PENDING };
+  }
+
   /** Match the buffered emissions before `beforeSequence` in chronological
    * order; the first mismatch breaks the prefix and drops the rest. */
   private flush(label: Label, beforeSequence: number): Label {
-    if (!label.cache.intact || label.pending.length === 0) return label;
-    const ordered = [...label.pending].sort((a, b) =>
+    if (!this.receipt || !label.cache.intact) return label;
+    const { limit, emissions } = label.pending;
+    const ordered = [...emissions].sort((a, b) =>
       a.sequence - b.sequence || a.kind.localeCompare(b.kind) || a.key.localeCompare(b.key));
     let cache = label.cache;
     let consumed = 0;
@@ -839,7 +843,9 @@ export class SubtreeMemoSolver {
       cache = this.match(cache, emission.kind, emission.key);
       if (!cache.intact) return { ...label, cache, pending: NO_PENDING };
     }
-    return { ...label, cache, pending: consumed === ordered.length ? NO_PENDING : ordered.slice(consumed) };
+    if (this.receipt.passed(cache.matchedUnits, beforeSequence)) return { ...label, cache: { ...cache, intact: false }, pending: NO_PENDING };
+    if (consumed === 0) return label;
+    return this.settle({ ...label, cache, pending: this.receipt.held(limit, ordered.slice(consumed), cache.matchedUnits) });
   }
 
   private emitTail(label: Label): Label {
@@ -865,9 +871,7 @@ export class SubtreeMemoSolver {
     const f = this.fBucket > 0 ? Math.floor(label.fidelity / this.fBucket) : 'f*';
     if (!this.cacheRelevant) return `${t}:${k}:${f}`;
     if (label.cache.intact) {
-      const pending = label.pending.length === 0 ? '' :
-        label.pending.map((emission) => `${emission.sequence}/${emission.kind}/${emission.key}`).join(',');
-      return `i:${label.cache.matchedUnits}:${label.cache.cachedTokens}:${pending}:${t}:${k}:${f}`;
+      return `i:${label.cache.matchedUnits}:${label.cache.cachedTokens}:${pendingKey(label.pending)}:${t}:${k}:${f}`;
     }
     // Once a prefix diverges, future cache cost depends on its last matched
     // marker, not on how many unmarked units happened to match after it.

@@ -1,16 +1,9 @@
 import type { FrontierTraceSource } from './kv-unified-terminal.js';
-
-export interface PackedEmission {
-  readonly kind: 'raw' | 'recall';
-  readonly key: string;
-  readonly tokens: number;
-  readonly sequence: number;
-}
+import { NO_PENDING, type PendingWindow } from './kv-unified-pending.js';
 
 const TRACE_SHIFT = 18;
 const TRACE_SIZE = 1 << TRACE_SHIFT;
 const TRACE_MASK = TRACE_SIZE - 1;
-const EMPTY_EMISSIONS: readonly PackedEmission[] = Object.freeze([]);
 
 export const LABEL_STRIDE = 16;
 export enum LabelField {
@@ -109,7 +102,7 @@ export class PackedLabels {
   // One contiguous record permits native copyWithin for branching. Integer
   // handles are uint32-sized and exactly representable in binary64.
   data = new Float64Array(this.capacity * LABEL_STRIDE);
-  pending: Array<readonly PackedEmission[]> = [];
+  pending: PendingWindow[] = [];
 
   private grow(): void {
     const capacity = this.capacity * 2;
@@ -133,7 +126,7 @@ export class PackedLabels {
     const at = id * LABEL_STRIDE;
     this.data.fill(0, at, at + LABEL_STRIDE);
     this.data[at + LabelField.Intact] = cacheRelevant ? 1 : 0;
-    this.pending[id] = EMPTY_EMISSIONS;
+    this.pending[id] = NO_PENDING;
     if (externalIds.length) this.data[at + LabelField.PendingAction] = this.traces.action(externalIds, 0);
     return id;
   }
@@ -147,7 +140,7 @@ export class PackedLabels {
   }
 
   release(id: number): void {
-    this.pending[id] = EMPTY_EMISSIONS;
+    this.pending[id] = NO_PENDING;
     this.freeNext[id] = this.free; this.free = id;
   }
 

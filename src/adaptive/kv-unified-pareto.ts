@@ -3,6 +3,7 @@ import type { PickerInputs } from './picker.js';
 import { tailUnits } from './render-offsets.js';
 import { certifyCarriedLayout, type HysteresisCertificate } from './kv-unified-certificate.js';
 import { TerminalPolicyEvaluator } from './kv-unified-terminal.js';
+import { NO_PENDING, PendingReceipt, pendingKey, type PendingWindow } from './kv-unified-pending.js';
 import { PackedDagSolver } from './kv-unified-packed.js';
 import { SubtreeMemoSolver, type SubtreeSolveStats } from './kv-unified-subtree.js';
 import {
@@ -30,13 +31,6 @@ interface CacheState {
   cachedUnits: number;
 }
 
-interface PendingEmission {
-  readonly kind: 'raw' | 'recall';
-  readonly key: string;
-  readonly tokens: number;
-  readonly sequence: number;
-}
-
 interface ParetoLabel {
   active: boolean;
   remaining: bigint;
@@ -50,8 +44,9 @@ interface ParetoLabel {
   fidelityLoss: number;
   cache: CacheState;
   /** Cache-relevant units waiting for a chronologically earlier ownership
-   * branch. Non-empty only for preserved gap-bearing ownership. */
-  pendingEmissions: readonly PendingEmission[];
+   * branch, and the last marker they leave in reach. Only for an intact
+   * label on a buffered forest. */
+  pending: PendingWindow;
   trace: AssignmentTrace | null;
   approximation: ApproximationEnvelope;
 }
@@ -129,7 +124,8 @@ export class ParetoKvUnifiedPolicySolver {
   private readonly midpointAge: Float64Array;
   private summaryMetricCache = new WeakMap<readonly ChunkId[], { continuity: number; fidelity: number }>();
   private readonly newestSequence: number;
-  private bufferGapEmissions = false;
+  /** Set while a relevant receipt meets a buffered forest in `solveDag`. */
+  private receipt: PendingReceipt | null = null;
   /** Wall time of the last certificate attempt, succeeded or not. */
   lastCertificateMs = 0;
   /** Set when the last solve ran the subtree-memoized engine; null when
@@ -194,11 +190,10 @@ export class ParetoKvUnifiedPolicySolver {
         }
         return new PackedDagSolver(this.inputs, this.forest, options, buffered, bound, feasibility).solve();
       }
-      this.bufferGapEmissions = gapBearingOwnership || internalHoles;
       try {
-        return this.solveDag(options);
+        return this.solveDag(options, gapBearingOwnership || internalHoles);
       } finally {
-        this.bufferGapEmissions = false;
+        this.receipt = null;
       }
     }
     return this.solveLeaf(options);
@@ -230,7 +225,7 @@ export class ParetoKvUnifiedPolicySolver {
       continuityLoss: 0,
       fidelityLoss: 0,
       cache: { intact: cacheRelevant, matchedUnits: 0, cachedTokens: 0, cachedUnits: 0 },
-      pendingEmissions: [],
+      pending: NO_PENDING,
       trace: externalIds.length > 0 ? { parent: null, ids: externalIds, level: 0 } : null,
       approximation: ZERO_APPROXIMATION,
     };
@@ -358,7 +353,7 @@ export class ParetoKvUnifiedPolicySolver {
     };
   }
 
-  private solveDag(options: ParetoSolveOptions): ParetoPolicySolveResult {
+  private solveDag(options: ParetoSolveOptions, buffered: boolean): ParetoPolicySolveResult {
     const started = performance.now();
     const feasibility = this.forest.minimumTokens(options.maxTokens);
     if (!feasibility.feasible) return { feasible: false, feasibility };
@@ -370,6 +365,8 @@ export class ParetoKvUnifiedPolicySolver {
     const markerByUnit = new Map(
       (options.cache?.markers ?? []).map((marker) => [marker.unitIndex, marker.offset]),
     );
+    this.receipt = cacheRelevant && buffered
+      ? new PendingReceipt(options.cache!.layout.units, markerByUnit, this.forest, this.inputs) : null;
     const externalIds = this.leaves.filter((leaf) => leaf.externallyAccounted).map((leaf) => leaf.id);
     let initial: ParetoLabel = {
       active: true,
@@ -379,10 +376,11 @@ export class ParetoKvUnifiedPolicySolver {
       continuityLoss: 0,
       fidelityLoss: 0,
       cache: { intact: cacheRelevant, matchedUnits: 0, cachedTokens: 0, cachedUnits: 0 },
-      pendingEmissions: [],
+      pending: this.receipt?.start ?? NO_PENDING,
       trace: externalIds.length > 0 ? { parent: null, ids: externalIds, level: 0 } : null,
       approximation: ZERO_APPROXIMATION,
     };
+    initial = settle(initial);
     if (this.inputs.headTokens > 0) {
       initial = this.emit(initial, 'head', 'head', this.inputs.headTokens, false, options, markerByUnit);
     }
@@ -551,7 +549,7 @@ export class ParetoKvUnifiedPolicySolver {
         ? active.has(child.id) : this.forest.summary(child.id)!.leafIds.some((id) => active.has(id))));
       for (let childIndex = 0; childIndex < children.length;) {
         const child = children[childIndex];
-        if (cacheRelevant && this.bufferGapEmissions) expanded = expanded.map((label) =>
+        if (this.receipt) expanded = expanded.map((label) =>
           this.flushPendingEmissions(label, Math.min(child.sequence, flushLimit), options, markerByUnit),
         );
         if (child.kind === 'summary') {
@@ -592,7 +590,7 @@ export class ParetoKvUnifiedPolicySolver {
     let labels = [initial];
     for (let rootIndex = 0; rootIndex < this.forest.roots.length; rootIndex++) {
       const root = this.forest.roots[rootIndex];
-      if (cacheRelevant && this.bufferGapEmissions) labels = labels.map((label) =>
+      if (this.receipt) labels = labels.map((label) =>
         this.flushPendingEmissions(label, root.firstSequence, options, markerByUnit),
       );
       if (root.kind === 'summary') labels = processSummary(root.id, labels, undefined,
@@ -811,20 +809,20 @@ export class ParetoKvUnifiedPolicySolver {
     const renderedTokens = label.renderedTokens + tokens;
     const extensionTokens = label.extensionTokens + (extension ? tokens : 0);
     if (
-      this.bufferGapEmissions &&
+      this.receipt &&
       label.cache.intact &&
       (kind === 'raw' || kind === 'recall')
     ) {
       const sequence = emissionSequence ?? (kind === 'raw'
         ? this.forest.leaf(key)!.sequence
         : this.forest.summary(key)!.firstSequence);
-      return {
+      return settle({
         ...label,
         active: true,
         renderedTokens,
         extensionTokens,
-        pendingEmissions: [...label.pendingEmissions, { kind, key, tokens, sequence }],
-      };
+        pending: this.receipt.admit(label.pending, { kind, key, tokens, sequence }, label.cache.matchedUnits),
+      });
     }
     const cache = label.cache.intact ? { ...label.cache } : label.cache;
     if (cache.intact && options.cache) {
@@ -844,10 +842,9 @@ export class ParetoKvUnifiedPolicySolver {
     options: ExactPolicySolveOptions,
     markerByUnit: ReadonlyMap<number, number>,
   ): ParetoLabel {
-    if (!this.bufferGapEmissions || !label.cache.intact || label.pendingEmissions.length === 0) {
-      return label;
-    }
-    const ordered = [...label.pendingEmissions].sort((a, b) =>
+    if (!this.receipt || !label.cache.intact) return label;
+    const { limit, emissions } = label.pending;
+    const ordered = [...emissions].sort((a, b) =>
       a.sequence - b.sequence || a.kind.localeCompare(b.kind) || a.key.localeCompare(b.key),
     );
     const cache = { ...label.cache };
@@ -861,15 +858,20 @@ export class ParetoKvUnifiedPolicySolver {
         if (marker !== undefined) { cache.cachedTokens = marker; cache.cachedUnits = cache.matchedUnits; }
       } else {
         cache.intact = false;
-        return { ...label, active: true, cache, pendingEmissions: [] };
+        return { ...label, active: true, cache, pending: NO_PENDING };
       }
     }
-    return {
+    if (this.receipt.passed(cache.matchedUnits, beforeSequence)) {
+      cache.intact = false;
+      return { ...label, active: true, cache, pending: NO_PENDING };
+    }
+    if (consumed === 0) return label;
+    return settle({
       ...label,
       active: true,
       cache,
-      pendingEmissions: ordered.slice(consumed),
-    };
+      pending: this.receipt.held(limit, ordered.slice(consumed), cache.matchedUnits),
+    });
   }
 
   /** Emit the raw tail as per-message units (see `tailUnits`), then flush so
@@ -991,9 +993,15 @@ function appendAction(label: ParetoLabel, ids: readonly ChunkId[], level: number
     extensionTokens: label.extensionTokens + extensionTokens,
     continuityLoss: label.continuityLoss + continuity,
     fidelityLoss: label.fidelityLoss + fidelity,
-    cache: label.cache, pendingEmissions: label.pendingEmissions,
+    cache: label.cache, pending: label.pending,
     trace: { parent: label.trace, ids, level }, approximation: label.approximation,
   };
+}
+
+/** `label` as a broken one once no marker past the one it reached can be. */
+function settle(label: ParetoLabel): ParetoLabel {
+  return !label.cache.intact || label.pending.limit > label.cache.cachedUnits ? label
+    : { ...label, cache: { ...label.cache, intact: false }, pending: NO_PENDING };
 }
 
 function stateKey(
@@ -1026,9 +1034,7 @@ function stateKey(
     label.cache.intact ? 1 : 0,
     label.cache.intact ? label.cache.matchedUnits : -1,
     label.cache.cachedTokens,
-    label.pendingEmissions
-      .map((emission) => `${emission.sequence}/${emission.kind}/${emission.key}`)
-      .join(','),
+    pendingKey(label.pending),
     continuityBucketSize > 0 ? Math.floor(label.continuityLoss / continuityBucketSize) : 'c*',
     fidelityBucketSize > 0 ? Math.floor(label.fidelityLoss / fidelityBucketSize) : 'f*',
   ].join(':');

@@ -83,7 +83,8 @@ receipt units over the span and the entry unit (units before a span's first
 leaf are fixed once the prefix is intact, so the key is well defined). On a
 forest with gap-bearing ownership or internal protected holes the intact
 label is walked directly with the DAG engines' buffered emissions
-(`pending`, flushed at chronological boundaries) and hole restrictions, and
+(`pending`, flushed at chronological boundaries, trimmed to what can still
+change the marker reached) and hole restrictions, and
 composes with the memoized broken sets at every child. Those forests are the
 common case on real stores (the resident store copy carries two gap-bearing L2s), so
 the engine runs on every forest; `engine: 'dag'` asks for the packed engine.

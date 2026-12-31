@@ -150,7 +150,8 @@ allocation, peak-RSS or GC gain for either change or their combination.
 Through EXP-51, a count-only buffered-key reduction failed a cache-marker
 counterexample in general compiled emit/flush state. Reachability at the same
 pruning point was not established. The full CM131 buffered-key proposal remains
-unproved rather than disproved. Immutable
+unproved rather than disproved (it has since landed, keyed by the reachable
+marker: see [Buffered emissions](kv-unified-packed-selective.md#buffered-emissions)). Immutable
 forest cost views preserved tested results but did not establish acceleration.
 Cover-metric reuse had mixed timing and was parked. Further action/range and
 child-order caches, outer action handles, and clone/concat changes were rejected
