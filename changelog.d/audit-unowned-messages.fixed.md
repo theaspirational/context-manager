@@ -2,7 +2,8 @@
   because a summary spans messages no chunk record owns (#385). The topology
   audit of an `auditOnly` load now counts the messages a start under the same
   settings would chunk as owned, so it finds the holes that start finds. It
-  neither records nor queues those chunks.
+  records none of those chunks and keeps none queued. (`KnowledgeStrategy`,
+  which stores no chunk records, chunks and queues as in any open, as before.)
   - An `auditOnly` open under `topologyPolicy: 'reject'` (the default) now
     throws `StoreTopologyError` for such a store. Under `'report'` the hole
     is listed, and `getCompressionDebt()` reads `critical`, as for any

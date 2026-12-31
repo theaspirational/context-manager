@@ -2565,11 +2565,12 @@ export interface AutobiographicalConfig {
   topologyPolicy?: 'reject' | 'report';
   /**
    * Open for inspection only: `initialize` still loads and audits the store,
-   * but never chunks the uncovered frontier, enqueues merges, or drops queued
-   * merges that the current grouping grammar refuses. Audit and repair tooling
-   * opens stores this way; a plain open under a config that is not the
-   * resident's own would otherwise mint chunk records with the wrong head
-   * window and chunk size. (KnowledgeStrategy, which stores no chunk records,
+   * but keeps and records no new chunks of the uncovered frontier, enqueues no
+   * merges, and drops no queued merges that the current grouping grammar
+   * refuses. Audit and repair tooling opens stores this way; a plain open
+   * under a config that is not the resident's own would otherwise mint
+   * chunk records with the wrong head window and chunk size.
+   * (KnowledgeStrategy, which stores no chunk records,
    * chunks as in any open.) The load's topology audit still counts the
    * messages a start under this config would chunk as owned, so it finds the
    * holes that start finds, before what a start repairs in a presented window

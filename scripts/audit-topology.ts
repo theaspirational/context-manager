@@ -48,9 +48,9 @@
  * Exit code 0 = no topology violation, 2 = violations found, 1 = could not
  * open. Stranded summaries, and a stranded check that couldn't run, are
  * reported, not counted in the exit code.
- * Opens the store audit-only: no frontier chunking (the audit only works out
- * what it would take), no merge enqueue, and no dropping of queued merges the
- * grouping grammar refuses. The open still
+ * Opens the store audit-only: no new frontier chunk is kept or recorded (the
+ * audit cuts them for itself and drops them), no merge enqueue, and no
+ * dropping of queued merges the grouping grammar refuses. The open still
  * writes. Opening a chronicle store takes its lock and may rewrite its state
  * index, and loading persists the strategy's repair of what readers can't
  * use (see `auditOnly`). So run it on a stopped resident's store, and on a
