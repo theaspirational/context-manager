@@ -105,6 +105,61 @@ test('kv-unified canonical forest rejects interleaved root ownership', () => {
   );
 });
 
+/** Chunks a..h under L1s of two, two L2s and an L3, with some in the head
+ *  window. The strategy names no L1 for a head chunk, nor here for the
+ *  `unowned`; the `unwritten` no summary was written over either. */
+function headInside(head: string[], { unowned = [] as string[], unwritten = [] as string[] } = {}): PickerInputs {
+  const chronicle = new MockChronicle({ recallPairTokens: 50 });
+  for (const id of 'abcdefgh') chronicle.addChunk({ id, rawTokens: 100 });
+  const l1s = ['ab', 'cd', 'ef', 'gh'].map((ids) => chronicle.produceL1([...ids].filter((id) => !unwritten.includes(id))));
+  const l2s = [l1s.slice(0, 2), l1s.slice(2)].map((under) => chronicle.produceUpper(2, under.map((l1) => l1.id)));
+  chronicle.produceUpper(3, l2s.map((l2) => l2.id));
+  for (const chunk of chronicle.chunks) if ([...head, ...unowned].includes(chunk.id)) chunk.l1Id = undefined;
+  return inputsOf(chronicle, { headTokens: head.length * 100, headChunkIds: new Set(head) });
+}
+
+test('kv-unified canonical forest keeps a summary that the head window alone parts', () => {
+  // The head cuts the first L1 and holds the second whole, so the L3 over
+  // them owns a and e..h.
+  const forest = new CanonicalSummaryForest(headInside(['b', 'c', 'd']));
+  assert.deepEqual(forest.gapBearingSummaryIds, ['L3-0']);
+  assert.deepEqual(forest.leaf('a')?.availableLevels, [0, 1, 2, 3]);
+  assert.deepEqual(forest.leaf('c')?.availableLevels, [0], 'the head is raw');
+  const floor = forest.minimumTokens();
+  assert.equal(floor.feasible, true);
+  assert.equal(floor.floorTokens, 350, 'the head raw, and one L3 beside it');
+});
+
+for (const { gap, inputs, refused } of [
+  { gap: 'over a message outside the head too', inputs: headInside(['b'], { unowned: ['c'] }), refused: ['L2-0', 'L3-0'] },
+  { gap: "over a head message the summary wasn't written over", inputs: headInside(['b', 'c', 'd'], { unwritten: ['c'] }), refused: ['L3-0'] },
+]) {
+  test(`kv-unified canonical forest refuses a gap ${gap}`, () => {
+    assert.throws(() => new CanonicalSummaryForest(inputs), (error: unknown) => {
+      assert.ok(error instanceof CanonicalForestError);
+      assert.deepEqual(error.issues.map((issue) => [issue.code, ...issue.summaryIds]).sort(), refused.map((id) => ['non-contiguous-ownership', id]));
+      return true;
+    });
+  });
+}
+
+test('kv-unified canonical forest names only the summaries the head window does not explain', () => {
+  // The head parts the first L1 (b); nothing explains the gap in the second (e).
+  const chronicle = new MockChronicle({ recallPairTokens: 50 });
+  for (const id of 'abcdef') chronicle.addChunk({ id, rawTokens: 100 });
+  chronicle.produceL1(['a', 'b', 'c']);
+  const damaged = chronicle.produceL1(['d', 'f']);
+  chronicle.chunks[1]!.l1Id = undefined;
+  assert.throws(
+    () => new CanonicalSummaryForest(inputsOf(chronicle, { headTokens: 100, headChunkIds: new Set(['b']) })),
+    (error: unknown) => {
+      assert.ok(error instanceof CanonicalForestError);
+      assert.deepEqual(error.issues.map((issue) => issue.summaryIds), [[damaged.id]]);
+      return true;
+    },
+  );
+});
+
 test('kv-unified can explicitly treeify non-contiguous summaries', () => {
   const chronicle = new MockChronicle({ recallPairTokens: 50 });
   chronicle.addChunk({ id: 'a', rawTokens: 100 });

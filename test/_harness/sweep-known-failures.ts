@@ -136,10 +136,6 @@ export const KNOWN_FAILURES: readonly KnownFailure[] = [
     shownBy: inStore('knowledge/kv-unified', [say(78), newTopic, say(8_500)], { head: 150 }),
   },
   {
-    issue: '#460', kind: 'the head window starts inside a summary, and every compile is refused', modes: /kv-unified/,
-    shownBy: inStore('autobiographical/kv-unified', [say(42), newTopic, apart(4, 42, 19), together(3, 81, 23), say(615), reopen(450)], { budget: 1_500 }),
-  },
-  {
     issue: '#457', kind: 'a chunk closes between the shards of a call', modes: ADAPTIVE, avoided: true,
     shownBy: inStore('knowledge/kv-stable', [together(1, 60, 560)]),
   },

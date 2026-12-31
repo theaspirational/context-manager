@@ -236,6 +236,20 @@ test('derive declines a parent that stops listing a child inside its span, which
   assert.equal(CanonicalSummaryForest.derive(first, next), null, 'derive returns no forest for it');
 });
 
+test('derive refuses a forest with a summary parted by the head window once the head has moved', () => {
+  // The gap is allowed only while the head is over all of it, so a forest that
+  // has one can't hand it on: the next head leaves c3 out.
+  const base = fixture();
+  for (const chunk of base.chunks) if (chunk.id === 'c2' || chunk.id === 'c3') chunk.l1Id = undefined;
+  base.headChunkIds = new Set(['c2', 'c3']);
+  const first = new CanonicalSummaryForest(base);
+  assert.deepEqual(first.gapBearingSummaryIds, ['L2-0'], 'premise: the head parts the L2');
+  const next = nextCompile(base);
+  next.headChunkIds = new Set(['c2']);
+  assert.throws(() => new CanonicalSummaryForest(next), CanonicalForestError, 'premise: the full build refuses the gap');
+  assert.equal(CanonicalSummaryForest.derive(first, next), null);
+});
+
 // With treeifyNonContiguousSummaries, a summary whose leaves aren't
 // contiguous is cut from the chains of its leaves, with what is above it. A
 // listing change under it changes what a full build makes, so derive must not

@@ -34,7 +34,9 @@ export interface CanonicalForestOptions {
   /** Preserve summaries whose ownership leaves are disjoint but chronologically
    * interleaved with another ownership branch. The ownership forest remains
    * valid, but chronological solvers must treat the intervening branches as
-   * protected gaps and emit them independently. */
+   * protected gaps and emit them independently. With neither option, a
+   * summary parted by the head window alone, over messages it covers, is kept
+   * this way, and any other gap is refused. */
   preserveGapBearingSummaries?: boolean;
 }
 
@@ -254,6 +256,18 @@ function listedParentId(entry: SummaryEntry, summaries: ReadonlyMap<SummaryId, S
   if (parentId === undefined) return undefined;
   const parent = summaries.get(parentId);
   return parent === undefined || parent.level <= entry.level || parent.sourceIds.includes(entry.id) ? parentId : undefined;
+}
+
+/** The chunks `id` was written over, read down through what each summary lists. */
+function coveredIds(id: SummaryId, summaries: ReadonlyMap<SummaryId, SummaryEntry>): Set<ChunkId> {
+  const covered = new Set<ChunkId>();
+  const seen = new Set<SummaryId>([id]);
+  for (const summaryId of seen) {
+    const entry = summaries.get(summaryId);
+    if (!entry) continue;
+    for (const source of entry.sourceIds) (entry.sourceLevel === 0 ? covered : seen).add(source);
+  }
+  return covered;
 }
 
 /** Levels and representation hashes along one ownership chain, shared by
@@ -665,7 +679,14 @@ export class CanonicalSummaryForest {
         break;
       }
       if (!options.treeifyNonContiguousSummaries) {
-        throw new CanonicalForestError(contiguityIssues);
+        // The head window can lie inside a summary written before it was
+        // there: its messages are fixed raw, so the summary owns only the
+        // ones on either side of it. That summary is whole (#567).
+        const damaged = contiguityIssues.filter((issue) =>
+          !this.partedByHead(mutableSummaries.get(issue.summaryIds[0])!, chunks, inputs));
+        if (damaged.length > 0) throw new CanonicalForestError(damaged);
+        for (const issue of contiguityIssues) gapBearing.add(issue.summaryIds[0]);
+        break;
       }
       const newlyTreeified = new Set(contiguityIssues.flatMap((issue) => issue.summaryIds));
       for (const id of newlyTreeified) treeified.add(id);
@@ -746,6 +767,24 @@ export class CanonicalSummaryForest {
     this.constraintConflicts = conflicts;
     this.treeifiedSummaryIds = [...treeified].sort();
     this.gapBearingSummaryIds = [...gapBearing].sort();
+  }
+
+  /** Whether the head window alone parts the leaves a summary owns: every
+   * leaf between them is in the head and among the messages the summary was
+   * written over. A head leaf it doesn't cover is a hole in the summary. */
+  private partedByHead(
+    summary: { readonly id: SummaryId; readonly leafPositions: readonly number[] },
+    chunks: readonly PickerChunk[],
+    inputs: PickerInputs,
+  ): boolean {
+    const covered = coveredIds(summary.id, inputs.summaries);
+    const owned = summary.leafPositions;
+    for (let k = 1; k < owned.length; k++) {
+      for (let at = owned[k - 1] + 1; at < owned[k]; at++) {
+        if ((this.leafZone[at] & 1) === 0 || !covered.has(chunks[at].id)) return false;
+      }
+    }
+    return true;
   }
 
   /**
@@ -1047,7 +1086,8 @@ export class CanonicalSummaryForest {
    * gap-bearing sets are shared. Leaves whose own fields or head/tail
    * membership changed are rebuilt; the rest are shared. Returns null when a
    * full build is needed, which the caller does with the constructor, and
-   * always for a forest that treeified a summary.
+   * always for a forest that treeified a summary, or that has one parted by
+   * the head window without `preserveGapBearingSummaries`.
    */
   static derive(
     previous: CanonicalSummaryForest,
@@ -1071,6 +1111,9 @@ export class CanonicalSummaryForest {
     // so a treeified forest is rebuilt in full. A forest that isn't treeified
     // places every summary a chain reaches.
     if (previous.treeifiedSummaryIds.length > 0) return null;
+    // A gap the head window made is allowed only while the head is over it
+    // and the summary covers it, which the full build checks.
+    if (previous.gapBearingSummaryIds.length > 0 && !options.preserveGapBearingSummaries) return null;
     const pi = previous.sourceInputs;
     // Summaries are compared with the previous forest's own record of them:
     // the strategy updates a child's parent link on the entry object itself

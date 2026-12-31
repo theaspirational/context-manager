@@ -890,3 +890,64 @@ describe('a call and its results, where a window holds part of a summary', () =>
     });
   }
 });
+
+describe('a head window raised after a topic reset, inside a summary written before (#567)', () => {
+  // Compressed with the head window off, a summary can cover messages on both
+  // sides of the topic change. Opened again with a larger head, the store has
+  // its head in the middle of that summary.
+  async function reopened(select: 'kv-unified' | 'kv-stable', mergeThreshold: number) {
+    const path = `${STORE}-${process.pid}-${stores++}`;
+    made.push(path);
+    const membrane = { complete: async () => ({ stopReason: 'end_turn', content: [{ type: 'text', text: 'a memory' }] }) };
+    const open = async (headWindowTokens: number) => {
+      const strategy = new Edges({
+        compressionModel: 'test-compression-model', ...ALL_SELECTS[select], mergeThreshold,
+        headWindowTokens, recentWindowTokens: 500, targetChunkTokens: 1_000, l1HoldbackChunks: 0,
+      } as never);
+      return { strategy, manager: await ContextManager.open({ path, strategy, membrane: membrane as never }) };
+    };
+    let said = 0;
+    const say = (manager: ContextManager): void => { manager.addMessage(said % 2 ? 'agent' : 'user', text(`event ${said++} `.repeat(80))); };
+    const { manager: first } = await open(0);
+    for (let i = 0; i < 2; i++) say(first);
+    await first.resetHeadWindow('new topic');
+    for (let i = 0; i < 30; i++) say(first);
+    await drain(first);
+    await first.close();
+    return { ...await open(700), say };
+  }
+
+  for (const { level, mergeThreshold, budget } of [{ level: 1, mergeThreshold: 100, budget: 2_500 }, { level: 2, mergeThreshold: 3, budget: 2_400 }]) {
+    it(`an L${level}: kv-unified sends it beside the head, as kv-stable does, and goes on doing so as the history grows`, async () => {
+      const sent: Record<string, unknown> = {};
+      for (const select of ['kv-unified', 'kv-stable'] as const) {
+        const { manager, strategy, say } = await reopened(select, mergeThreshold);
+        const compiles = [];
+        for (let i = 0; i < 3; i++) {
+          if (i > 0) say(manager);
+          // Room for the message added, and for nothing shallower than `level`.
+          const { provenance } = await manager.compile({ maxTokens: budget + 250 * i, reserveForResponse: 0 });
+          const raw = provenance!.messages.flatMap((m) => (m.kind === 'raw' ? m.bodies.map((b) => b.messageId) : []));
+          const summaries = [...new Set(provenance!.messages.flatMap((m) => (m.kind === 'summary' ? m.summaries.map((x) => x.id) : [])))];
+          const all = contextOf(manager).messageStore.getAll();
+          const inHead = strategy.sentRaw(contextOf(manager), 'head');
+          const head = all.filter((_, at) => inHead(at)).map((m) => m.id);
+          const around = summaries.filter((id) => {
+            const at = all.flatMap((m, k) => (strategy.leavesOf(id).has(m.id) ? [k] : []));
+            return at.some(inHead) && !inHead(at[0]!) && !inHead(at.at(-1)!);
+          });
+          assert.deepEqual(around.map((id) => strategy.summaryLevels().find((s) => s.id === id)!.level), [level], `premise: an L${level} goes out with the head inside it`);
+          assert.deepEqual(head.filter((id) => !raw.includes(id)), [], 'the head goes out raw');
+          const covered = new Set([...raw, ...summaries.flatMap((id) => [...strategy.leavesOf(id)])]);
+          assert.deepEqual(all.filter((m) => !covered.has(m.id)), [], 'and nothing is left out');
+          compiles.push({ raw, summaries, floor: manager.getRenderStats()?.planVsActual?.floorTokens });
+        }
+        assert.equal(strategy.getStats().acrossFallbacks, 3, 'premise: no compile fits without the summary');
+        assert.ok(compiles.every((c) => c.floor! > 0), `${select} reports its floor`);
+        sent[select] = compiles;
+        await manager.close();
+      }
+      assert.deepEqual(sent['kv-unified'], sent['kv-stable']);
+    });
+  }
+});

@@ -174,6 +174,13 @@ sequence until every earlier interleaved branch is decided, then prices the
 true chronological stream. Destructive treeification and preservation are
 mutually exclusive.
 
+One gap is no damage, and is kept without either option (#567): a head window
+that lies inside a summary, as one raised after a topic reset can. The head's
+messages are fixed raw (F3), so the summary owns only the ones on either side,
+and it is solved as `preserveGapBearingSummaries` solves one. This holds only
+where every message in the gap is in the head window and among those the
+summary was written over. A gap with any other message in it is refused.
+
 ### 2.2 Feasible set — a cut
 
 Binary x_v per node. Constraints:

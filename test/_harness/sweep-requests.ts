@@ -244,13 +244,6 @@ function goesOverRawRows(view: StoreView, id: string): boolean {
   return gap.length > 0 && gap.every((r) => everRaw(view, r));
 }
 
-// #460: a head window that starts inside a summary leaves it messages on both sides, which kv-unified takes for a broken tree.
-function hasHeadInside(view: StoreView, id: string): boolean {
-  const { first, last } = spanOf(view, id);
-  const { headStart, headEnd } = view.now.turn.windows!;
-  return first < headStart && headStart < headEnd && headEnd <= last;
-}
-
 function refusedCompile(view: StoreView): Violation[] {
   const { turn: { compileThrew, compileError, stored, storedTokens, windows }, unitOf } = view.now;
   if (compileError === undefined) return [];
@@ -258,7 +251,7 @@ function refusedCompile(view: StoreView): Violation[] {
   const as = (kind: string): Violation[] => [{ tracker: '#457', kind, detail: compileError }];
   if (name === 'CanonicalForestError') {
     const causes = issues!.map(({ code, summaryIds }) => code !== 'non-contiguous-ownership' ? 'a compile is refused over the summary tree' : summaryIds.some((id) => goesOverRawRows(view, id)) ? 'a chunk goes over messages that a pin or the head window keeps raw, and every compile is refused'
-      : summaryIds.some((id) => hasHeadInside(view, id)) ? 'the head window starts inside a summary, and every compile is refused' : 'a compile is refused over the summary tree');
+      : 'a compile is refused over the summary tree');
     return [...new Set(causes)].flatMap(as);
   }
   if (name !== 'OverBudgetError' && name !== 'UncoveredDropError') return as(`a compile fails: ${name ?? 'the request is malformed'}`);
