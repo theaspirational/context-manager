@@ -196,8 +196,8 @@ inside the picker — see §3.8 and §5.
 Solvers shipped:
 
 - **`KvStableStrategy`** (`foldingStrategy: 'kv-stable'`, the fleet default in practice). Closed-form bidirectional solve via `planControlledFrontier` — see §13.
-- **`FlatProfileStrategy`** (default when no `foldingStrategy` is configured). Aims for roughly-equal counts of *visible items* at each non-trivial level. Greedy, monotonic except where a group was saved folded in part and before a refusal. See §3.7.
-- **`OldestFirstStrategy`**. The behavior originally proposed in this doc's rev 1. Greedy, monotonic with the same exceptions. Kept for comparison.
+- **`FlatProfileStrategy`** (default when no `foldingStrategy` is configured). Aims for roughly-equal counts of *visible items* at each non-trivial level. Greedy, monotonic in the levels it saves. A request can be sent at lower ones, where a group is folded in part or before a refusal. See §3.7.
+- **`OldestFirstStrategy`**. The behavior originally proposed in this doc's rev 1. Greedy, monotonic in the same way. Kept for comparison.
 
 ### 3.6 Sub-message chunking via `bodyGroupId`
 
@@ -281,7 +281,7 @@ Properties:
 - **Even distribution across levels in steady state.** With enough budget pressure, the picker spreads the fold depth roughly evenly: more recent regions at lower levels, older regions at higher levels, with no sudden cliffs.
 - **Oldest-first behavior preserved *within* a level**, so the narrative property "memory fades chronologically" still holds, except where an older chunk has no summary above it: it is passed over and stays shallower than the younger chunks raised past it.
 - **Cache cost: bounded re-raises.** Each raise lifts a chunk to a higher level, through its group's next summary up, so within one walk of the solver a chunk is raised at most once for each level above it. The bound is per walk, not across retries or compiles, where raises are typically many turns apart.
-- **A group folded in part is lowered where everything still fits.** Levels are saved per message, so a group can come in with some messages folded and others raw: a pin takes its messages to raw while the rest keep their summary, and an unpin leaves them so. The raw ones are then sent beside a summary that holds them, and counted twice. Where the saved levels are within the soft target, and still are with such groups put through the kv-stable controller's projection (`projectToValidCut`, §13.6), the solver returns the projected plan and it is saved. The projection lowers a group to levels its messages share, often raw. The strategy can decline that plan (`FoldingBudget.acceptsLowered`): it does where the plan sends raw a tool call without exactly one result, or a pair that isn't raw on both sides in one message or two adjacent ones, since the pairing repair could then drop or stub a result, and in a compile that binds thinking, since the changed prompt costs every later reply its thinking. Otherwise the solver plans from the saved levels as they are, duplicates included. Walking up from the projected ones could fold what they keep raw, such as the newest message or the call of a pinned result, or be refused where they fit. Locked and pinned messages and those in the head or tail window keep their level and don't hold the rest of their group back. A message folded into the summary a locked one renders stays there. `oldest-first` does the same.
+- **A group folded in part is sent lowered where everything still fits.** Levels are saved per message, so a group can come in with some messages folded and others raw: a pin takes its messages to raw while the rest keep their summary, and an unpin leaves them so. The raw ones are then sent beside a summary that holds them, and counted twice. Where the solve ends within the soft target, and is still within it with such groups put through the kv-stable controller's projection (`projectToValidCut`, §13.6), the solver returns the projected plan, and beside it the levels before the projection (`FoldingSolution.levelsToSave`). The first is sent and the second saved. Walking up from the projected levels, a later compile could fold what the saved ones keep raw, such as the newest message or the call of a pinned result, or be refused where they fit. So every compile plans as if there had been no projection, and the prompt can change back once the projected plan no longer fits or is declined. The projection lowers a group to levels its messages share, often raw. The strategy can decline that plan (`FoldingBudget.acceptsLowered`): it does where the plan sends raw a tool call without exactly one result, or a pair that isn't raw on both sides in one message or two adjacent ones, since the pairing repair could then drop or stub a result, and in a compile that binds thinking, since the changed prompt costs every later reply its thinking. Otherwise the plan is sent as the solve left it, duplicates included. Locked and pinned messages and those in the head or tail window keep their level and don't hold the rest of their group back. A message folded into the summary a locked one renders stays there. `oldest-first` does the same.
 - **Any other fold is undone only to avoid a refusal.** A summary whose messages were mostly pinned after it was folded stands for the few left, and can cost more than they do. So once a compile would be refused, after every other retry of the select, and the solver has found that a plan would fit without such folds, it is selected a last time with a solver that may undo the folds that cost more than what they replace, down to a lower summary or to raw, always for all the unpinned chunks a summary renders. That can leave older messages raw while younger ones fold. The solver looks for an early plan of its solve that gets within the soft target this way, or, where the target is out of reach, for one as small as they get; with partly folded groups it can skip an earlier one. A summary a locked chunk renders stays. The result must still pass every check a compile does, the tool-result stubs under a request limit among them. It is sent but not saved: the next compile plans from the levels the refusal left, so a later compile under a greedy solver that works without this one still works, and one that would be refused too tries again. Like any presentation by another solver, it does end a persisted kv-unified receipt, so a switch back to that solver can choose another layout. A compile that binds thinking (`thinkingBinding.binds`) gets no such try: its refusal stands. `oldest-first` does the same.
 
 ### 3.8 Group-fold semantics
@@ -342,7 +342,7 @@ how this composes with the hard-fail check.
 
 The rev-1 doc claimed monotonic raises preserve cache. That's true but oversold. Concretely:
 
-- A given chunk's rendered content only ever moves up the level chain (raw → L1 → L2 → …), and reverses only where a pin takes it raw, its summary is gone, its group was saved folded in part and can be lowered, or, for that request alone, a compile would otherwise be refused (§3.7). So a chunk's *contribution* to the prefix is monotone-in-resolution apart from those cases.
+- A given chunk's rendered content only ever moves up the level chain (raw → L1 → L2 → …), and reverses only where a pin takes it raw, its summary is gone, or, for that request alone, its group is folded in part and can be lowered, or a compile would otherwise be refused (§3.7). So a chunk's *contribution* to the prefix is monotone-in-resolution apart from those cases.
 - But the chunk's *position* in the prefix has different content over time. When the picker raises chunk C from L1 to L2, the byte sequence at C's position changes — cache miss propagates forward from there.
 - The cache benefit comes from *between raises*. In steady state, the picker is a no-op (total ≤ budget × (1 − slack)) — full cache hit. The picker's job is to minimize how often raises happen at any given position.
 
@@ -483,12 +483,13 @@ Given:
    (accountFrontier). A chunk targeting a level whose ancestor summary does
    not exist is a SOLVER BUG: accounted as raw, counted (unrealizable), and
    reported loudly ([picker-unrealizable]) — never silently skipped.
-4. Return { finalResolutions, produced, finalTokens,
+4. Return { finalResolutions, levelsToSave (§3.7), produced, finalTokens,
             budgetMet, exhausted, moves, deadFrontierIds, unrealizable }.
 
 [selectAdaptive — strategy side, after picker.run]
-5. Stage each unlocked middle chunk's level where it differs from the level
-   it has saved. A dry run stages them too, to count them. Commit and
+5. Stage each unlocked middle chunk's level, or its level in levelsToSave
+   where the solver gave that, where it differs from the level it has saved.
+   A dry run stages them too. Commit and
    persist the staged changes only once every later stage has succeeded,
    and never in a dry run, so neither a refused compile nor a dry run saves
    a level.
@@ -535,10 +536,11 @@ The fallback flag identifies which plan was used, not why it was refused.
 `moves` is the number of chunks whose resolution changed from the level
 they started the solve at. It replaced the op walk's `iterations` in
 `PlanVsActual` and the preview surfaces when the walk was retired (see §3.5
-history note). Those surfaces now report instead the changes step 5 stages,
-which are the saved levels a compile commits, or in a last try (§3.7) only
-sends. They leave out locked chunks, which keep their saved level even while
-a pin renders them at another (#195).
+history note). Those surfaces now report instead the chunks a compile sends
+at another level than their saved one. It saves those levels too, except in
+a last try or for a group lowered for one request (§3.7). They leave out
+locked chunks, which keep their saved level even while a pin renders them at
+another (#195).
 
 Token counting: each chunk's `rawTokens` is computed at picker-input
 construction time (delegated to `MessageStoreView.estimateTokens`); each
@@ -693,7 +695,7 @@ Rev 3.0 documented the PR #19 picker with `FlatProfileStrategy` as the only ship
 
 ### 12.1 Strategy lineup (`config.foldingStrategy`)
 
-- **`flat-profile`** -- the library default. Level-equalizing: when over the soft target, raise the most-populous level that can rise, oldest-first, passing over a chunk with no summary above it, and exit as soon as the budget is met. Monotonic (raises only). No per-chunk depth ceiling, so it descends to whatever level fits the budget. The exceptions to raises only: a group saved folded in part can be lowered where the plan needs no raise either way, and before a compile is refused, a last solve may undo the folds that cost more than what they replace (§3.7).
+- **`flat-profile`** -- the library default. Level-equalizing: when over the soft target, raise the most-populous level that can rise, oldest-first, passing over a chunk with no summary above it, and exit as soon as the budget is met. Monotonic (raises only). No per-chunk depth ceiling, so it descends to whatever level fits the budget. The exceptions to raises only, both sent but not saved: a group folded in part is lowered where the plan still fits the soft target, and before a compile is refused, a last solve may undo the folds that cost more than what they replace (§3.7).
 - **`oldest-first`** -- chronological variant of the same shedder.
 - **`kv-stable`** -- the production controller the deployed agents run (connectome-host recipes select it). Described in §13.
 

@@ -73,8 +73,8 @@ export interface FoldingBudget {
    *  don't read it. */
   undoCostlyFolds?: boolean;
   /** Whether the caller takes a plan at these levels, in which a greedy solver
-   *  has lowered groups that were carried folded in part (runGreedy).
-   *  Declined, the solver keeps the carried levels. It takes any when absent.
+   *  has lowered groups folded in part (runGreedy). Declined, the solver
+   *  returns its plan without that. It takes any when absent.
    *  The other solvers don't read it. */
   acceptsLowered?: (levels: ReadonlyMap<ChunkId, number>) => boolean;
 }
@@ -89,6 +89,10 @@ export interface FoldingSolution {
    * silently absorbed).
    */
   frontier: ReadonlyMap<ChunkId, number>;
+  /** The levels the next compile is to plan from, where they aren't
+   *  `frontier`'s. Set by the greedy solvers on a plan with groups lowered:
+   *  the levels before that (runGreedy). */
+  levelsToSave?: ReadonlyMap<ChunkId, number>;
   /**
    * The same assignment as `frontier`, as the level per chunk sequence, when
    * the live chunks' sequences are exactly 0..n-1 (one per index). Lets the

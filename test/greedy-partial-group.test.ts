@@ -4,7 +4,9 @@
  * messages' level as raw and leaves the others folded, so once it is gone the
  * memory is saved for part of the messages it holds. With room for all of them
  * raw, a compile sends each once (#393). Without, or where that would cost
- * tool blocks or thinking, it plans from the saved levels as they are.
+ * tool blocks or thinking, it sends the plan the saved levels give. What it
+ * saves is that plan's levels either way, so that a compile with room changes
+ * nothing for the ones after it, a restart between them or not.
  */
 import { describe, it, after } from 'node:test';
 import assert from 'node:assert/strict';
@@ -24,22 +26,34 @@ const result = (toolUseId: string, tokens: number): ContentBlock => ({ type: 'to
 
 describe('an unpin over part of a folded chunk, under the greedy solvers', () => {
   for (const foldingStrategy of ['flat-profile', 'oldest-first'] as const) {
+    type Store = {
+      manager: ContextManager; strategy: AutobiographicalStrategy; ids: string[];
+      send: (maxTokens: number, opts?: SelectOptions) => Promise<{ sent: string; tokens: number }>;
+      /** Closes the store and opens it again, as a restart does. */
+      restart: () => Promise<ContextManager>;
+      /** The saved level of each message. */
+      saved: () => string;
+    };
     /** Runs `use` on a store of these messages with its memories made. */
     const withStore = async (
       name: string, contents: ContentBlock[][], recentWindowTokens: number,
-      use: (store: { manager: ContextManager; strategy: AutobiographicalStrategy; ids: string[]; send: (maxTokens: number, opts?: SelectOptions) => Promise<{ sent: string; tokens: number }> }) => Promise<void>,
+      use: (store: Store) => Promise<void>,
       headWindowTokens = 0,
     ) => {
-      const strategy = new AutobiographicalStrategy({
-        compressionModel: 'any', adaptiveResolution: true, foldingStrategy, headWindowTokens,
-        recentWindowTokens, targetChunkTokens: 1_000, l1HoldbackChunks: 0,
-      });
       const membrane = {
         complete: async () => ({ stopReason: 'end_turn', content: [{ type: 'text', text: 'remember '.repeat(50) }] }),
       } as never;
-      const manager = await ContextManager.open({ path: join(dir, `${foldingStrategy}-${name}`), strategy, membrane });
-      try {
+      const open = async () => {
+        const strategy = new AutobiographicalStrategy({
+          compressionModel: 'any', adaptiveResolution: true, foldingStrategy, headWindowTokens,
+          recentWindowTokens, targetChunkTokens: 1_000, l1HoldbackChunks: 0,
+        });
+        const manager = await ContextManager.open({ path: join(dir, `${foldingStrategy}-${name}`), strategy, membrane });
         manager.setToolDefinitions([{ name: 'look', description: 'look', inputSchema: { type: 'object', properties: {} } }]);
+        return { strategy, manager };
+      };
+      let { strategy, manager } = await open();
+      try {
         const ids = contents.map((content, i) =>
           manager.addMessage(i % 2 === 0 || content[0]!.type === 'tool_result' ? 'User' : 'Claude', content));
         for (let i = 0; i < 20; i++) await manager.tick();
@@ -50,7 +64,16 @@ describe('an unpin over part of a folded chunk, under the greedy solvers', () =>
             b.type === 'text' ? b.text.split(' ')[0]! : b.type === 'tool_result' ? `result:${String(b.content).slice(0, 3)}` : b.type));
           return { sent: words.filter((w) => w !== 'What').join(' '), tokens: renderStats!.total.tokens };
         };
-        await use({ manager, strategy, ids, send });
+        const restart = async () => {
+          await manager.close();
+          ({ strategy, manager } = await open());
+          return manager;
+        };
+        const saved = () => {
+          const { resolutions } = strategy as unknown as { resolutions: Map<string, number> };
+          return manager.getAllMessages().map((m) => resolutions.get(m.id) ?? 0).join('');
+        };
+        await use({ manager, strategy, ids, send, restart, saved });
       } finally {
         await manager.close();
       }
@@ -58,7 +81,7 @@ describe('an unpin over part of a folded chunk, under the greedy solvers', () =>
     const plain = [300, 300, 300, 300, 600, 600, 600].map((n, i) => text(i, n)); // one memory over messages 0 to 3
 
     it(`${foldingStrategy}: with room, a compile sends the chunk's messages and not its memory`, () =>
-      withStore('room', plain, 1_000, async ({ manager, ids, send }) => {
+      withStore('room', plain, 1_000, async ({ manager, ids, send, restart, saved }) => {
         const raw = await send(9_000);
         assert.equal(raw.sent, 'M0 M1 M2 M3 M4 M5 M6');
         const folded = await send(3_200);
@@ -68,8 +91,25 @@ describe('an unpin over part of a folded chunk, under the greedy solvers', () =>
 
         manager.unpin(pin);
         assert.deepEqual(await send(9_000), raw, 'with room, all four are sent raw');
+        assert.equal(saved(), '1001000', 'which is not saved');
+        assert.equal(manager.getRenderStats()?.planVsActual?.moves, 2);
+        await restart();
         assert.deepEqual(await send(9_000), raw, 'and stay so');
         assert.deepEqual(await send(3_200), folded, 'without, the memory stands for all four');
+        assert.equal(saved(), '1111000');
+      }));
+
+    // Locked raw, they would leave no plan for 3,200.
+    it(`${foldingStrategy}: a lock after a compile with room holds the saved levels, not the sent ones`, () =>
+      withStore('later-lock', plain, 1_000, async ({ manager, strategy, ids, send, restart }) => {
+        const folded = await send(3_200);
+        const pin = manager.pinRange(ids[1]!, ids[2]!);
+        await send(9_000);
+        manager.unpin(pin);
+        assert.equal((await send(9_000)).sent, 'M0 M1 M2 M3 M4 M5 M6');
+        for (const i of [0, 3]) strategy.lockChunk(ids[i]!);
+        await restart();
+        assert.deepEqual(await send(3_200), folded);
       }));
 
     it(`${foldingStrategy}: a lock that keeps the memory keeps the messages folded into it`, () =>
@@ -89,24 +129,38 @@ describe('an unpin over part of a folded chunk, under the greedy solvers', () =>
       const contents = [300, 300, 300, 150, 300, 600, 600, 600].map((n, i) => text(i, n));
       contents[3]!.push(call('xx'));
       contents[4] = [result('xx', 300)];
-      return withStore('call', contents, 1_000, async ({ manager, ids, send }) => {
+      return withStore('call', contents, 1_000, async ({ manager, ids, send, restart, saved }) => {
         const pin = manager.pinRange(ids[3]!, ids[3]!);
         manager.pinRange(ids[4]!, ids[4]!);
         const pinned = await send(3_900);
         assert.equal(pinned.sent, 'remember M3 tool_use result:abc M5 M6 M7');
         manager.unpin(pin);
         assert.deepEqual(await send(4_600), pinned);
+
+        // The same after compiles that had the room to send all of it raw,
+        // whether the budget shrinks or the history grows.
+        const raw = 'M0 M1 M2 M3 tool_use result:abc M5 M6 M7';
+        assert.equal((await send(9_000)).sent, raw);
+        assert.equal(saved(), '11100000');
+        manager = await restart();
+        assert.deepEqual(await send(4_600), pinned);
+        assert.equal((await send(5_000)).sent, raw);
+        manager.addMessage('User', text(8, 150));
+        assert.equal((await send(5_000)).sent, `${pinned.sent} M8`);
+        assert.equal((await send(9_000)).sent, `${raw} M8`);
       });
     });
 
     it(`${foldingStrategy}: without room, the newest message stays raw`, () =>
-      withStore('newest', [165, 165, 165, 165, 420].map((n, i) => text(i, n)), 100, async ({ manager, ids, send }) => {
+      withStore('newest', [165, 165, 165, 165, 420].map((n, i) => text(i, n)), 100, async ({ manager, ids, send, restart }) => {
         const pin = manager.pinRange(ids[4]!, ids[4]!);
         const pinned = await send(950);
         assert.equal(pinned.sent, 'remember M4');
         manager.unpin(pin);
         assert.deepEqual(await send(1_550), pinned);
         assert.equal((await send(1_700)).sent, 'M0 M1 M2 M3 M4', 'with room, all five are sent raw');
+        await restart();
+        for (let i = 0; i < 2; i++) assert.deepEqual(await send(1_550), pinned, 'and without it again, as before');
       }));
 
     // Raw, the pairing repair would drop the result, whose call is folded.
@@ -197,6 +251,31 @@ describe('an unpin over part of a folded chunk, under the greedy solvers', () =>
           identity: { system: 'z', tools: 'z', model: 'z', request: 'z' },
         }), pinned);
         assert.equal((await send(9_000)).sent, 'M0 M1 M2 M3 M4 M5 M6', 'one that does not sends them raw');
+      }));
+
+    // A noted reply keeps its thinking while the prompt before it is the one
+    // it was written on, so a compile in between must not change the next one's.
+    it(`${foldingStrategy}: with room, a compile that does not bind thinking costs a noted reply none`, () =>
+      withStore('noted', plain, 1_000, async ({ manager, ids, send, restart }) => {
+        await send(3_200);
+        const pin = manager.pinRange(ids[1]!, ids[2]!);
+        await send(9_000);
+        manager.unpin(pin);
+        const budget = { maxTokens: 9_000, reserveForResponse: 0 };
+        const identity = { system: 'z', tools: 'z', model: 'z', request: 'z' };
+        const bound: SelectOptions = { thinkingBinding: { binds: true, participant: 'Claude' }, identity };
+        const { provenance } = await manager.compile(budget, undefined, bound);
+        const thinking = { type: 'thinking', thinking: 'because '.repeat(20), signature: 'zz-sig-0123456789abcdef' } as ContentBlock;
+        const reply = manager.addMessage('Claude', [thinking, ...text(7, 20)]);
+        assert.equal(manager.noteRequestSent([reply], identity, provenance!.compileId), true);
+
+        assert.equal((await send(9_000)).sent, 'M0 M1 M2 M3 M4 M5 M6 thinking M7');
+        manager = await restart();
+        for (let i = 0; i < 2; i++) {
+          const { messages, thinkingStrip } = await manager.compile(budget, undefined, bound);
+          assert.deepEqual(messages.at(-1)!.content.map((b) => b.type), ['thinking', 'text']);
+          assert.equal(thinkingStrip, undefined);
+        }
       }));
 
     it(`${foldingStrategy}: with room, calls and results that stay together are sent raw`, () => {

@@ -8,11 +8,11 @@
  * plans bidirectionally, and it solves in closed form). There are three
  * exceptions. The seed: a pinned chunk starts at 0, whatever it carried, and
  * a chunk carried at a level where it has no summary starts at the next level
- * down where it has one. Groups carried folded in part, which are lowered
- * where the plan needs no raise either way (`unfoldPartialGroups`). And, where
- * the caller asks for it, a solve whose plans it would all refuse, which
- * undoes the folds that cost more than what they replace
- * (`withoutCostlyFolds`).
+ * down where it has one. Groups the solve leaves folded in part, which are
+ * lowered where the plan stays within the soft target, for this request only
+ * (`unfoldPartialGroups`). And, where the caller asks for it, a solve whose
+ * plans it would all refuse, which undoes the folds that cost more than what
+ * they replace (`withoutCostlyFolds`).
  *
  * A chunk's summary at a level is the one `SummaryTree.ancestorAt` gives, so
  * it lists the chunk. Raising a summary moves the leaves whose summary at its
@@ -79,12 +79,13 @@ export type GreedyStep = (state: GreedyState, budget: FoldingBudget) => GreedyOp
  *
  * Levels are carried one chunk at a time, so a summary can be carried for some
  * of its chunks and not for others, as after an unpin: the others are sent raw
- * beside a recall that holds them, and count twice. Where the carried levels
- * need no raise, and need none either with such groups lowered
+ * beside a recall that holds them, and count twice. Where the solve ends
+ * within the soft target, and is still within it with such groups lowered
  * (`unfoldPartialGroups`), the lowered plan is the solution if the caller
- * takes it (`FoldingBudget.acceptsLowered`). Otherwise the solve starts from
- * the carried levels as they are: from the lowered ones it could fold what the
- * carried plan sends raw, and be refused where that plan fits.
+ * takes it (`FoldingBudget.acceptsLowered`). The levels the solve ended at are
+ * then the ones to save (`FoldingSolution.levelsToSave`): from the lowered
+ * ones a later solve could fold what these send raw, and be refused where
+ * these fit.
  *
  * A step is called with the current state and must return a raise, a
  * produce (recorded; solving stops — the caller enqueues production and the
@@ -122,10 +123,11 @@ export function runGreedy(inputs: PickerInputs, budget: FoldingBudget, steps: re
     const line = solve.passedOver ? budget.totalBudget : accepted;
     if (solve.engine.tokenCount() <= line) {
       const solution = solutionOf(solve.engine, solve.produced, budget);
-      if (solve.raises.length > 0 || solve.engine.tokenCount() > target) return solution;
+      if (solve.engine.tokenCount() > target) return solution;
       if (!solve.engine.unfoldPartialGroups() || solve.engine.tokenCount() > target) return solution;
       const lowered = solutionOf(solve.engine, [], budget);
-      return budget.acceptsLowered?.(lowered.frontier) === false ? solution : lowered;
+      if (budget.acceptsLowered?.(lowered.frontier) === false) return solution;
+      return { ...lowered, levelsToSave: solution.frontier };
     }
     solves.push(solve);
     if (!solve.passedOver) break;

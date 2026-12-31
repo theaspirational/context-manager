@@ -3566,8 +3566,9 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    * reports a conflict when they are incompatible. A pin on another part
    * of a message stored in parts doesn't cover a locked part outside the span
    * its ids name (`pinPositions`): there the lock holds, under every solver.
-   * A message a last try sent at another level (lastTry) is locked at its
-   * stored one, not at the one sent.
+   * A message sent at a level that isn't stored, by a last try (lastTry) or by
+   * a greedy solver that lowered its group for that request (runGreedy), is
+   * locked at its stored one, not at the one sent.
    * No-op when adaptiveResolution is false. Set-only programmatic API per
    * the design (no agent-facing tool in V1). Persisted to chronicle.
    */
@@ -12241,17 +12242,17 @@ export class AutobiographicalStrategy implements ResettableStrategy {
   private logFoldDiff(
     inputs: PickerInputs,
     middleChunkCount: number,
-    levelAt: (sequence: number, id: ChunkId) => number,
+    levelToSave: (sequence: number, id: ChunkId) => number,
     entries: ContextEntry[],
     firstChanged: number | null,
   ): FoldDiff | null {
     try {
       // The middle chunks are the prefix of the inputs' chunks. Each carries
-      // the level it was planned from, and `levelAt` answers the level this
-      // compile gave it without materializing the solver's frontier map.
+      // the level it was planned from, and `levelToSave` answers the one this
+      // compile saves for it without materializing the solver's frontier map.
       const middle = inputs.chunks.slice(0, middleChunkCount);
       const carried = new Map<ChunkId, number>(middle.map((c) => [c.id, c.currentResolution]));
-      const next = new Map<ChunkId, number>(middle.map((c) => [c.id, levelAt(c.sequence, c.id)]));
+      const next = new Map<ChunkId, number>(middle.map((c) => [c.id, levelToSave(c.sequence, c.id)]));
       let divergence: RequestDivergence | null = null;
       if (firstChanged !== null) {
         let offset = 0;
@@ -18409,8 +18410,11 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     // appended after them). A change is staged against the saved level, not
     // the level the chunk was planned from, which is lower when the saved
     // level's summary is gone (reachableLevel), so the commit saves what this
-    // compile presents. A locked chunk keeps its saved level. A dry run stages
-    // them too, so that its `moves` counts them, and commits none (below).
+    // compile presents, or, where the solver names other levels to save, those
+    // (levelsToSave). A locked chunk keeps its saved level. A dry run stages
+    // them too and commits none (below).
+    const levelToSave = (sequence: number, id: ChunkId): number => result.levelsToSave?.get(id) ?? levelAt(sequence, id);
+    let moves = 0;
     for (let k = 0; k < middleChunkCount; k++) {
       const chunk = pickerChunks[k];
       const id = chunk.id;
@@ -18418,10 +18422,14 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       if (level > deepestLevel) deepestLevel = level;
       if (this.locked.has(id)) continue;
       const prev = this.resolutions.get(id) ?? 0;
-      if (prev !== level) pendingResolutionChanges.push([id, level]);
+      if (prev !== level) moves++;
+      const saved = levelToSave(chunk.sequence, id);
+      if (prev !== saved) pendingResolutionChanges.push([id, saved]);
     }
-    // `moves` reports the changes staged here, the saved levels the commit
-    // writes. The picker's own count compares each chunk with the level it was
+    // `moves` counts the chunks this compile presents at another level than
+    // their saved one. The commit writes those levels, except where the solver
+    // names others to save, or in a last try, which writes none (lastTry). The
+    // picker's own count compares each chunk with the level it was
     // planned from, so it counts a locked chunk that a pin renders at another
     // level, though the commit never stores that, and misses a chunk whose
     // saved level's summary is gone, though the commit stores its new level
@@ -18429,7 +18437,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     this._plannedMeta = {
       budgetMet: result.budgetMet,
       exhausted: result.exhausted,
-      moves: pendingResolutionChanges.length,
+      moves,
       solver: picker.solverName,
     };
     // This compile's own plan reports the leaves its summaries disagree with
@@ -18557,7 +18565,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         middleChunkCount: pickerChunks.length - headMessageIds.size - tailMessageIds.size,
         deepestLevel,
         resolutions: Object.fromEntries(result.finalResolutions),
-        moves: pendingResolutionChanges.length,
+        moves,
         producedCount: result.produced.length,
       };
     }
@@ -18943,14 +18951,14 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       if (pendingResolutionChanges.length > 0 && commits) {
         for (const [id, level] of pendingResolutionChanges) this.resolutions.set(id, level);
         this.persistResolutions();
-        selectionCause = 'budget-fit';
         // The fold is now real: say once what it moved and where this request
         // first differs from the last one returned. A plan refused before here
         // logs nothing, so a retry doesn't log the same moves twice, and a
         // compile that changes no saved level logs nothing either, however many
         // locked chunks its solver moved (PR #157 review).
-        this._lastFoldDiff = this.logFoldDiff(pickerInputs, middleChunkCount, levelAt, merged, firstChanged);
+        this._lastFoldDiff = this.logFoldDiff(pickerInputs, middleChunkCount, levelToSave, merged, firstChanged);
       }
+      if (moves > 0 || pendingResolutionChanges.length > 0) selectionCause = 'budget-fit';
       if (commits) this.pendingSelectionCause = selectionCause;
       // Same commit point for the receipt left behind by kv-unified: a real
       // presentation by a non-kv-unified strategy has now succeeded, so that
@@ -25597,8 +25605,9 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     return out;
   }
 
-  /** 'budget-fit' when the last committed adaptive select moved resolutions,
-   *  or was sent by its last try (lastTry). */
+  /** 'budget-fit' when the last committed adaptive select moved resolutions or
+   *  sent messages at other levels than their saved ones, a last try (lastTry)
+   *  included. */
   takeSelectionCause(): string | undefined {
     const cause = this.pendingSelectionCause;
     this.pendingSelectionCause = undefined;

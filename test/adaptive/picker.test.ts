@@ -1046,7 +1046,7 @@ for (const [name, make] of greedySolvers) {
 
   // Levels are saved one chunk at a time, so a solve can be handed a summary
   // chosen for a0 and not for a1, which it would send raw beside it.
-  test(`picker (${name}): a group carried folded in part is lowered to a level all of it shares, where nothing need fold (#393)`, () => {
+  test(`picker (${name}): a group folded in part is lowered to a level all of it shares, where the plan still fits (#393)`, () => {
     const levels = (inputs: PickerInputs, budget = 10_000) => {
       const { result, unrealizable } = runQuietly(make(), inputs, BUDGET(budget, 0));
       assert.deepEqual(unrealizable, []);
@@ -1079,12 +1079,20 @@ for (const [name, make] of greedySolvers) {
     );
     assert.deepEqual(levels(nested), ['1100', 230]);
 
-    // A solve that has to fold A leaves B as it was carried, though B fits raw then.
+    // The levels to carry are those before that, where any were lowered.
+    const saves = (inputs: PickerInputs) => {
+      const { levelsToSave } = runQuietly(make(), inputs, BUDGET(10_000, 0)).result;
+      return levelsToSave && inputs.chunks.slice(0, -1).map((c) => levelsToSave.get(c.id)).join('');
+    };
+    assert.deepEqual([saves(flat(1, 0)), saves(nested), saves(flat(1, 1))], ['1000', '2100', undefined]);
+
+    // A solve that has to fold A lowers B, which fits raw then.
     const raises = carriedStore(
       [['a0', 'A', 300, 0], ['a1', 'A', 300, 0], ['b0', 'B', 100, 1], ['b1', 'B', 100, 0]],
       [['A', 1, ['a0', 'a1'], 20], ['B', 1, ['b0', 'b1'], 20]],
     );
-    assert.deepEqual(levels(raises, 600), ['1110', 150]);
+    assert.deepEqual(levels(raises, 600), ['1100', 230]);
+    assert.deepEqual(levels(raises, 229), ['1110', 150]);
 
     // The lock on a0 sends A whatever a1 does, so a1 raw would only be sent
     // twice. a1 stays in A, or comes down to it from P, which a2 and b1 end.

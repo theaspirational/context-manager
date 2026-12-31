@@ -10,9 +10,10 @@
  * Memory-fading by construction: a step only ever raises, and the carried
  * resolutions seed the next solve, except that a pinned chunk is seeded raw
  * and a chunk carried at a level where it has no summary starts at the next
- * level down where it has one. Groups carried folded in part are lowered where
- * the plan needs no raise either way. Asked to, before a refusal, a solve then
- * undoes the folds that cost more than what they replace, which can leave older
+ * level down where it has one. Groups the steps leave folded in part are
+ * lowered where the plan stays within the soft target, though the levels to
+ * carry are those before that. Asked to, before a refusal, a solve then undoes
+ * the folds that cost more than what they replace, which can leave older
  * messages raw while younger ones fold (greedy-fold.ts).
  *
  * See `docs/adaptive-resolution-design.md` §3.7.

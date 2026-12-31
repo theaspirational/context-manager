@@ -499,6 +499,8 @@ export interface PickerResult {
   /** The solver's levels by sequence, when it supplied them (see
    *  FoldingSolution.levelsBySequence). */
   levelsBySequence?: ArrayLike<number>;
+  /** See FoldingSolution.levelsToSave. */
+  levelsToSave?: ReadonlyMap<ChunkId, number>;
   /** Production requests the solver emitted (summaries that don't exist yet). */
   produced: ProduceRequest[];
   /** Rendered-token estimate of the applied frontier. */
@@ -653,6 +655,7 @@ export class Picker {
       get finalResolutions() { return finalResolutions(); },
       levelAt,
       levelsBySequence: bySequence,
+      ...(solution.levelsToSave ? { levelsToSave: solution.levelsToSave } : {}),
       produced,
       finalTokens: tokens,
       budgetMet: tokens <= budget.targetBudget,

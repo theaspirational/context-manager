@@ -61,9 +61,11 @@ export interface RequestDivergence {
 /**
  * What one compile changed. `moves` and `runs` compare the carried frontier
  * with the new one, both rendered under this compile's pins and summaries, so
- * they describe what this compile's commit changes. A pin added or removed, a
- * summary lost or a lock released since the previous request changes the
- * request without a move, and the divergence shows where. The divergence
+ * they describe what this compile's commit changes. A group a greedy solver
+ * lowered for this request alone counts at the level saved for it.
+ * That, or a pin added or removed, a summary lost or a lock released since the
+ * previous request, changes the request without a move, and the divergence
+ * shows where. The divergence
  * compares this request's entries, its messages, with those of the last
  * request the strategy returned and saved (after a branch switch, the other branch's);
  * the system prompt and tools come before the entries and are neither
