@@ -49,7 +49,8 @@ async function assertFenced(manager: ContextManager, id: string) {
   assert.throws(() => manager.removeMessages(id, id), fenced);
   assert.throws(() => manager.branchAt(id, 'forbidden-history'), fenced);
   await assert.rejects(manager.fork('forbidden-fork'), fenced);
-  await assert.rejects(manager.derive({ branch: 'forbidden-derive', strategy: new PassthroughStrategy() }), fenced);
+  await assert.rejects(manager.derive({ branch: 'forbidden-derive', strategy: new PassthroughStrategy() }),
+    /^Error: ContextManager\.derive requires successful strategy initialization /);
   await assert.rejects(manager.compile(), fenced);
   await assert.rejects(manager.tick(), fenced);
   assert.throws(() => manager.pinRange(id, id), fenced);
