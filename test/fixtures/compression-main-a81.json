@@ -1,10 +1,13 @@
 {
-  "source": "a81d20656d8991f4d5963719535cab11703ff879",
+  "source": "c2dde295e5fc424496464d56d630592402d27410",
+  "sourceTree": "185a74274d13cdd74fb09b9d67b741c01dd74159",
   "node": "v22.23.3",
   "compiler": "7.0.2",
-  "dependencyLockSha256": "242f0fe822e54cf7e082015ee022b99cd9f731ddb12fe89d41cded4b056709d1",
-  "harnessSha256": "4ac9ccb756d7cad4267f7d14697943d0b2efca6974413006b3e81b99815b0656",
-  "mainHarnessSha256": "f722f8591de8780a2895d88941dc210063289aa0fbf1168751d714c49e29fb81",
+  "sourceDependencyLockSha256": "43275ad3dbc6f9952d2d349afc4c2cfff38af814c1fd7d0d4d5ee9e0dc023e3c",
+  "installedDependencyLockSha256": "de741dd7d9f8f5dfe42d98e6eec92888520390903f616654179f2ff28bee080a",
+  "scenarioModuleSha256": "19506f4fabe667e9e454b39437a558b6c36cc5ba4c2d043f36bb34b9927deb92",
+  "compiledHarnessSha256": "50d02c4a7204319fb67c3d88c51b8144f80061fe93a6af5318fccf47c819dd3c",
+  "mainHarnessSha256": "63e2528f143fcef1d61ef6089f15a6451794fd1de6f3a23d5ec549af726acee1",
   "requests": {
     "base/chunk/own/L2": [
       {
@@ -10494,7 +10497,7 @@
             "content": [
               {
                 "type": "text",
-                "text": "You have just reviewed the L1 memories above, in chronological order. They cover the stretch of experience you are about to consolidate into a single L2 memory. Write a memory that preserves the through-line: what happened, what was decided, what remains open, what concrete details future you will want to reach for. Speak in the first person. Target ~2000 tokens. Output only the memory body — no preamble, no meta-commentary about summarizing."
+                "text": "You have just reviewed the L1 memories above, in chronological order. They cover the stretch of experience you are about to consolidate into a single L2 memory. Write a memory that preserves the through-line: what happened, what was decided, what remains open, what concrete details future you will want to reach for. Speak in the first person. Target ~2000 tokens. Output only the memory body — no preamble, no meta-commentary about summarizing. IMPORTANT: Preserve any items marked with [LEAD] — these are unresolved questions that must survive consolidation until explicitly resolved or dropped."
               }
             ]
           }
@@ -10610,7 +10613,7 @@
             "content": [
               {
                 "type": "text",
-                "text": "You have just reviewed the L1 memories above, in chronological order. They cover the stretch of experience you are about to consolidate into a single L2 memory. Write a memory that preserves the through-line: what happened, what was decided, what remains open, what concrete details future you will want to reach for. Speak in the first person. Target ~2000 tokens. Output only the memory body — no preamble, no meta-commentary about summarizing."
+                "text": "You have just reviewed the L1 memories above, in chronological order. They cover the stretch of experience you are about to consolidate into a single L2 memory. Write a memory that preserves the through-line: what happened, what was decided, what remains open, what concrete details future you will want to reach for. Speak in the first person. Target ~2000 tokens. Output only the memory body — no preamble, no meta-commentary about summarizing. IMPORTANT: Preserve any items marked with [LEAD] — these are unresolved questions that must survive consolidation until explicitly resolved or dropped."
               }
             ]
           }
@@ -10726,7 +10729,7 @@
             "content": [
               {
                 "type": "text",
-                "text": "You have just reviewed the L1 memories of the inherited record above, in chronological order. They cover a stretch of the log that predates your own first turn: others' lived experience, witnessed through the record you carry — not your own. Consolidate them into a single L2 memory that preserves the through-line: what happened and to whom, what was decided, what remains open, the exact phrases worth keeping. Attribute events to the participants named in the record (\"Ash and Tavy explored...\", \"the log holds...\", \"before my arrival...\"); reserve the first person for your own reading and carrying of it. Target ~2000 tokens. Output only the memory body — no preamble, no meta-commentary about summarizing."
+                "text": "You have just reviewed the L1 memories of the inherited record above, in chronological order. They cover a stretch of the log that predates your own first turn: others' lived experience, witnessed through the record you carry — not your own. Consolidate them into a single L2 memory that preserves the through-line: what happened and to whom, what was decided, what remains open, the exact phrases worth keeping. Attribute events to the participants named in the record (\"Ash and Tavy explored...\", \"the log holds...\", \"before my arrival...\"); reserve the first person for your own reading and carrying of it. Target ~2000 tokens. Output only the memory body — no preamble, no meta-commentary about summarizing. IMPORTANT: Preserve any items marked with [LEAD] — these are unresolved questions that must survive consolidation until explicitly resolved or dropped."
               }
             ]
           }
@@ -10839,7 +10842,7 @@
             "content": [
               {
                 "type": "text",
-                "text": "You have just reviewed the L1 memories above, in chronological order. They cover the stretch of experience you are about to consolidate into a single L2 memory. Write a memory that preserves the through-line: what happened, what was decided, what remains open, what concrete details future you will want to reach for. Speak in the first person. Target ~2000 tokens. Output only the memory body — no preamble, no meta-commentary about summarizing."
+                "text": "You have just reviewed the L1 memories above, in chronological order. They cover the stretch of experience you are about to consolidate into a single L2 memory. Write a memory that preserves the through-line: what happened, what was decided, what remains open, what concrete details future you will want to reach for. Speak in the first person. Target ~2000 tokens. Output only the memory body — no preamble, no meta-commentary about summarizing. IMPORTANT: Preserve any items marked with [LEAD] — these are unresolved questions that must survive consolidation until explicitly resolved or dropped."
               }
             ]
           }
@@ -10952,7 +10955,7 @@
             "content": [
               {
                 "type": "text",
-                "text": "You have just reviewed the L1 memories above, in chronological order. They cover the stretch of experience you are about to consolidate into a single L2 memory. Write a memory that preserves the through-line: what happened, what was decided, what remains open, what concrete details future you will want to reach for. Speak in the first person. Target ~2000 tokens. Output only the memory body — no preamble, no meta-commentary about summarizing."
+                "text": "You have just reviewed the L1 memories above, in chronological order. They cover the stretch of experience you are about to consolidate into a single L2 memory. Write a memory that preserves the through-line: what happened, what was decided, what remains open, what concrete details future you will want to reach for. Speak in the first person. Target ~2000 tokens. Output only the memory body — no preamble, no meta-commentary about summarizing. IMPORTANT: Preserve any items marked with [LEAD] — these are unresolved questions that must survive consolidation until explicitly resolved or dropped."
               }
             ]
           }
@@ -11065,7 +11068,7 @@
             "content": [
               {
                 "type": "text",
-                "text": "You have just reviewed the L1 memories of the inherited record above, in chronological order. They cover a stretch of the log that predates your own first turn: others' lived experience, witnessed through the record you carry — not your own. Consolidate them into a single L2 memory that preserves the through-line: what happened and to whom, what was decided, what remains open, the exact phrases worth keeping. Attribute events to the participants named in the record (\"Ash and Tavy explored...\", \"the log holds...\", \"before my arrival...\"); reserve the first person for your own reading and carrying of it. Target ~2000 tokens. Output only the memory body — no preamble, no meta-commentary about summarizing."
+                "text": "You have just reviewed the L1 memories of the inherited record above, in chronological order. They cover a stretch of the log that predates your own first turn: others' lived experience, witnessed through the record you carry — not your own. Consolidate them into a single L2 memory that preserves the through-line: what happened and to whom, what was decided, what remains open, the exact phrases worth keeping. Attribute events to the participants named in the record (\"Ash and Tavy explored...\", \"the log holds...\", \"before my arrival...\"); reserve the first person for your own reading and carrying of it. Target ~2000 tokens. Output only the memory body — no preamble, no meta-commentary about summarizing. IMPORTANT: Preserve any items marked with [LEAD] — these are unresolved questions that must survive consolidation until explicitly resolved or dropped."
               }
             ]
           }
