@@ -477,6 +477,23 @@ function chunkRunSubject(chunkSourceHash: string, messages: readonly { content: 
   return sha256Json({ chunkSourceHash, content: messages.map((message) => message.content) });
 }
 
+/**
+ * The ids of `sources` that a stored summary one level up lists among its
+ * own sources: each has a parent, whatever its own pointer says, as an open
+ * reads it (settleStoredSummaries).
+ */
+function listedOneLevelUp(
+  stored: Iterable<SummaryEntry | null | undefined>, sources: readonly SummaryEntry[],
+): Set<string> {
+  const levels = new Map(sources.map((source) => [source.id, source.level]));
+  const listed = new Set<string>();
+  for (const item of stored) {
+    if (!item || !(item.level > 1) || !Array.isArray(item.sourceIds)) continue;
+    for (const id of item.sourceIds) if (levels.get(id) === item.level - 1) listed.add(id);
+  }
+  return listed;
+}
+
 /** A queued merge's identity in the lane's failure order. */
 function mergeFailureKey(merge: { level: number; sourceIds: readonly string[] }): string {
   return `${merge.level}\u0000${merge.sourceIds.join('\u0000')}`;
@@ -10782,7 +10799,12 @@ export class AutobiographicalStrategy implements ResettableStrategy {
 
   /**
    * The ids of `sources` a merge may no longer parent: each this instance
-   * holds as parented, or the store's summary list does. A parent only the
+   * holds as parented, or the store's summary list does, by the source's own
+   * pointer or by a summary one level up that lists it (listedOneLevelUp).
+   * A second merge over a source whose pointer was cleared while its parent
+   * stayed would point it at the new one, and the next open would drop the
+   * first, whose text was paid for (settleStoredSummaries). Taking up the
+   * store's state instead gives the source its pointer back. A parent only the
    * store holds means the store has changed since this instance loaded, as
    * another instance's merge changes it; so does a source the store's list
    * no longer holds, which another instance sharing the store dropped, as
@@ -10809,6 +10831,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         const parent = getSummaryParentId(item);
         if (typeof parent === 'string' && parent) parented.add(item.id);
       }
+      for (const id of listedOneLevelUp(stored as Array<SummaryEntry | null>, sources)) parented.add(id);
       dropped = listed.size < ids.size;
     }
     if (parented.size > held || dropped) this.takeUpStoreState();
@@ -15613,9 +15636,11 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     const stored = strict?.stored;
     const held = new Set(input.held);
     const liveL1 = this.mergeLiveL1Ids(stored ?? undefined);
+    const listed = stored ? listedOneLevelUp(stored.values(), sources) : undefined;
     for (const source of sources) {
       if (held.has(source.id)) continue;
       const problem = stored === null ? 'durable summary lineage is unavailable'
+        : listed?.has(source.id) ? `a stored L${source.level + 1} already lists it`
         : strict && !placeOf(source, position) ? 'source position unresolved in the live listing'
         : this.mergeLeafProblem([source], position, stored, undefined, undefined, undefined, liveL1);
       if (!problem) continue;
@@ -15863,7 +15888,9 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    * the holes beside a summary can't be named then, or where the store holds
    * a candidate differently from this instance: another instance sharing the
    * store parented or dropped it, and this one takes that up when its next
-   * merge or compression reads the store.
+   * merge or compression reads the store. Nor is a summary the store already
+   * lists under one a level up, whose own pointer was cleared: a second
+   * parent would cost the first at the next open (parentedMergeSources).
    */
   private carryStranded(level: number, position: Map<MessageId, number>): void {
     for (;;) {

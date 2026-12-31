@@ -293,6 +293,10 @@ describe('the carry rule, in the merge check', () => {
     };
     assert.equal(stored((list) => list.map((x) => (x.id === 's' ? { ...x, mergedInto: 'theirs' } : x))), 0, 'parented in the store');
     assert.equal(stored((list) => list.filter((x) => x.id !== 's')), 0, 'gone from the store');
+    const listing = (level: number) => (list: SummaryEntry[]) =>
+      [...list, { ...list.find((x) => x.id === 's')!, id: 'theirs', level, sourceLevel: level - 1, sourceIds: ['s'] } as SummaryEntry];
+    assert.equal(stored(listing(4)), 0, 'listed by a stored summary one level up, though no pointer says so (#591)');
+    assert.equal(stored(listing(5)), 2, 'control: one two levels up is no parent of it');
     assert.equal(stored((list) => list), 2, 'control: held there as here, it is carried');
   });
 
