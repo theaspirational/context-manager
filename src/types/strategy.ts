@@ -2574,9 +2574,10 @@ export interface AutobiographicalConfig {
    * messages a start under this config would chunk as owned, so it finds the
    * holes that start finds, before what a start repairs in a presented window
    * (`topologyPolicy`). To find those the resident's start finds, give it
-   * the resident's whole config: `headWindowTokens`, `recentWindowTokens` and
-   * `targetChunkTokens` above all, but anything that prices messages, prunes
-   * them or pins them can move a hole. Loading repairs what readers can't use on every
+   * the resident's whole config, and the manager the resident's options:
+   * `headWindowTokens`, `recentWindowTokens` and `targetChunkTokens` above
+   * all, but anything that prices, prunes, pins or hides messages can move a
+   * hole. Loading repairs what readers can't use on every
    * open, this one included, and persists the repair: it keeps one of a
    * summary's duplicate copies, rebuilds sources and ranges it can recover,
    * drops summaries that are empty, whose sources or range it can't recover,

@@ -14,11 +14,13 @@
  * --target-chunk-tokens), or the audit can name a hole that the resident's
  * start doesn't find, or miss one it does. The text output prints the values
  * it used. The resident's other settings aren't read, and any that prices,
- * prunes or pins messages can make the answers differ all the same
- * (attachmentsIgnoreSize, toolResultMaxLastN, and foldingStrategy where a pin
- * has a level or cap, for example). For its exact settings, open a copy with
- * its own strategy, `auditOnly: true` and `topologyPolicy: 'report'`, and
- * read getTopologyViolations(). Once a host presents rows, a start first lets
+ * prunes, pins or hides messages can make the answers differ all the same
+ * (attachmentsIgnoreSize, toolResultMaxLastN, a viewFilter, and
+ * foldingStrategy where a pin has a level or cap, for example). For its exact
+ * settings, open a copy with its own strategy and ContextManager.open
+ * options, `auditOnly: true` and `topologyPolicy: 'report'`, and read
+ * getTopologyViolations(). The answer is for the store as it stands: a start
+ * after more messages can chunk ones the recent window still holds now. Once a host presents rows, a start first lets
  * go of what covers rows that left the window and, under topologyPolicy
  * 'reject', drops the summaries still crossed and those above them, and
  * refuses the store only for what is crossed after that. The audit names them

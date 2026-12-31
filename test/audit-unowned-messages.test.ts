@@ -12,7 +12,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { JsStore } from '@animalabs/chronicle';
 
-import { AutobiographicalStrategy, ContextManager, StoreTopologyError } from '../src/index.js';
+import { AutobiographicalStrategy, ContextManager, KnowledgeStrategy, StoreTopologyError } from '../src/index.js';
 import type { AutobiographicalConfig, SummaryEntry } from '../src/types/strategy.js';
 
 const NS = 'agents/agent';
@@ -178,6 +178,33 @@ describe('an audit-only manager that switches branches', () => {
       } finally { fresh.close(); switched.close(); }
     });
   }
+
+  it('finds with KnowledgeStrategy, which places its windows by the chunks it had, the hole a start finds', async () => {
+    const config = { ...CONFIG, headWindowTokens: 0, recentWindowTokens: 900, targetChunkTokens: 300, topologyPolicy: 'report' as const };
+    const open = async (at: string, auditOnly: boolean) => {
+      const strategy = new KnowledgeStrategy({ ...config, auditOnly });
+      return { strategy, manager: await ContextManager.open({ path: at, namespace: NS, strategy, membrane: MEMBRANE }) };
+    };
+    const path = join(dir, 'knowledge');
+    await seed(path, 24, HOLED);
+    const start = await open(copyOf(path), false);
+    const holes = start.strategy.getTopologyViolations().map((v) => `${v.id}: ${v.holes}`);
+    start.manager.close();
+    assert.deepEqual(holes, ['L2-x: 5'], 'premise: what a start finds');
+
+    const store = JsStore.open({ path });
+    const main = store.currentBranch().name;
+    store.createBranch('other');
+    store.switchBranch('other');
+    store.setStateJson(`${NS}/autobio:calibration`, { multiplier: 1.6, pricing: AutobiographicalStrategy.CALIBRATION_PRICING_EPOCH });
+    store.close();
+    const { strategy, manager } = await open(path, true);
+    try {
+      await manager.compile({ maxTokens: 100_000, reserveForResponse: 5 });
+      await manager.switchBranch(main);
+      assert.deepEqual(strategy.getTopologyViolations().map((v) => `${v.id}: ${v.holes}`), holes);
+    } finally { manager.close(); }
+  });
 });
 
 describe('the topology scripts on messages no record owns', () => {
@@ -241,7 +268,7 @@ describe('the topology scripts on messages no record owns', () => {
       assert.equal(applied.status, 2, applied.stderr);
       assert.match(applied.stderr, /VERIFICATION FAILED: store topology rejected: .*L2 L2-x /);
       assert.doesNotMatch(applied.stderr, /VERIFIED/);
-      assert.match(applied.stderr, /Keep the resident stopped: its start would refuse the store or, once a host presents rows, drop the summaries named here/);
+      assert.match(applied.stderr, /Keep the resident stopped, and run no drain yet: its start, or a drain, would refuse the store or, once a host presents rows, drop the summaries named here/);
       const kept = (at: string): string[] => { const store = JsStore.open({ path: at }); try { return (store.getStateJson(SUMMARIES) as SummaryEntry[]).map((s) => s.id); } finally { store.close(); } };
       const started = copyOf(path);
       const start = ContextManager.open({ path: started, namespace: NS, strategy: new AutobiographicalStrategy({ ...CONFIG, ...settings }), membrane: MEMBRANE });

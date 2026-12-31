@@ -8727,20 +8727,26 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    * would cut, so that it finds the holes that start finds, then rebuilds
    * without them. The cut is priced at a multiplier of 1, as a start's is
    * before its first compile: on a branch switch the store still has the one
-   * the last branch learned.
+   * the last branch learned. Each rebuild starts from no chunks, as a load's
+   * does: KnowledgeStrategy places its windows by the chunks it had.
    */
   private auditAsStart(messages: ReadonlyArray<{ id: MessageId }>, store: MessageStoreView): void {
+    const rebuild = (): void => {
+      this.resetChunks();
+      this._ownedIdsCache = null;
+      this.rebuildChunks(store);
+    };
     const applied = store.getTokenCalibration?.();
     this.cutForAudit = true;
     try {
       if (applied !== undefined) store.setTokenCalibration?.(1);
-      this.rebuildChunks(store);
+      rebuild();
       this.assertStoreTopology(messages);
     } finally {
       this.cutForAudit = false;
       if (applied !== undefined) store.setTokenCalibration?.(applied);
     }
-    this.rebuildChunks(store);
+    rebuild();
   }
 
   /** Load-time gate: audit, then throw (reject) or record + shout (report). */

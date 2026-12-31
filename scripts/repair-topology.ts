@@ -92,7 +92,9 @@
  * 'report'` and `autoTickOnNewMessage: false` (not `auditOnly`), and close
  * it: that records the messages and drops no summary for being crossed,
  * though it still lets go of what covers rows out of the window. Then run the
- * repair on the copy again.
+ * repair on the copy again. It keeps a named summary that still has two
+ * adjacent sources without the hole, and dissolves one that doesn't: a dry
+ * run shows which.
  * Exit 0 = nothing crossed is left among the messages chunk records and L1s
  * own, or a dry run's plan leaves nothing crossed there (nothing to do, a dry
  * run, or applied and verified). Only an applied repair is checked against
@@ -298,7 +300,7 @@ try {
   // The plan left nothing crossed among the messages it counts, so the holes are most likely messages no chunk owns.
   if (error instanceof StoreTopologyError) {
     console.error('  The repair is written. What the check still finds is most likely messages no chunk owns yet, which the plan can\'t see: run again now, it finds nothing to do. ' +
-      'Check that the chunking settings above are the resident\'s. Keep the resident stopped: its start would refuse the store or, once a host presents rows, drop the summaries named here. ' +
+      'Check that the chunking settings above are the resident\'s. Keep the resident stopped, and run no drain yet: its start, or a drain, would refuse the store or, once a host presents rows, drop the summaries named here. ' +
       'The header of scripts/repair-topology.ts says how to record those messages on a copy without that, and repair it again.');
   }
   process.exit(2);
