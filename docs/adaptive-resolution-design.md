@@ -281,7 +281,7 @@ Properties:
 - **Even distribution across levels in steady state.** With enough budget pressure, the picker spreads the fold depth roughly evenly: more recent regions at lower levels, older regions at higher levels, with no sudden cliffs.
 - **Oldest-first behavior preserved *within* a level**, so the narrative property "memory fades chronologically" still holds, except where an older chunk has no summary above it: it is passed over and stays shallower than the younger chunks raised past it.
 - **Cache cost: bounded re-raises.** Each raise lifts a chunk to a higher level, through its group's next summary up, so within one walk of the solver a chunk is raised at most once for each level above it. The bound is per walk, not across retries or compiles, where raises are typically many turns apart.
-- **A fold is undone only to avoid a refusal.** A summary whose messages were mostly pinned after it was folded stands for the few left, and can cost more than they do. So once a compile would be refused, after every other retry of the select, and the solver has found that a plan would fit without such folds, it is selected a last time with a solver that may undo the folds that cost more than what they replace, down to a lower summary or to raw, always for all the unpinned chunks a summary renders. That can leave older messages raw while younger ones fold. The solver looks for an early plan of its solve that gets within the soft target this way, or, where the target is out of reach, for one as small as they get; with partly folded groups it can skip an earlier one. A summary a locked chunk renders stays. The result must still pass every check a compile does, the tool-result stubs under a request limit among them. It is sent but not saved: the next compile plans from the levels the refusal left, so a later compile that works without this one still works, and one that would be refused too tries again. Like any presentation by another solver, it does end a persisted kv-unified receipt. A compile that binds thinking (`thinkingBinding.binds`) gets no such try: its refusal stands. `oldest-first` does the same.
+- **A fold is undone only to avoid a refusal.** A summary whose messages were mostly pinned after it was folded stands for the few left, and can cost more than they do. So once a compile would be refused, after every other retry of the select, and the solver has found that a plan would fit without such folds, it is selected a last time with a solver that may undo the folds that cost more than what they replace, down to a lower summary or to raw, always for all the unpinned chunks a summary renders. That can leave older messages raw while younger ones fold. The solver looks for an early plan of its solve that gets within the soft target this way, or, where the target is out of reach, for one as small as they get; with partly folded groups it can skip an earlier one. A summary a locked chunk renders stays. The result must still pass every check a compile does, the tool-result stubs under a request limit among them. It is sent but not saved: the next compile plans from the levels the refusal left, so a later compile under a greedy solver that works without this one still works, and one that would be refused too tries again. Like any presentation by another solver, it does end a persisted kv-unified receipt, so a switch back to that solver can choose another layout. A compile that binds thinking (`thinkingBinding.binds`) gets no such try: its refusal stands. `oldest-first` does the same.
 
 ### 3.8 Group-fold semantics
 
@@ -497,7 +497,8 @@ Given:
    budget, capped by the remaining request allowance when a limit is set
    (§13.2) — throw OverBudgetError from this attempt, dry or live. For an
    eligible refusal, a provisional multiplier above 1 can be dropped and
-   selection retried at 1. previewContext reports the final outcome (including
+   selection retried at 1, and a greedy solver's refusal can get a last try,
+   sent but not committed (§3.7). previewContext reports the final outcome (including
    entries and stats on a fitting render: true preview). A final budget
    refusal reports fits: false without entries or stats; other errors that
    escape final selection propagate.
@@ -534,9 +535,9 @@ The fallback flag identifies which plan was used, not why it was refused.
 they started the solve at. It replaced the op walk's `iterations` in
 `PlanVsActual` and the preview surfaces when the walk was retired (see §3.5
 history note). Those surfaces now report instead the changes step 5 stages,
-which are the saved levels a compile commits. They leave out locked chunks,
-which keep their saved level even while a pin renders them at another
-(#195).
+which are the saved levels a compile commits, or in a last try (§3.7) only
+sends. They leave out locked chunks, which keep their saved level even while
+a pin renders them at another (#195).
 
 Token counting: each chunk's `rawTokens` is computed at picker-input
 construction time (delegated to `MessageStoreView.estimateTokens`); each

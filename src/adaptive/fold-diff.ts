@@ -50,7 +50,7 @@ export interface FoldDiffRun {
   lastChunkId: ChunkId;
 }
 
-/** Where a request's entries first differ from the previous request's, in their tokens. */
+/** Where a request's entries first differ from those of the last request saved, in their tokens. */
 export interface RequestDivergence {
   /** Tokens before the first entry that differs. */
   offset: number;
@@ -91,17 +91,17 @@ export interface FoldDiff {
   runsTotal: number;
   /**
    * Tokens of this request's entries before the first one whose bytes differ
-   * from the previous request's entry at the same position, or that has none
-   * there (the first appended one). A cached prefix can reach past the system
-   * prompt and tools and this far into the entries, no further. It counts
-   * every entry when this request's entries are the previous request's or a
-   * prefix of them. `null` when there's no earlier compile to compare with:
-   * the strategy's first since the process started.
+   * from the entry at the same position in the last request saved, or that has
+   * none there (the first appended one). Where that request was also the last
+   * one sent, a cached prefix can reach past the system prompt and tools and
+   * this far into the entries, no further. It counts every entry when this
+   * request's entries are the saved request's or a prefix of them. `null` when
+   * the strategy has saved none since the process started.
    */
   divergenceOffset: number | null;
-  /** Tokens of the entries from `divergenceOffset` to the end, which no
-   *  cached prefix covers: 0 when this request's entries are the previous
-   *  request's or a prefix of them, `null` with `divergenceOffset`. */
+  /** Tokens of the entries from `divergenceOffset` to the end: 0 when this
+   *  request's entries are the saved request's or a prefix of them, `null`
+   *  with `divergenceOffset`. */
   suffixTokens: number | null;
 }
 
