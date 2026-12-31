@@ -295,7 +295,7 @@ export class KnowledgeStrategy extends AutobiographicalStrategy {
     );
   }
 
-  /** A merge retried after a refusal takes this instruction, not the one above. */
+  /** A merge retry that shows the sources themselves takes this instruction, not the one above. */
   protected getSourceMergeInstruction(
     targetLevel: SummaryLevel,
     sources: SummaryEntry[],

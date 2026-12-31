@@ -5,6 +5,7 @@ import { compressionInstruction } from '../src/compression-instructions.js';
 import type { CompressionInstructions, SummaryLevel, SummaryEntry } from '../src/index.js';
 import type { NormalizedRequest } from '@animalabs/membrane';
 import { KnowledgeProbe, Probe, run, custom, instruction, texts } from './compression-instructions-harness.js';
+import { Fixture, Knowledge, answer, assertCarried, assertLeftOut } from './fixtures/merge-quarantine-fixture.js';
 
 const text = (value: string) => ({ type: 'text' as const, text: value });
 
@@ -309,10 +310,11 @@ it('source-retry subclasses receive only level, sources and target tokens, inclu
   }
 });
 
+const keepLeads = 'IMPORTANT: Preserve any items marked with [LEAD] — these are unresolved questions ' +
+  'that must survive consolidation until explicitly resolved or dropped.';
+
 it('KnowledgeStrategy asks to keep [LEAD] items in a merge retried after a refusal, after the text every strategy sends', async () => {
-  const keepLeads = 'IMPORTANT: Preserve any items marked with [LEAD] — these are unresolved questions ' +
-    'that must survive consolidation until explicitly resolved or dropped.';
-  // With a limit of 2 the retry is the last attempt, which carries the summaries alone.
+  // With a limit of 2 the retry is the last attempt. This store has no earlier history to send with either.
   for (const mergeAttemptLimit of [5, 2]) {
     for (const pin of ['own', 'mixed', 'inherited'] as const) {
       for (const config of [undefined, custom]) {
@@ -321,9 +323,25 @@ it('KnowledgeStrategy asks to keep [LEAD] items in a merge retried after a refus
         const [, base] = await run('fallback', pin, config, { mergeAttemptLimit });
         const attribution = '\n\nAttribution discipline:';
         const [wording, suffix] = instruction(base!).split(attribution);
-        assert.equal(suffix !== undefined, mergeAttemptLimit === 2, 'premise: only the last attempt asks for the summaries alone');
+        assert.equal(suffix !== undefined, mergeAttemptLimit === 2, 'premise: only the last attempt adds the attribution rule');
         assert.equal(instruction(retry!), `${wording} ${keepLeads}${suffix === undefined ? '' : attribution + suffix}`);
       }
     }
   }
+});
+
+it('KnowledgeStrategy asks to keep [LEAD] items in a retry sent with earlier history and in the last one, sent without', async () => {
+  const fx = await Fixture.grown('leads-history', { mergeAttemptLimit: 3 }, Knowledge);
+  const [earlier, ...sources] = fx.inOrder(1).slice(0, 3);
+  const before = fx.sent.length;
+  fx.state.respond = () => fx.sent.length - before <= 2 ? answer('refusal') : undefined;
+  await fx.merge(2, sources);
+  await fx.ticks(2);
+  const [, withHistory, alone] = fx.sent.slice(before);
+  assertCarried(withHistory!, [earlier!, ...sources], 'the second attempt');
+  assertLeftOut(fx, alone!, [earlier!], 'the last attempt');
+  assertCarried(alone!, sources, 'the last attempt');
+  for (const retry of [withHistory!, alone!]) assert.equal(retry.text.split(keepLeads).length - 1, 1);
+  assert.equal(fx.inOrder(2).length, 1, 'the merge landed');
+  await fx.close();
 });
