@@ -741,6 +741,13 @@ export class ContextManager {
     const holds = this.compressionHolds;
     view.isCompressionHeld = (id: MessageId) => holds.has(id);
     view.hasCompressionHolds = () => holds.size > 0;
+    // By the listing, not by id: a lookup whose index couldn't be rebuilt
+    // finds nothing, live messages included.
+    view.removedOf = (ids) => {
+      const missing = new Set(ids);
+      for (const message of this.mergedMessageView().getAll()) missing.delete(message.id);
+      return missing;
+    };
     return view;
   }
 

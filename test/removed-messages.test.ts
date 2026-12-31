@@ -1,11 +1,13 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert';
+import { createHash } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import { JsStore } from '@animalabs/chronicle';
 import type { ContentBlock } from '@animalabs/membrane';
-import { ContextManager, AutobiographicalStrategy, CompressionWithdrawn, KnowledgeStrategy, PassthroughStrategy } from '../src/index.js';
+import { ContextManager, AutobiographicalStrategy, KnowledgeStrategy, PassthroughStrategy, getMintRequestPreimageBytes } from '../src/index.js';
 import type { StoredMessage, SummaryEntry } from '../src/types/index.js';
 import { FOLDING_MODES } from './_harness/folding-modes.js';
 
@@ -13,11 +15,13 @@ const MARKER = 'You will soon form a new memory';
 const text = (t: string): ContentBlock[] => [{ type: 'text', text: t }];
 const body = (i: number): ContentBlock[] => text(`M${i} ${'word '.repeat(18)}`);
 const REFUSED = { stopReason: 'refusal', content: [] };
-const EMPTY = { stopReason: 'end_turn', content: [] };
-const BLOCKED = { type: 'safety', providerErrorCode: 'cyber_policy' };
+const LINE = '[This message was deleted.]';
 const signed = (sig = 'zz-sig'): ContentBlock[] => [{ type: 'thinking', thinking: 'zz '.repeat(30), signature: sig }] as unknown as ContentBlock[];
 const call = (payload: string, id = 'u'): ContentBlock[] => [{ type: 'tool_use', id, name: 'look', input: { q: `${payload} ${'word '.repeat(18)}` } }] as unknown as ContentBlock[];
 const result = (payload: string, id = 'u'): ContentBlock[] => [{ type: 'tool_result', toolUseId: id, content: `${payload} ${'word '.repeat(18)}` }] as unknown as ContentBlock[];
+
+/** Every rung that splits a refused chunk. */
+const SPLIT = { compressionRefusalCurveFallbacks: 0, compressionSourceOnlyFallback: true, compressionSplitFallback: true };
 
 class Probe extends AutobiographicalStrategy {
   all(): SummaryEntry[] {
@@ -38,6 +42,8 @@ interface Scene {
   names(ids: readonly string[]): string;
   /** The messages request n (from 1) asks a summary of. */
   asked(n: number): string;
+  /** What request n shows of them, each block by its first word, a removed message's line as `-`; `|` parts the API's messages. */
+  shown(n: number): string;
   carries(n: number, name: string): boolean;
   /** The stored first-level summaries' sources. */
   stored(agent: Agent): string[];
@@ -72,6 +78,12 @@ async function scene(run: (s: Scene) => Promise<void>): Promise<void> {
       const request = s.requests[n - 1]!;
       return [...new Set(request.slice(request.indexOf(MARKER)).match(/\bM\d+\b/g) ?? [])].join(',').replaceAll('M', '');
     },
+    shown(n) {
+      const { messages } = JSON.parse(s.requests[n - 1]!) as { messages: Array<{ content: Array<Record<string, unknown>> }> };
+      const from = messages.map((m) => JSON.stringify(m).includes(MARKER)).lastIndexOf(true);
+      return messages.slice(from + 1, -1).map((m) => m.content.filter((b) => b.text !== '\n\n---\n\n').map((b) =>
+        (b.text === LINE ? '-' : b.type === 'text' ? String(b.text).split(' ')[0] : `${String(b.type)}:${/\bM\d+\b/.exec(JSON.stringify(b))?.[0] ?? ''}`)).join(' ')).join(' | ');
+    },
     carries: (n, name) => new RegExp(`\\b${name}\\b`).test(s.requests[n - 1]!),
     stored: (agent) => (store.getStateJson((agent.strategy as unknown as { summariesStateId: string }).summariesStateId) as SummaryEntry[])
       .filter((x) => x.level === 1).map((x) => s.names(x.sourceIds)),
@@ -79,14 +91,18 @@ async function scene(run: (s: Scene) => Promise<void>): Promise<void> {
       for (const manager of managers.splice(0)) await manager.close();
     },
   };
+  /** Requests with something on them that JSON doesn't show: a clone has no symbol keys. */
+  const marked: number[] = [];
   const membrane = {
     complete: async (request: unknown) => {
       const n = s.requests.push(JSON.stringify(request));
+      if (!isDeepStrictEqual(request, structuredClone(request))) marked.push(n);
       return (await s.onCall(n)) ?? { stopReason: 'end_turn', content: text(`MEM${n}`) };
     },
   };
   try {
     await run(s);
+    assert.deepStrictEqual(marked, [], 'no request carries the strategy\'s own marks');
   } finally {
     await s.closeAll();
     store.close();
@@ -98,18 +114,22 @@ async function scene(run: (s: Scene) => Promise<void>): Promise<void> {
 const absent = (s: Scene, name: string, from = 1): void => {
   for (let n = from; n <= s.requests.length; n++) assert.ok(!s.carries(n, name), `request ${n} carries ${name}`);
 };
-const allAsked = (s: Scene): string[] => s.requests.map((_, i) => s.asked(i + 1));
 const compiled = async ({ manager }: Agent): Promise<string> =>
   JSON.stringify(await manager.compile({ maxTokens: 1e6, reserveForResponse: 0 }));
 
+/** A summarizer's failure that says nothing of the request. */
+const OVERLOADED = { type: 'overloaded', retryable: true, httpStatus: 529 };
+const resume = (a: Agent): void => { (a.strategy as unknown as { compressionPause: unknown }).compressionPause = null; };
+const chunkId = (a: Agent): string => (a.strategy as unknown as { chunks: Array<{ recordId: string; compressed: boolean }> }).chunks.find((c) => !c.compressed)!.recordId;
+
 describe('removed messages (#321)', () => {
   for (const [name, mode] of FOLDING_MODES) {
-    it(`a message removed while its chunk waits is in no request, and the summary keeps the chunk's sources (${name})`, () => scene(async (s) => {
+    it(`a message removed while its chunk waits is a line in the request, in its place, and the chunk keeps its sources (${name})`, () => scene(async (s) => {
       const a = await s.open({ ...mode, mergeThreshold: 2 });
       s.add(a.manager, 12);
       s.onCall = (n) => { if (n === 1) a.manager.removeMessage(s.ids[5]! as never); };
       for (let i = 0; i < 6; i++) await a.manager.tick();
-      assert.deepStrictEqual(allAsked(s).slice(0, 2), ['0,1,2,3', '4,6,7']);
+      assert.deepStrictEqual([s.shown(1), s.shown(2)], ['M0 | M1 | M2 | M3', 'M4 | - | M6 | M7']);
       assert.ok(s.requests.length >= 4, 'premise: a merge ran too');
       absent(s, 'M5', 2);
       assert.deepStrictEqual(s.stored(a), ['0,1,2,3', '4,5,6,7', '8,9,10,11']);
@@ -118,25 +138,31 @@ describe('removed messages (#321)', () => {
     }));
   }
 
-  it('a message the view\'s filter hides while its chunk waits is not in the chunk\'s request', () => scene(async (s) => {
-    const viewFilter = (m: StoredMessage): boolean => !m.content.some((b) => b.type === 'text' && b.text.startsWith('HIDE'));
-    const a = await s.open({}, { viewFilter });
-    s.add(a.manager, 4);
-    a.manager.editMessage(s.ids[1]! as never, text(`HIDE M1 ${'word '.repeat(18)}`));
+  it('one line stands for all a message said, and none for a message that sent nothing', () => scene(async (s) => {
+    const a = await s.open({ targetChunkTokens: 100 });
+    const image = { type: 'image', source: { type: 'base64', mediaType: 'image/png', data: 'M3data' } } as unknown as ContentBlock;
+    s.addAll(a.manager, [[...body(0), ...body(0)], signed(), body(2), [image, ...body(3)]], ['user', 'assistant', 'user', 'assistant']);
+    a.manager.removeMessages(s.ids[0]! as never, s.ids[3]! as never);
     await a.manager.tick();
-    assert.deepStrictEqual(allAsked(s), ['0,2,3']);
-    absent(s, 'HIDE');
-    absent(s, 'M1');
+    assert.strictEqual(s.shown(1), '- - | -');
+    for (const gone of ['M0', 'zz', 'M2', 'M3', 'M3data']) absent(s, gone);
   }));
 
-  it('what is left of a chunk is asked about, however short; a chunk too short from the start gets its note, as before', () => scene(async (s) => {
+  it('a chunk whose every message was removed is asked about as before, in lines, and the next one is compressed', () => scene(async (s) => {
+    const a = await s.open();
+    s.add(a.manager, 8);
+    a.manager.removeMessages(s.ids[0]! as never, s.ids[3]! as never);
+    for (let i = 0; i < 2; i++) await a.manager.tick();
+    assert.deepStrictEqual([s.shown(1), s.shown(2)], ['- | - | - | -', 'M4 | M5 | M6 | M7']);
+    assert.deepStrictEqual(s.stored(a), ['0,1,2,3', '4,5,6,7']);
+  }));
+
+  it('whether a chunk is too short to ask about goes by the chunk, not by what is left of it', () => scene(async (s) => {
     const a = await s.open({ minChunkCharsForLLM: 300 });
     s.add(a.manager, 4);
     a.manager.removeMessages(s.ids[1]! as never, s.ids[3]! as never);
     await a.manager.tick();
-    assert.deepStrictEqual(allAsked(s), ['0']);
-    absent(s, 'M1');
-    assert.deepStrictEqual(a.strategy.all().map((x) => x.content), ['MEM1']);
+    assert.strictEqual(s.shown(1), 'M0 | - | - | -');
     const b = await s.open({ minChunkCharsForLLM: 500 }, { namespace: 'other' });
     s.add(b.manager, 4);
     b.manager.removeMessage(s.ids[5]! as never);
@@ -145,424 +171,199 @@ describe('removed messages (#321)', () => {
     assert.match(b.strategy.all()[0]!.content, /^\(A quiet stretch: 4 messages/);
   }));
 
-  for (const [name, contents] of [
-    ['', [body(0), body(1), body(2), body(3)]],
-    [', a tool call and its result among them', [body(0), body(1), call('M2'), result('M3')]],
-  ] as const) {
-    it(`a chunk with no message left gets the quiet-stretch note without a call, and the next chunk is compressed${name}`, () => scene(async (s) => {
+  describe('a removed message with a tool block', () => {
+    it('keeps the block and its place; only the text beside it is a line', () => scene(async (s) => {
       const a = await s.open();
-      s.addAll(a.manager, [...contents]);
-      s.add(a.manager, 4);
-      a.manager.removeMessages(s.ids[0]! as never, s.ids[3]! as never);
-      const [chunk] = (a.strategy as unknown as { chunks: Array<{ recordId: string }> }).chunks;
-      await assert.rejects(a.manager.exportMemoryRequest({ chunkRecordId: chunk!.recordId }), /is a quiet stretch/);
+      s.addAll(a.manager, [body(0), [...body(1), ...call('M1')], [...result('M2'), ...body(2)], body(3)]);
+      a.manager.removeMessages(s.ids[1]! as never, s.ids[2]! as never);
       await a.manager.tick();
-      await a.manager.tick();
-      assert.deepStrictEqual(allAsked(s), ['4,5,6,7']);
-      for (const gone of ['M0', 'M1', 'M2', 'M3']) absent(s, gone);
-      assert.match(a.strategy.all()[0]!.content, /^\(A quiet stretch: 4 messages/);
-      assert.deepStrictEqual(s.stored(a), ['0,1,2,3', '4,5,6,7']);
-      assert.strictEqual(a.strategy.getCompressionDebt().pendingChunks, 0);
+      assert.strictEqual(s.shown(1), 'M0 | - tool_use:M1 | tool_result:M2 - | M3');
     }));
-  }
 
-  it('the summary of a chunk whose one lived message was removed is asked for and stamped as witnessed', () => scene(async (s) => {
-    const a = await s.open({ witnessedBeforeSequence: 0, identityReminder: 'LIVED', witnessedIdentityReminder: 'INHERITED' });
-    s.add(a.manager, 4);
-    (a.strategy as unknown as { config: { witnessedBeforeSequence: number } }).config.witnessedBeforeSequence =
-      Number(a.manager.getMessage(s.ids[3]! as never)!.sequence);
-    a.manager.removeMessage(s.ids[3]! as never);
-    await a.manager.tick();
-    assert.ok(s.requests[0]!.includes('INHERITED') && !s.requests[0]!.includes('LIVED'));
-    assert.strictEqual(a.strategy.all()[0]!.witnessed, true);
-  }));
+    it('two calls and their two results stay in one piece of a split, wherever a message was removed', () => scene(async (s) => {
+      const a = await s.open({ ...SPLIT, minChunkCharsForLLM: 200, targetChunkTokens: 120 });
+      s.addAll(a.manager, [body(0), body(1), body(2), call('M3', 'a'), call('M4', 'b'), [...result('M5', 'a'), ...result('M6', 'b')]],
+        ['user', 'assistant', 'user', 'assistant', 'assistant', 'user']);
+      a.manager.removeMessage(s.ids[0]! as never);
+      s.onCall = (n) => (n <= 2 ? REFUSED : undefined);
+      await a.manager.tick();
+      assert.deepStrictEqual([s.shown(3), s.shown(4)], ['- | M1 | M2', 'tool_use:M3 tool_use:M4 | tool_result:M5 tool_result:M6']);
+    }));
+  });
 
-  it('the pieces of a split chunk leave the message out, and their ranges count the summary\'s sources', () => scene(async (s) => {
-    const a = await s.open({ compressionRefusalCurveFallbacks: 0, compressionSourceOnlyFallback: true, compressionSplitFallback: true });
+  it('a split cuts where it would have, and its parts count the chunk\'s messages', () => scene(async (s) => {
+    const a = await s.open(SPLIT);
     s.add(a.manager, 4);
     a.manager.removeMessage(s.ids[1]! as never);
-    s.onCall = (n) => (s.asked(n).split(',').length > 1 ? REFUSED : undefined);
+    s.onCall = (n) => (n <= 3 ? REFUSED : undefined);
     await a.manager.tick();
-    absent(s, 'M1');
-    const [entry] = a.strategy.all();
-    const { parts } = entry!.stitched as { parts: Array<{ range: [number, number] }> };
-    assert.deepStrictEqual(parts.map(({ range }) => s.names([entry!.sourceIds[range[0]]!, entry!.sourceIds[range[1]]!])), ['0,0', '2,2', '3,3']);
+    assert.deepStrictEqual(s.requests.map((_, i) => s.shown(i + 1)), ['M0 | - | M2 | M3', 'M0 | - | M2 | M3', 'M0 | -', 'M0', '-', 'M2 | M3']);
+    const { parts } = a.strategy.all()[0]!.stitched as { parts: Array<{ range: [number, number] }> };
+    assert.deepStrictEqual(parts.map((p) => p.range), [[0, 0], [1, 1], [2, 3]]);
   }));
 
-  it('a merge and a transition summary leave out what was removed before them, as before', () => scene(async (s) => {
-    const a = await s.open({ mergeThreshold: 2 });
-    s.add(a.manager, 8);
-    s.onCall = (n) => { if (n === 2) a.manager.removeMessage(s.ids[1]! as never); };
-    for (let i = 0; i < 3; i++) await a.manager.tick();
-    assert.strictEqual(s.requests.length, 3, 'premise: the merge ran');
-    assert.ok(s.carries(3, 'M2') && !s.carries(3, 'M1'), 'the merge carries M1');
-    const b = await s.open({ headWindowTokens: 1_000_000 }, { namespace: 'other' });
-    s.add(b.manager, 2);
-    b.manager.removeMessage(s.ids[8]! as never);
-    await b.manager.resetHeadWindow();
-    assert.ok(s.carries(4, 'M9') && !s.carries(4, 'M8'), 'the transition carries M8');
-  }));
-
-  describe('a message with a tool call or result is sent as before, removed or not', () => {
-    it('a call and its result stay together when one of them is removed, and a removed text beside them is left out', () => scene(async (s) => {
-      const a = await s.open();
-      s.addAll(a.manager, [body(0), call('M1'), result('M2'), body(3)]);
-      a.manager.removeMessages(s.ids[0]! as never, s.ids[1]! as never);
-      await a.manager.tick();
-      assert.deepStrictEqual(allAsked(s), ['1,2,3']);
-      absent(s, 'M0');
-    }));
-
-    for (const [lost, name] of [[[1, 2], 'the first result and the second call'], [[2], 'the second call']] as const) {
-      it(`two calls with one id each keep their own result with ${name} removed`, () => scene(async (s) => {
-        const a = await s.open();
-        s.addAll(a.manager, [call('M0'), result('M1'), call('M2'), result('M3')], ['assistant', 'user', 'assistant', 'user']);
-        for (const i of lost) a.manager.removeMessage(s.ids[i]! as never);
-        await a.manager.tick();
-        const { messages } = JSON.parse(s.requests[0]!) as { messages: Array<{ content: ContentBlock[] }> };
-        const blocks = messages.flatMap((m) => m.content).filter((b) => b.type !== 'text');
-        assert.deepStrictEqual(blocks.map((b) => `${b.type} ${/\bM\d\b/.exec(JSON.stringify(b))![0]}`), ['tool_use M0', 'tool_result M1', 'tool_use M2', 'tool_result M3']);
-      }));
-    }
-
-    for (const minChunkCharsForLLM of [0, 200]) {
-      it(`a result whose call is pinned in the history before the chunk is asked about with it (minimum length ${minChunkCharsForLLM})`, () => scene(async (s) => {
-        const a = await s.open({ minChunkCharsForLLM });
-        s.addAll(a.manager, [call('M0 FINDME')], ['assistant']);
-        a.manager.pinRange(s.ids[0]! as never, s.ids[0]! as never);
-        s.addAll(a.manager, [result('M1 RESULT'), body(2), signed('zz-1'), signed('zz-2')], ['user', 'user', 'assistant', 'assistant']);
-        const [chunk] = (a.strategy as unknown as { chunks: Array<{ recordId: string; messages: Array<{ id: string }> }> }).chunks;
-        assert.strictEqual(s.names(chunk!.messages.map((m) => m.id)), '1,2,3,4', 'premise: the call is in front of the chunk');
-        a.manager.removeMessage(s.ids[2]! as never);
-        const { request } = await a.manager.exportMemoryRequest({ chunkRecordId: chunk!.recordId });
-        await a.manager.tick();
-        for (const sent of [JSON.stringify(request), s.requests[0]!]) assert.ok(sent.includes('FINDME') && sent.includes('RESULT') && !/\bM2\b/.test(sent));
-        assert.deepStrictEqual(a.strategy.all().map((x) => x.content), ['MEM1']);
-      }));
-    }
-
-    it('the pieces of a split chunk keep the pair, so no summary is made of a piece that shows nothing', () => scene(async (s) => {
-      const a = await s.open({
-        minChunkCharsForLLM: 200, compressionRefusalCurveFallbacks: 0, compressionSourceOnlyFallback: true,
-        compressionSplitFallback: true, compressionSplitPlaceholder: true,
-      });
-      s.addAll(a.manager, [body(0), body(1), call('M2'), result('M3')]);
-      a.manager.removeMessage(s.ids[2]! as never);
-      s.onCall = (n) => (s.asked(n) === '' ? { stopReason: 'end_turn', content: text('REMEMBERED') } : REFUSED);
-      for (let i = 0; i < 3; i++) await a.manager.tick();
-      assert.ok(allAsked(s).includes('2,3'), 'premise: the pair was asked about as a piece');
-      assert.ok(!allAsked(s).includes(''), 'a request shows nothing');
-      assert.deepStrictEqual(a.strategy.all(), []);
-    }));
-  });
-
-  // A turn is one go at compressing a chunk, with every request it makes.
-  describe('each turn of a chunk looks at what is left', () => {
-    const NOT_NOW = { type: 'rate_limit', retryable: true, providerAdmission: 'deferred', retryAfterMs: 0 };
-
-    it('a message removed during a turn is in its later requests, as before; one removed before it stays out', () => scene(async (s) => {
-      const a = await s.open();
+  describe('what the strategy decides, it decides as if nothing had been removed', () => {
+    it('a refused chunk isn\'t asked about again, and takes no turn from the next one', () => scene(async (s) => {
+      const a = await s.open({ compressionRefusalCurveFallbacks: 0, minChunkCharsForLLM: 200 });
       s.add(a.manager, 4);
-      a.manager.removeMessage(s.ids[0]! as never);
-      s.onCall = (n) => { if (n === 1) { a.manager.removeMessage(s.ids[1]! as never); return EMPTY; } };
-      await a.manager.tick();
-      assert.deepStrictEqual(allAsked(s), ['1,2,3', '1,2,3']);
-      absent(s, 'M0');
-      assert.deepStrictEqual(s.stored(a), ['0,1,2,3']);
-    }));
-
-    for (const [name, error] of [
-      ['the provider failed', { type: 'overloaded', retryable: true, httpStatus: 529 }],
-      ['the caller\'s admission held the request back', NOT_NOW],
-    ] as const) {
-      it(`a message removed after ${name} is not in the next turn`, () => scene(async (s) => {
-        const a = await s.open();
-        s.add(a.manager, 4);
-        s.onCall = (n) => { if (n === 1) throw Object.assign(new Error('not now'), error); };
-        await assert.rejects(a.manager.tick(), /not now/);
-        a.manager.removeMessage(s.ids[1]! as never);
-        (a.strategy as unknown as { compressionPause: unknown }).compressionPause = null;
-        await a.manager.tick();
-        assert.deepStrictEqual(allAsked(s), ['0,1,2,3', '0,2,3']);
-        absent(s, 'M1', 2);
-      }));
-    }
-
-    it('the run on the fallback model after a policy block leaves out what the turn left out, and doesn\'t look again', () => scene(async (s) => {
-      const a = await s.open({ compressionFallbackModel: 'other' });
-      s.add(a.manager, 4);
-      a.manager.removeMessage(s.ids[0]! as never);
-      s.onCall = (n) => {
-        if (n !== 1) return;
-        a.manager.removeMessage(s.ids[1]! as never);
-        throw Object.assign(new Error('blocked'), BLOCKED);
-      };
-      await a.manager.tick();
-      assert.deepStrictEqual(allAsked(s), ['1,2,3', '1,2,3']);
-      assert.ok(s.requests[1]!.includes('"model":"other"'));
-      absent(s, 'M0');
-    }));
-
-    const IMPORTANT = text(`IMPORTANT ${'changed '.repeat(60)}`);
-    it('a hold placed and messages removed before a policy block: the chunk waits, and is asked about once released', () => scene(async (s) => {
-      const a = await s.open({ minChunkCharsForLLM: 200, compressionFallbackModel: 'other' });
-      s.add(a.manager, 4);
-      s.onCall = (n) => {
-        if (n !== 1) return;
-        a.manager.holdCompression([s.ids[1]! as never]);
-        a.manager.removeMessages(s.ids[2]! as never, s.ids[3]! as never);
-        throw Object.assign(new Error('blocked'), BLOCKED);
-      };
-      await a.manager.tick();
-      assert.deepStrictEqual(a.strategy.all(), [], 'nothing is written while the hold stands');
-      a.manager.editMessage(s.ids[1]! as never, IMPORTANT);
-      a.manager.releaseCompression([s.ids[1]! as never]);
-      await a.manager.tick();
-      assert.ok(s.requests.at(-1)!.includes('IMPORTANT'), 'the edited message is asked about');
-      absent(s, 'M2', s.requests.length);
-      assert.strictEqual(a.strategy.all().length, 1);
-    }));
-
-    it('a row edited and presented again before a policy block is not covered by a note over its old place', () => scene(async (s) => {
-      const config = { minChunkCharsForLLM: 300, compressionFallbackModel: 'other' };
-      const a = await s.open(config);
-      s.add(a.manager, 4);
-      s.onCall = (n) => {
-        if (n !== 1) return;
-        a.manager.removeMessage(s.ids[1]! as never);
-        a.manager.presentRows([s.ids[0]!, s.ids[2]!, s.ids[3]!] as never);
-        a.manager.retractRows([s.ids[3]!] as never);
-        a.manager.editMessage(s.ids[3]! as never, IMPORTANT);
-        a.manager.presentRows([s.ids[3]!] as never);
-        throw Object.assign(new Error('blocked'), BLOCKED);
-      };
-      for (let i = 0; i < 2; i++) await a.manager.tick();
-      assert.deepStrictEqual(s.stored(a), ['0,2']);
-      assert.ok((await compiled(a)).includes('IMPORTANT'));
-      await s.closeAll();
-      assert.ok((await compiled(await s.open(config))).includes('IMPORTANT'), 'after a reopen too');
-    }));
-
-    for (const [name, config, last] of [
-      ['', {}, []],
-      // Its request shows what is left too, so each change is a new kind of request to the quarantine's cap.
-      [' (with the source-only fallback)', { compressionSourceOnlyFallback: true }, ['0', '0']],
-    ] as const) {
-      it(`a refused chunk is asked about one more round for each change of what is left, not one a tick${name}`, () => scene(async (s) => {
-        const a = await s.open({ compressionRefusalCurveFallbacks: 0, ...config });
-        s.add(a.manager, 4);
-        s.onCall = () => REFUSED;
-        /** Three ticks with the chunk in the queue. */
-        const round = async (): Promise<string[]> => {
-          const before = s.requests.length;
-          for (let i = 0; i < 3; i++) {
-            (a.strategy as unknown as { compressionQueue: number[] }).compressionQueue = [0];
-            await a.manager.tick();
-          }
-          return allAsked(s).slice(before);
-        };
-        const calls = last.length || 1;
-        assert.deepStrictEqual([await round(), await round()], [Array(calls).fill('0,1,2,3'), []], 'nothing lost: one round');
-        a.manager.removeMessage(s.ids[1]! as never);
-        assert.deepStrictEqual([await round(), await round()], [Array(calls).fill('0,2,3'), []]);
-        absent(s, 'M1', calls + 1);
-        a.manager.removeMessage(s.ids[2]! as never);
-        assert.deepStrictEqual([await round(), await round()], [Array(calls).fill('0,3'), []]);
-        a.manager.removeMessage(s.ids[3]! as never);
-        assert.deepStrictEqual([await round(), await round()], [last, []], 'three refused shapes of one kind hold the chunk, as before');
-      }));
-    }
-
-    it('a call withdrawn after the branch moved changes nothing on the other branch', async () => {
-      for (const error of [new CompressionWithdrawn(), Object.assign(new Error('not now'), NOT_NOW)]) {
-        for (const loses of [false, true]) await scene(async (s) => {
-          const a = await s.open({ compressionRefusalCurveFallbacks: 0 });
-          s.add(a.manager, 4);
-          let withdraw!: (error: Error) => void;
-          const held = new Promise((_, reject) => { withdraw = reject; });
-          s.onCall = (n) => (n === 1 ? held : REFUSED);
-          const old = a.manager.tick().catch(() => undefined);
-          while (s.requests.length === 0) await new Promise((resolve) => setImmediate(resolve));
-          await a.manager.fork('other');
-          await a.manager.tick();
-          s.add(a.manager, 1);
-          if (loses) a.manager.removeMessage(s.ids[1]! as never);
-          withdraw(error);
-          await old;
-          for (let i = 0; i < 4; i++) await a.manager.tick();
-          // Main's two requests, and with a message lost the one more that costs.
-          assert.deepStrictEqual(allAsked(s), ['0,1,2,3', '0,1,2,3', ...(loses ? ['0,2,3'] : [])]);
-          if (loses) absent(s, 'M1', 3);
-        });
-      }
-    });
-
-    it('a request answered after the branch moved decides nothing on the other branch', () => scene(async (s) => {
-      const a = await s.open();
-      s.add(a.manager, 4);
-      const start = a.manager.currentBranch().name;
-      await a.manager.fork('other');
-      s.onCall = async (n) => { if (n === 1) { await a.manager.switchBranch(start); return REFUSED; } };
-      await a.manager.tick();
-      a.manager.removeMessage(s.ids[1]! as never);
-      await a.manager.tick();
-      assert.deepStrictEqual(allAsked(s), ['0,1,2,3', '0,2,3']);
-      absent(s, 'M1', 2);
-    }));
-
-    it('a chunk cut again over the same messages, one edited since, leaves out what is gone', () => scene(async (s) => {
-      const a = await s.open({ compressionRefusalCurveFallbacks: 0 });
-      s.add(a.manager, 4);
-      a.manager.presentRows(s.ids as never);
-      const b = await s.open({}, { strategy: PassthroughStrategy, namespace: 'other' });
       s.onCall = (n) => (n === 1 ? REFUSED : undefined);
       await a.manager.tick();
-      a.manager.retractRows(s.ids as never);
-      a.manager.editMessage(s.ids[1]! as never, body(99));
-      a.manager.presentRows(s.ids as never);
-      b.manager.removeMessage(s.ids[1]! as never);
-      await a.manager.tick();
-      assert.deepStrictEqual(allAsked(s), ['0,1,2,3', '0,2,3']);
-      absent(s, 'M1', 2);
-      absent(s, 'M99');
-    }));
-
-    describe('after a recorded rejection of a request\'s reasoning', () => {
-      /** The second chunk's request was rejected for the first summary's reasoning, and the store is open again. */
-      const resumed = (run: (s: Scene, a: Agent) => Promise<void>) => scene(async (s) => {
-        const first = await s.open();
-        s.add(first.manager, 8);
-        s.onCall = (n) => {
-          if (n === 1) return { stopReason: 'end_turn', content: [{ type: 'thinking', thinking: 'zz carried', signature: 'zz-sig' }, ...text('MEM1')], usage: { inputTokens: 80, outputTokens: 20 } };
-          if (n === 2) throw Object.assign(new Error('400: thinking blocks cannot be modified'), { type: 'invalid_request', retryable: false, httpStatus: 400 });
-          if (n === 3) throw new CompressionWithdrawn();
-        };
-        await first.manager.tick();
-        await first.manager.tick().catch(() => undefined);
-        assert.deepStrictEqual(allAsked(s), ['0,1,2,3', '4,5,6,7', '4,5,6,7'], 'premise: rejected, then withdrawn');
-        await s.closeAll();
-        await run(s, await s.open());
-      });
-      const chunkOf = (a: Agent): string => (a.strategy as unknown as { chunks: Array<{ recordId: string; compressed: boolean }> }).chunks.find((c) => !c.compressed)!.recordId;
-
-      it('an export decides nothing for the next tick, and its text is refused once a message left', () => resumed(async (s, a) => {
-        const { item, request } = await a.manager.exportMemoryRequest({ chunkRecordId: chunkOf(a) });
-        assert.ok(/\bM5\b/.test(JSON.stringify(request)) && !JSON.stringify(request).includes('zz carried'), 'premise: the stripped request');
-        a.manager.removeMessage(s.ids[5]! as never);
-        await assert.rejects(a.manager.importExternalMemory(item, 'verbatim M5', { by: 'human' }, { apply: true }), /export its request again/);
-        await a.manager.tick();
-        assert.strictEqual(s.asked(4), '4,6,7');
-        absent(s, 'M5', 4);
-      }));
-
-      it('a request held back decides nothing for the next tick', () => resumed(async (s, a) => {
-        s.onCall = (n) => { if (n === 4) throw new CompressionWithdrawn(); };
-        await a.manager.tick().catch(() => undefined);
-        a.manager.removeMessage(s.ids[5]! as never);
-        await a.manager.tick();
-        assert.deepStrictEqual(allAsked(s).slice(3), ['4,5,6,7', '4,6,7']);
-        absent(s, 'M5', 5);
-      }));
-    });
-
-    it('an exported request decides nothing for the next tick', () => scene(async (s) => {
-      const a = await s.open();
       s.add(a.manager, 4);
       a.manager.removeMessage(s.ids[0]! as never);
-      const { chunks } = a.strategy as unknown as { chunks: Array<{ recordId: string }> };
-      const { item, request } = await a.manager.exportMemoryRequest({ chunkRecordId: chunks[0]!.recordId });
-      assert.strictEqual(s.names(item.sourceIds), '0,1,2,3');
-      assert.ok(!/\bM0\b/.test(JSON.stringify(request)) && /\bM1\b/.test(JSON.stringify(request)));
-      a.manager.removeMessage(s.ids[1]! as never);
+      a.manager.removeMessages(s.ids[5]! as never, s.ids[7]! as never);
       await a.manager.tick();
-      assert.deepStrictEqual(allAsked(s), ['2,3']);
-      absent(s, 'M0');
-      absent(s, 'M1');
-    }));
-  });
-
-  describe('as before the change', () => {
-    for (const [name, mode] of [FOLDING_MODES[0]!, FOLDING_MODES.at(-1)!]) {
-      it(`a row another manager presents again, edited, during the request is in no stored summary under its old text (${name})`, () => scene(async (s) => {
-        const a = await s.open({ ...mode, mergeThreshold: 2 });
-        s.add(a.manager, 8);
-        a.manager.presentRows(s.ids as never);
-        const b = await s.open({}, { strategy: PassthroughStrategy });
-        s.onCall = (n) => {
-          if (n !== 1) return;
-          b.manager.retractRows([s.ids[3]! as never]);
-          b.manager.editMessage(s.ids[3]! as never, body(99));
-          b.manager.presentRows([s.ids[3]! as never]);
-          return EMPTY;
-        };
-        for (let i = 0; i < 5; i++) await a.manager.tick();
-        assert.deepStrictEqual(s.stored(a), ['0,1,2', '4,5,6,7']);
-        assert.match(await compiled(a), /\bM99\b/);
-      }));
-    }
-
-    it('two managers whose chunks lost different messages write one summary', () => scene(async (s) => {
-      const a = await s.open();
-      const b = await s.open();
-      s.add(b.manager, 4);
-      b.manager.removeMessages(s.ids[0]! as never, s.ids[3]! as never);
-      s.add(a.manager, 4);
-      await b.manager.compile();
-      a.manager.removeMessage(s.ids[5]! as never);
-      await a.manager.tick();
-      a.manager.removeMessage(s.ids[6]! as never);
-      await b.manager.tick();
-      assert.deepStrictEqual(allAsked(s), ['4,6,7']);
-      absent(s, 'M5');
+      assert.deepStrictEqual([s.requests.length, s.shown(2)], [2, 'M4 | - | - | -']);
       assert.deepStrictEqual(s.stored(a), ['4,5,6,7']);
     }));
 
-    it('a summary whose chunk record failed to be marked is found after another removal', () => scene(async (s) => {
+    it('a ladder goes on where it was interrupted, and shows the line from then on', () => scene(async (s) => {
+      const a = await s.open({ compressionRefusalCurveFallbacks: 0, compressionSourceOnlyFallback: true });
+      s.add(a.manager, 4);
+      a.manager.removeMessage(s.ids[0]! as never);
+      s.onCall = (n) => {
+        if (n === 1) return REFUSED;
+        if (n === 2) throw Object.assign(new Error('not now'), OVERLOADED);
+      };
+      await assert.rejects(a.manager.tick(), /not now/);
+      a.manager.removeMessage(s.ids[2]! as never);
+      resume(a);
+      await a.manager.tick();
+      assert.deepStrictEqual([s.shown(1), s.shown(2), s.shown(3)], ['- | M1 | M2 | M3', '- | M1 | M2 | M3', '- | M1 | - | M3']);
+      assert.strictEqual(s.requests.length, 3, 'the refused request isn\'t sent again');
+      assert.strictEqual(a.strategy.all()[0]!.content, 'MEM3');
+    }));
+
+    it('an answer that held nothing is known by the request it was asked with', () => scene(async (s) => {
+      const a = await s.open({ compressionRefusalCurveFallbacks: 0, compressionToolProseFallback: { intoTool: 'look', fromTools: ['other'], minChars: 5 } });
+      const other = call('M1').map((b) => ({ ...b, name: 'other' })) as ContentBlock[];
+      s.addAll(a.manager, [body(0), other, result('M2'), body(3)]);
+      a.manager.removeMessage(s.ids[0]! as never);
+      s.onCall = (n) => (n === 1 ? REFUSED : { stopReason: 'end_turn', content: text('<thinking>nothing</thinking>') });
+      await a.manager.tick();
+      const [{ outcomes }] = a.manager.getStore().getStateJson('default/autobio:compression-refusal-quarantine-events') as Array<{ outcomes: Array<{ curveLabel: string; requestHash: string }> }>;
+      const kept = outcomes.find((o) => o.curveLabel === 'tool-prose-hoist')!;
+      const sent = createHash('sha256').update(s.requests[1]!).digest('hex');
+      const held = createHash('sha256').update(s.requests[1]!.replace(LINE, `M0 ${'word '.repeat(18)}`)).digest('hex');
+      assert.deepStrictEqual([kept.requestHash === held, kept.requestHash === sent], [true, false]);
+    }));
+
+    it('two managers still share one call when a message is removed between their turns', () => scene(async (s) => {
       const a = await s.open();
       s.add(a.manager, 4);
       const b = await s.open();
+      let answer!: () => void;
+      const held = new Promise<void>((resolve) => { answer = resolve; });
+      s.onCall = () => held;
+      const first = a.manager.tick();
+      while (s.requests.length === 0) await new Promise((resolve) => setImmediate(resolve));
       a.manager.removeMessage(s.ids[1]! as never);
-      const store = a.manager.getStore() as unknown as { editStateItem(id: string, ...rest: unknown[]): unknown };
-      const own = store.editStateItem;
-      store.editStateItem = function (id, ...rest) {
-        if (id.includes('chunks')) throw new Error('write failed');
-        return own.call(this, id, ...rest);
-      };
-      try {
-        await a.manager.tick().catch(() => undefined);
-      } finally {
-        store.editStateItem = own;
-      }
-      a.manager.removeMessage(s.ids[2]! as never);
-      for (let i = 0; i < 3; i++) await b.manager.tick();
-      assert.deepStrictEqual(allAsked(s), ['0,2,3']);
-      absent(s, 'M1');
-      assert.deepStrictEqual(s.stored(b), ['0,1,2,3']);
+      const second = b.manager.tick();
+      answer();
+      await Promise.all([first, second]);
+      assert.deepStrictEqual([s.requests.length, s.stored(b)], [1, ['0,1,2,3']]);
     }));
 
-    for (const window of [2, 80]) {
-      it(`a head message removed during a split's piece changes nothing about the split (window of ${window} calls)`, () => scene(async (s) => {
-        const a = await s.open({
-          headWindowTokens: 60, compressionRefusalCurveFallbacks: 0, compressionSourceOnlyFallback: true, compressionSplitFallback: true,
-          compressionSplitMaxCallsPerChunk: 2, compressionSplitMaxCallsPer10Min: window,
-        });
-        s.add(a.manager, 5);
-        s.onCall = (n) => {
-          if (n === 3) a.manager.removeMessage(s.ids[0]! as never);
-          return s.asked(n).split(',').length >= 3 ? REFUSED : undefined;
-        };
-        for (let i = 0; i < 6; i++) await a.manager.tick();
-        assert.deepStrictEqual(allAsked(s), ['1,2,3,4', '1,2,3,4', '1,2', '3,4']);
-        assert.deepStrictEqual([s.stored(a), a.strategy.getCompressionDebt().pendingChunks], [['1,2,3,4'], 0]);
+    it('a text written for an exported request is still taken, and the request shows the line', () => scene(async (s) => {
+      const a = await s.open();
+      s.add(a.manager, 4);
+      const before = await a.manager.exportMemoryRequest({ chunkRecordId: chunkId(a) });
+      a.manager.removeMessage(s.ids[1]! as never);
+      const { item, request } = await a.manager.exportMemoryRequest({ chunkRecordId: chunkId(a) });
+      assert.ok(JSON.stringify(request).includes(LINE) && !/\bM1\b/.test(JSON.stringify(request)));
+      assert.deepStrictEqual(item, before.item);
+      const { applied } = await a.manager.importExternalMemory(before.item, 'by hand', { by: 'human' }, { apply: true });
+      assert.deepStrictEqual([applied, s.stored(a), s.requests.length], [true, ['0,1,2,3'], 0]);
+    }));
+  });
+
+  it('a message removed during a turn is a line in that turn\'s later requests', () => scene(async (s) => {
+    const a = await s.open();
+    s.add(a.manager, 4);
+    s.onCall = (n) => { if (n === 1) { a.manager.removeMessage(s.ids[1]! as never); return { stopReason: 'end_turn', content: [] }; } };
+    await a.manager.tick();
+    assert.deepStrictEqual([s.shown(1), s.shown(2)], ['M0 | M1 | M2 | M3', 'M0 | - | M2 | M3']);
+  }));
+
+  it('a summary names the request as it was sent, and the request kept for it is that one', () => scene(async (s) => {
+    const a = await s.open({ persistMintPreimages: true });
+    s.add(a.manager, 4);
+    a.manager.removeMessage(s.ids[1]! as never);
+    await a.manager.tick();
+    const { requestHash } = a.strategy.all()[0]!.provenance!;
+    assert.strictEqual(requestHash, createHash('sha256').update(s.requests[0]!).digest('hex'));
+    assert.strictEqual(getMintRequestPreimageBytes(a.manager.getStore(), requestHash)!.toString('utf8'), s.requests[0]);
+  }));
+
+  describe('a message still in the store is sent as it is', () => {
+    const viewFilter = (m: StoredMessage): boolean => !m.content.some((b) => b.type === 'text' && b.text.startsWith('HIDE'));
+    it('when the view\'s filter hides it, so that it isn\'t missing from the summary once it is shown again', () => scene(async (s) => {
+      const a = await s.open({}, { viewFilter });
+      s.add(a.manager, 4);
+      a.manager.editMessage(s.ids[1]! as never, text(`HIDE M1 ${'word '.repeat(18)}`));
+      await a.manager.tick();
+      assert.strictEqual(s.shown(1), 'M0 | M1 | M2 | M3');
+    }));
+
+    it('when it is in another slot the manager reads', () => scene(async (s) => {
+      const other = await s.open({}, { strategy: PassthroughStrategy, namespace: 'aux', isolate: true });
+      const a = await s.open({}, { auxiliaryMessageViews: [{ namespace: 'aux' }] });
+      for (let i = 0; i < 4; i++) s.ids.push((i === 1 ? other : a).manager.addMessage(i % 2 ? 'assistant' : 'user', body(i)));
+      await compiled(a);
+      a.manager.removeMessage(s.ids[2]! as never);
+      await a.manager.tick();
+      assert.strictEqual(s.shown(1), 'M0 | M1 | - | M3');
+    }));
+
+    /** Runs `during` with the store's next whole read of the messages failing. */
+    const failing = async (a: Agent, during: () => unknown): Promise<void> => {
+      const store = a.manager.getStore() as unknown as Record<string, unknown>;
+      const own = store.getStateJson as (id: string) => unknown;
+      let left = 1;
+      store.getStateJson = function (this: unknown, id: string) {
+        if (id === 'messages' && left-- > 0) throw new Error('interrupted');
+        return own.call(this, id);
+      };
+      try {
+        await assert.rejects(async () => during(), /interrupted/);
+      } finally {
+        delete store.getStateJson;
+      }
+    };
+
+    for (const [name, during] of [
+      ['of the tick', (a: Agent) => a.manager.tick()],
+      ['by id, which leaves the lookup by id empty', (a: Agent, s: Scene) => a.manager.getMessage(s.ids[0]! as never)],
+    ] as const) {
+      it(`after a failed read ${name}`, () => scene(async (s) => {
+        const a = await s.open();
+        s.add(a.manager, 4);
+        const b = await s.open({}, { strategy: PassthroughStrategy, namespace: 'other' });
+        b.manager.editMessage(s.ids[3]! as never, body(3));
+        await failing(a, () => during(a, s));
+        await a.manager.tick();
+        assert.strictEqual(s.shown(1), 'M0 | M1 | M2 | M3');
       }));
     }
 
-    it('KnowledgeStrategy still sends a message removed while its chunk waits (#566)', () => scene(async (s) => {
-      const a = await s.open({ maxSynthesisChunkTokens: 80 }, { strategy: KnowledgeStrategy });
-      s.add(a.manager, 12);
+    it('when which messages were removed can\'t be read, a removed one too', () => scene(async (s) => {
+      const a = await s.open();
+      s.add(a.manager, 4);
       a.manager.removeMessage(s.ids[1]! as never);
+      const strategy = a.strategy as unknown as { showRemovals(request: unknown, store: object): unknown };
+      const own = strategy.showRemovals;
+      strategy.showRemovals = function (request, store) {
+        return own.call(this, request, { ...store, removedOf: () => { throw new Error('interrupted'); } });
+      };
       await a.manager.tick();
-      assert.deepStrictEqual(allAsked(s), ['0,1,2,3']);
+      assert.strictEqual(s.shown(1), 'M0 | M1 | M2 | M3');
     }));
   });
+
+  it('KnowledgeStrategy, which keeps no chunk records, sends a removed message as before (#566)', () => scene(async (s) => {
+    const a = await s.open({ maxSynthesisChunkTokens: 80 }, { strategy: KnowledgeStrategy });
+    s.add(a.manager, 12);
+    a.manager.removeMessage(s.ids[1]! as never);
+    await a.manager.tick();
+    assert.strictEqual(s.shown(1), 'M0 | M1 | M2 | M3');
+  }));
 });

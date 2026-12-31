@@ -65,6 +65,13 @@ export interface MessageStoreView {
   isCompressionHeld?(id: MessageId): boolean;
   /** Fast path: whether any hold exists (lets strategies skip scanning). */
   hasCompressionHolds?(): boolean;
+  /**
+   * Which of these messages are no longer in the store, a message the view
+   * only leaves out (its filter, the window) not among them. It reads the
+   * store's listing, and throws where that can't be read. Absent on views
+   * not built by a ContextManager ⇒ none is known to be.
+   */
+  removedOf?(ids: readonly MessageId[]): ReadonlySet<MessageId>;
 }
 
 /**
@@ -2931,8 +2938,7 @@ export interface AutobiographicalConfig {
    * it reaches for the nearest salient content (head window, prior
    * recall pairs) and narrates it as if it just happened (the
    * "68 initiations" incident). Chunks containing any non-text blocks
-   * (tool cycles, images) are never stubbed. Set to 0 to disable. A chunk
-   * whose messages were all removed before its turn is stubbed either way.
+   * (tool cycles, images) are never stubbed. Set to 0 to disable.
    */
   minChunkCharsForLLM?: number;
 
@@ -3391,7 +3397,9 @@ export interface MemoryWorkItem {
    * sha256 (hex) of the JSON of the request exported with the work, the
    * first the strategy would send for it: the hash a native summary's
    * `provenance.requestHash` carries. A text is installed only as the
-   * answer to this request.
+   * answer to this request. Where a message of the chunk was removed from
+   * the store, the request exported shows a line in its place, and the hash
+   * is the one it has with the message's own text.
    */
   requestHash: string;
 }
