@@ -2936,10 +2936,12 @@ export class ContextManager {
    * A derive made while a sharded addMessage of this manager stores its
    * shards (from an onMessage listener of a shard's add) is refused before
    * it makes a branch, as branchAt is: the checkpoint would hold only the
-   * shards stored so far.
+   * shards stored so far. So is a derive after close(), or while this
+   * manager's strategy initialization is pending or failed, as fork is.
    */
   async derive(options: DeriveContextOptions): Promise<ContextManager> {
     this.refuseCutWhileWritingShards('derive');
+    this.requireInitialized('derive');
     if (!ContextManager.supportsDerivation(this.store)) {
       throw new ContextDerivationUnsupportedError();
     }

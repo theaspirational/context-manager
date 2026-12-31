@@ -1210,6 +1210,7 @@ describe('a manager detaches the strategy it lets go of (#209)', () => {
         assert.strictEqual(strategy.messages, 2, 'messages reach the strategy before close()');
         const id = manager.getAllMessages()[0].id;
         const branch = manager.currentBranch().name;
+        const branches = manager.listBranches().map((b) => b.name);
         manager.close();
         manager.close();
         assert.strictEqual(strategy.detaches, 1, 'a second close() detaches nothing more');
@@ -1237,6 +1238,7 @@ describe('a manager detaches the strategy it lets go of (#209)', () => {
           ['branchAt', [id]],
           ['switchBranch', [branch]],
           ['fork', []],
+          ['derive', [{ branch: 'after-close-derive', strategy: new PassthroughStrategy() }]],
           ['isReady', []],
           ['getPendingWork', []],
           ['getWaitingWork', []],
@@ -1268,6 +1270,7 @@ describe('a manager detaches the strategy it lets go of (#209)', () => {
           );
         }
         assert.strictEqual(strategy.messages, 2, 'no message reached the strategy after close()');
+        if (!owned) assert.deepStrictEqual(manager.listBranches().map((b) => b.name), branches, 'no branch was made after close()');
       } finally {
         store?.close();
       }

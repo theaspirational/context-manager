@@ -49,6 +49,7 @@ async function assertFenced(manager: ContextManager, id: string) {
   assert.throws(() => manager.removeMessages(id, id), fenced);
   assert.throws(() => manager.branchAt(id, 'forbidden-history'), fenced);
   await assert.rejects(manager.fork('forbidden-fork'), fenced);
+  await assert.rejects(manager.derive({ branch: 'forbidden-derive', strategy: new PassthroughStrategy() }), fenced);
   await assert.rejects(manager.compile(), fenced);
   await assert.rejects(manager.tick(), fenced);
   assert.throws(() => manager.pinRange(id, id), fenced);
@@ -70,7 +71,7 @@ async function assertFenced(manager: ContextManager, id: string) {
   assert.throws(() => manager.getRenderStats(), fenced);
   assert.equal(store.currentSequence(), sequence, 'blocked work must not append/edit any state');
   assert.deepEqual(manager.getAllMessages(), messages, 'raw inspection remains available');
-  assert.deepEqual(manager.listBranches().map(branch => branch.name), branches, 'blocked forks create nothing');
+  assert.deepEqual(manager.listBranches().map(branch => branch.name), branches, 'blocked forks and derives create nothing');
 }
 
 describe('ContextManager initialization fence', () => {
