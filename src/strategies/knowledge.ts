@@ -31,7 +31,7 @@ const DEFAULT_LESSON_NAMES = ['lessons:create', 'lessons:update'];
  * summarized. This strategy cuts its chunks anew over the messages it sees,
  * so hiding or showing one within a merged summary's span can make the next
  * open refuse the store (StoreTopologyError) or, once a host presents rows,
- * drop that summary.
+ * drop that summary. In legacy mode, removing one can make it refuse too.
  */
 export class KnowledgeStrategy extends AutobiographicalStrategy {
   readonly name = 'knowledge' as const;

@@ -188,14 +188,15 @@ interface ContextManagerBaseConfig {
    * To excise content that may already have been folded into memory, branch
    * the chronicle before the content was first stored, then `switchBranch`
    * (strategy state follows the branch). For `branchAt(id)`, check that
-   * `branchSequenceOf(id)` is before that point: once a host presents rows,
-   * an earlier message can be cut where it was last presented, which may be
-   * after the content. Removing the message isn't enough. In legacy mode
-   * `removeMessage` leaves the summaries as they are. Once a host
-   * presents rows, a removal takes the row out of the window too, and the
-   * strategy is told (ContextStrategy.onRetracted): a strategy that folds
-   * rows, such as the autobiographical one, lets go of what covers it, but
-   * summaries of later messages, which may repeat it, stay.
+   * `branchSequenceOf(id)` is below the `sequence` of the message that first
+   * held it: once a host presents rows, an earlier message can be cut where
+   * it was last presented, which may be after the content. Removing the
+   * message isn't enough. In legacy mode `removeMessage` leaves the
+   * summaries as they are. Once a host presents rows, a removal takes the
+   * row out of the window too, and the strategy is told
+   * (ContextStrategy.onRetracted): a strategy that folds rows, such as the
+   * autobiographical one, lets go of what covers it, but summaries of later
+   * messages, which may repeat it, stay.
    */
   viewFilter?: (message: StoredMessage) => boolean;
   /**
