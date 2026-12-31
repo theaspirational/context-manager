@@ -2473,6 +2473,12 @@ export interface StrandedSummary {
  * When `hierarchical` is enabled, uses a 3-level compression pyramid:
  * L1 (raw→summary) → L2 (merge N L1s) → L3 (merge N L2s)
  * with anti-redundancy filtering and budget carryover.
+ *
+ * The manager's `viewFilter` doesn't take content out of memory. A summary
+ * written while a message was visible is kept after a filter hides that
+ * message, and can still compile and be recalled as later summaries are
+ * written. A branch from before the content entered is free of it (see
+ * ContextManagerBaseConfig.viewFilter).
  */
 export class AutobiographicalStrategy implements ResettableStrategy {
   readonly name: string = 'autobiographical';

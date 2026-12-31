@@ -2,7 +2,7 @@
  * `viewFilter` under the AutobiographicalStrategy — the resident's actual
  * memory machinery (review on #54, Anarchid majors 4/5).
  *
- * Two pins:
+ * Three pins:
  *
  *  1. The LIVE path is clean. With a filter installed, hidden messages never
  *     reach the summarizer's payloads, never appear in compiled output, and
@@ -14,10 +14,15 @@
  *  2. The filter is NOT retroactive over persisted summaries — documented on
  *     `ContextManagerConfig.viewFilter`. A summary written while its sources
  *     were visible still loads and compiles after a later filter hides those
- *     sources. Excision of already-folded content is a chronicle-branch
- *     operation, not a filter. This pin exists so the limitation is a
- *     deliberate, visible contract rather than an unstated one; a future
- *     invalidation feature would update it knowingly.
+ *     sources. This pin exists so the limitation is a deliberate, visible
+ *     contract rather than an unstated one; a future invalidation feature
+ *     would update it knowingly. A summary whose sources are all hidden stays
+ *     stored too, though adaptive resolution doesn't render it meanwhile.
+ *
+ *  3. What takes content out of memory is a branch from before it entered
+ *     (#91). A filter leaves every summary that carries it, and a removal, at
+ *     most, drops those that cover the message: later summaries, written with
+ *     those in view, still repeat it.
  */
 import { describe, it, after } from 'node:test';
 import assert from 'node:assert';
@@ -160,4 +165,116 @@ describe('viewFilter under AutobiographicalStrategy', () => {
     );
     await open2.close();
   });
+
+  for (const adaptiveResolution of [false, true]) {
+    it(`a summary whose messages are all hidden stays stored, and is back once they show again (${adaptiveResolution ? 'adaptive' : 'plain'})`, async () => {
+      const path = freshPath();
+      const { membrane } = mockMembrane();
+      const open = (hidden: string[] = []) =>
+        ContextManager.open({
+          path,
+          strategy: new AutobiographicalStrategy({
+            compressionModel: 'test-compression-model',
+            targetChunkTokens: 300,
+            headWindowTokens: 0,
+            recentWindowTokens: 0,
+            hierarchical: true,
+            adaptiveResolution,
+          }),
+          membrane: membrane as never,
+          viewFilter: (m) => !hidden.includes(m.id),
+        });
+      const summaries = (m: ContextManager) =>
+        (m.getStrategy() as unknown as { summaries: Array<{ id: string; content: string; sourceIds: string[] }> }).summaries;
+      // Tight enough that the adaptive plan has to show summaries.
+      const shows = async (m: ContextManager, text: string) =>
+        compiledText(await m.compile({ maxTokens: 1200, reserveForResponse: 0 })).includes(text);
+
+      let manager = await open();
+      for (let i = 0; i < 100; i++) {
+        manager.addMessage(i % 2 ? 'agent' : 'user', [t(`message ${i} ` + 'word '.repeat(8))]);
+      }
+      await drain(manager);
+      const first = summaries(manager)[0]!;
+      assert.ok(await shows(manager, first.content), 'precondition: it compiles at this budget');
+      const ids = summaries(manager).map((s) => s.id);
+      await manager.close();
+
+      manager = await open(first.sourceIds);
+      assert.deepEqual(summaries(manager).map((s) => s.id), ids, 'every summary stays stored');
+      assert.equal(await shows(manager, first.content), !adaptiveResolution, 'it still compiles, except under adaptive resolution');
+      await manager.close();
+
+      manager = await open();
+      assert.ok(await shows(manager, first.content), 'and is back once the filter shows its messages');
+      await manager.close();
+    });
+
+    for (const presents of [false, true]) {
+      const name = `${adaptiveResolution ? 'adaptive' : 'plain'}, ${presents ? 'presented' : 'legacy'}`;
+      it(`only a branch from before the content entered is free of it: a filter or a removal isn't (${name})`, async () => {
+        const path = freshPath();
+        const { membrane } = mockMembrane();
+        const open = (viewFilter?: (m: { id: string }) => boolean) =>
+          ContextManager.open({
+            path,
+            strategy: new AutobiographicalStrategy({
+              compressionModel: 'test-compression-model',
+              targetChunkTokens: 300,
+              headWindowTokens: 0,
+              recentWindowTokens: 0,
+              hierarchical: true,
+              mergeThreshold: 4,
+              adaptiveResolution,
+            }),
+            membrane: membrane as never,
+            ...(viewFilter ? { viewFilter } : {}),
+          });
+        const summaries = (m: ContextManager) =>
+          (m.getStrategy() as unknown as { summaries: Array<{ id: string; content: string; sourceIds: string[] }> }).summaries;
+        const carriers = (m: ContextManager) => summaries(m).filter((s) => s.content.includes(SECRET));
+        // Tight enough that the adaptive plan has to show summaries.
+        const compiled = async (m: ContextManager) => compiledText(await m.compile({ maxTokens: 3000, reserveForResponse: 0 }));
+
+        let manager = await open();
+        if (presents) manager.presentRows([]);
+        const add = (i: number, text: string): string => {
+          const id = manager.addMessage(i % 2 ? 'agent' : 'user', [t(`${text} message ${i} ` + 'word '.repeat(8))]);
+          if (presents) manager.presentRows([id]);
+          return id;
+        };
+        let before = '';
+        for (let i = 0; i < 100; i++) before = add(i, 'plain');
+        await drain(manager);
+        assert.ok(summaries(manager).length > 0, 'precondition: there is memory from before the content');
+        const secret = add(100, SECRET);
+        for (let i = 101; i < 400; i++) add(i, 'plain');
+        await drain(manager);
+        const all = carriers(manager).map((s) => s.id);
+        const covering = carriers(manager).filter((s) => s.sourceIds.includes(secret)).map((s) => s.id);
+        assert.ok(covering.length > 0 && all.length > covering.length, 'precondition: later summaries repeat it too');
+
+        // A filter that hides the message: every summary stays, and compiles.
+        await manager.close();
+        manager = await open((m) => m.id !== secret);
+        assert.deepEqual(carriers(manager).map((s) => s.id), all, 'the filter takes no summary away');
+        assert.ok((await compiled(manager)).includes(SECRET), 'and memory still says what the hidden message said');
+
+        // A removal: at most the summaries over the message go.
+        manager.removeMessage(secret);
+        await drain(manager);
+        const left = carriers(manager).map((s) => s.id);
+        assert.equal(covering.some((id) => left.includes(id)), !presents, 'the summaries over it go only once a host presents');
+        assert.ok(left.length > 0 && (await compiled(manager)).includes(SECRET), 'and the later ones still repeat it');
+
+        // A branch from before the message: the older memory, without it.
+        await manager.switchBranch(manager.branchAt(before));
+        await drain(manager);
+        assert.ok(summaries(manager).length > 0, 'the branch keeps the memory from before');
+        assert.equal(carriers(manager).length, 0, 'no summary on it carries the content');
+        assert.ok(!(await compiled(manager)).includes(SECRET), 'nor does its context');
+        await manager.close();
+      });
+    }
+  }
 });

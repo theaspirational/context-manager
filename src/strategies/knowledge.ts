@@ -26,6 +26,11 @@ const DEFAULT_LESSON_NAMES = ['lessons:create', 'lessons:update'];
  *
  * Also adds [LEAD] tracking: unresolved questions/leads are flagged in summaries
  * and preserved across compression levels.
+ *
+ * Give a store the same `viewFilter` for as long as it lives. This strategy
+ * cuts its chunks anew over the messages it sees, so a filter that hides a
+ * message a merged summary covers can make the next open refuse the store
+ * (StoreTopologyError) or, once a host presents rows, drop that summary.
  */
 export class KnowledgeStrategy extends AutobiographicalStrategy {
   readonly name = 'knowledge' as const;
