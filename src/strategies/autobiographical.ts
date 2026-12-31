@@ -2644,8 +2644,6 @@ export class AutobiographicalStrategy implements ResettableStrategy {
   protected mergeQueue: Array<{ level: SummaryLevel; sourceIds: string[]; attempts?: number; lastStopReason?: string; lastOutcome?: string; hadRefusal?: boolean; hadNonRefusal?: boolean; hadSafety?: boolean; refusedAlone?: boolean; triedAlone?: MergeAsk[]; fallbackModel?: boolean; blockedModel?: string; refusedRun?: string; again?: MergeAsk }> = [];
 
   private readonly mergesAskedAlone = new WeakMap<object, MergeAsk>();
-  /** Queue entries as they were when their last request was sent (entryAsSent). */
-  private readonly mergesSent = new WeakMap<object, string>();
   private noRetryFor?: string;
 
   /**
@@ -8778,12 +8776,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     // An answer, or a run decided, ends the entry's run of failures, wherever
     // the entry stands in the queue now.
     this.mergeFailureRuns.delete(mergeFailureKey(merge));
+    if (!this.mergeQueue.includes(merge)) return; // queue replaced mid-await; nothing to account
     const asked = this.mergesAskedAlone.get(merge);
-    if (!this.mergeQueue.includes(merge)) { // queue replaced mid-await
-      const entry = this.entryAsSent(merge);
-      if (!entry) return; // nothing to account
-      merge = entry;
-    }
     const lastTry = this.refusedMergeAsksAlone(merge);
     const refusedAlone = asked !== undefined && (rejection.outcome === 'refusal' || rejection.errorType === 'safety');
     const queue = this.reconcileMergeQueue();
@@ -8885,20 +8879,6 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         `(${rejection.outcome}${rejection.stopReason ? `, stop=${rejection.stopReason}` : ''}) — ` +
         `entry retained for retry${this.refusedMergeAsksAlone(updated) ? ', its sources alone' : ''}`,
     );
-  }
-
-  /**
-   * The queue's entry for `merge`, whose object a reload replaced during its
-   * call (#607), while the stored entry is still as it was when the request
-   * was sent. Once another manager has changed a field, the work has moved
-   * on: the answer neither counts for the entry nor dequeues it. An entry
-   * queued again with the same fields can't be told apart.
-   */
-  private entryAsSent(merge: { level: SummaryLevel; sourceIds: string[] }): (typeof this.mergeQueue)[number] | undefined {
-    const key = mergeFailureKey(merge);
-    this.reconcileMergeQueue();
-    const entry = this.mergeQueue.find((item) => mergeFailureKey(item) === key);
-    return entry && canonicalJson(entry) === this.mergesSent.get(merge) ? entry : undefined;
   }
 
   // docs/compression-recall-curve-fallback-spec.md#asking-for-a-refused-merge-alone
@@ -10545,7 +10525,6 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       const mergeMembrane = ctx.membrane;
       this.pendingCompressionWork = { sourceIds: [...merge.sourceIds] };
       let mergeToolsDeferred = false;
-      this.mergesSent.set(merge, canonicalJson(merge));
       const merging = this.executeMerge(merge.level, merge.sourceIds, ctx, () => {
         mergeToolsDeferred = true;
       }).then((wrote) => {
@@ -10567,8 +10546,10 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         }
         // The entry may have moved during reconciliation, or executeMerge
         // may already have discarded it or reloaded the whole branch mirror.
+        // After a reload another object holds the entry. A written merge pays
+        // for it whatever its retry fields say (#607).
         if (this.mergeQueue[0] === merge) this.dequeueMerge();
-        else if (this.mergeQueue.includes(merge) || (merged && this.entryAsSent(merge))) this.removeMerge(merge);
+        else if (merged || this.mergeQueue.includes(merge)) this.removeMerge(merge);
         this.mergeFailureOrder.delete(mergeFailureKey(merge));
         // Only a written merge is a landing. A skip before the call (a stale
         // entry, a missing source, a crossed merge refused) made no call, so
