@@ -773,6 +773,27 @@ type AnsweredCall = { message: number; place: number; results: Array<{ message: 
  * Epoch 4's predicate reads the same calls, so it sees what the count sees.
  */
 function answeredToolCalls(messages: readonly StoredMessage[]): Map<string, AnsweredCall[]> {
+  const { blocks, where } = toolBlocksOf(messages);
+  const calls = new Map<number, AnsweredCall>();
+  const byTool = new Map<string, AnsweredCall[]>();
+  answeredCallIndexes(blocks).forEach((callAt, place) => {
+    if (callAt === undefined) return;
+    let call = calls.get(callAt);
+    if (!call) {
+      calls.set(callAt, (call = { message: where[callAt]!.message, place, results: [] }));
+      const toolName = (blocks[callAt] as { name: string }).name;
+      let answered = byTool.get(toolName);
+      if (!answered) byTool.set(toolName, (answered = []));
+      answered.push(call);
+    }
+    const { message, index } = where[place]!;
+    call.results.push({ message: messages[message]!.id, index });
+  });
+  return byTool;
+}
+
+/** The messages' tool calls and results, in send order, and where each is. */
+function toolBlocksOf(messages: readonly StoredMessage[]): { blocks: ContentBlock[]; where: Array<{ message: number; index: number }> } {
   // Only calls and results answer or are answered, and a place is only compared with another in its message.
   const blocks: ContentBlock[] = [];
   const where: Array<{ message: number; index: number }> = [];
@@ -791,22 +812,32 @@ function answeredToolCalls(messages: readonly StoredMessage[]): Map<string, Answ
       where.push({ message, index });
     });
   });
-  const calls = new Map<number, AnsweredCall>();
-  const byTool = new Map<string, AnsweredCall[]>();
-  answeredCallIndexes(blocks).forEach((callAt, place) => {
-    if (callAt === undefined) return;
-    let call = calls.get(callAt);
-    if (!call) {
-      calls.set(callAt, (call = { message: where[callAt]!.message, place, results: [] }));
-      const toolName = (blocks[callAt] as { name: string }).name;
-      let answered = byTool.get(toolName);
-      if (!answered) byTool.set(toolName, (answered = []));
-      answered.push(call);
-    }
-    const { message, index } = where[place]!;
-    call.results.push({ message: messages[message]!.id, index });
+  return { blocks, where };
+}
+
+/**
+ * Whether a plan at `levels` leaves the pairing repair (enforceToolPairing) no
+ * result to drop and no call to stub: each call it sends raw has one result,
+ * raw, in its own message or the next, and each result it sends raw has such a
+ * call. The repair can move a result up from further away, but how far depends
+ * on what is sent between. `head` is the head window, which is sent before
+ * older messages after a reset, so a pair may not cross into or out of it.
+ */
+function needsNoPairingRepair(messages: readonly StoredMessage[], levels: ReadonlyMap<MessageId, number>, head: ReadonlySet<MessageId>): boolean {
+  const { blocks, where } = toolBlocksOf(messages);
+  const isRaw = (at: number): boolean => (levels.get(messages[at]!.id) ?? 0) === 0;
+  const callOf = answeredCallIndexes(blocks);
+  const results = new Map<number, number>();
+  for (const call of callOf) if (call !== undefined) results.set(call, (results.get(call) ?? 0) + 1);
+  return blocks.every((block, place) => {
+    const at = where[place]!.message;
+    if (block.type === 'tool_use') return !isRaw(at) || results.get(place) === 1;
+    const call = callOf[place];
+    if (call === undefined) return !isRaw(at);
+    const from = where[call]!.message;
+    if (!isRaw(at)) return !isRaw(from);
+    return isRaw(from) && at - from <= 1 && head.has(messages[at]!.id) === head.has(messages[from]!.id);
   });
-  return byTool;
 }
 
 /** Whether two messages' replacements (each result's place and marker) are
@@ -18213,6 +18244,9 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       // The line the plan check below refuses above.
       rejectionBudget,
       ...(costlyFolds?.undo ? { undoCostlyFolds: true } : {}),
+      // Lowering changes the prompt where the saved levels wouldn't, and a
+      // model that binds thinking loses that of every reply after the change.
+      acceptsLowered: (levels) => opts?.thinkingBinding?.binds !== true && needsNoPairingRepair(messages, levels, headMessageIds),
     };
 
     const headSetForPicker = new Set<ChunkId>(headMessageIds);

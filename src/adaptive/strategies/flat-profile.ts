@@ -8,11 +8,11 @@
  * coarser regions).
  *
  * Memory-fading by construction: a step only ever raises, and the carried
- * resolutions seed the next solve, except that a pinned chunk is seeded raw,
- * a chunk carried at a level where it has no summary starts at the next
- * level down where it has one, and a group carried folded in part starts at a
- * level all of it shares. Asked to, before a refusal, a solve then undoes
- * the folds that cost more than what they replace, which can leave older
+ * resolutions seed the next solve, except that a pinned chunk is seeded raw
+ * and a chunk carried at a level where it has no summary starts at the next
+ * level down where it has one. Groups carried folded in part are lowered where
+ * the plan needs no raise either way. Asked to, before a refusal, a solve then
+ * undoes the folds that cost more than what they replace, which can leave older
  * messages raw while younger ones fold (greedy-fold.ts).
  *
  * See `docs/adaptive-resolution-design.md` §3.7.

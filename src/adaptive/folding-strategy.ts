@@ -72,6 +72,11 @@ export interface FoldingBudget {
    *  a plan with `FoldingSolution.fitsWithoutCostlyFolds`. The other solvers
    *  don't read it. */
   undoCostlyFolds?: boolean;
+  /** Whether the caller takes a plan at these levels, in which a greedy solver
+   *  has lowered groups that were carried folded in part (runGreedy).
+   *  Declined, the solver keeps the carried levels. It takes any when absent.
+   *  The other solvers don't read it. */
+  acceptsLowered?: (levels: ReadonlyMap<ChunkId, number>) => boolean;
 }
 
 /** The complete result of one solve. */

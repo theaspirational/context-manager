@@ -797,10 +797,8 @@ function suffixAdopt(
  *
  * A leaf folded to level k renders as part of its L_k ancestor node, and that
  * node is atomic over its whole covered range — so EVERY leaf under it must share
- * level k, or the node is unrenderable. The picker walks group-atomic raise/lower
- * ops, so a frontier that folds only SOME leaves under a node is an unreachable
- * target: it raises the group (over-folding a sibling), lowers it (under-folding
- * another), forever — non-convergence (the wedge this fixes).
+ * level k, or the leaves below it are sent twice: as they are, and in the node's
+ * recall.
  *
  * Frontiers seeded per-chunk from the carried `previous` frontier can violate
  * this: as a summary group accretes new raw leaves over turns while older leaves
@@ -808,10 +806,11 @@ function suffixAdopt(
  * groups they actively move; a mixed group sitting in the budget dead-band passes
  * through untouched. This pass repairs it.
  *
- * Shallowest-first: where a group disagrees, UN-fold the folded leaves one level
+ * Deepest-first: where a group disagrees, UN-fold the folded leaves one level
  * toward raw (preserving continuity), cascading until every folded leaf's group
- * is unanimous. Monotone (only lowers) → terminates. Any budget breach from the
- * extra raw is re-folded whole-group by the shed pass that runs afterward.
+ * is unanimous. Monotone (only lowers) → terminates. The extra raw can breach the
+ * budget: kv-control's shed pass then re-folds it whole-group, and the greedy
+ * solvers drop the result (`runGreedy`).
  *
  * Pinned (`fixedLevels`) and frozen (locked) leaves are held here rather than
  * lowered: pin-at-level fixes a whole node's leaves at its level, and a lock

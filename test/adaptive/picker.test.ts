@@ -1046,7 +1046,7 @@ for (const [name, make] of greedySolvers) {
 
   // Levels are saved one chunk at a time, so a solve can be handed a summary
   // chosen for a0 and not for a1, which it would send raw beside it.
-  test(`picker (${name}): a group carried folded in part starts at a level all of it shares (#393)`, () => {
+  test(`picker (${name}): a group carried folded in part is lowered to a level all of it shares, where nothing need fold (#393)`, () => {
     const levels = (inputs: PickerInputs, budget = 10_000) => {
       const { result, unrealizable } = runQuietly(make(), inputs, BUDGET(budget, 0));
       assert.deepEqual(unrealizable, []);
@@ -1057,7 +1057,9 @@ for (const [name, make] of greedySolvers) {
       [['A', 1, ['a0', 'a1'], 20], ['B', 1, ['b0', 'b1'], 20]],
     );
     assert.deepEqual(levels(flat(1, 0)), ['0000', 410], 'the messages are sent once, raw');
-    assert.deepEqual(levels(flat(1, 0), 330), ['1100', 230], 'and fold together where the budget asks for it');
+    assert.deepEqual(levels(flat(1, 0), 410), ['0000', 410]);
+    assert.deepEqual(levels(flat(1, 0), 409), ['1000', 330], 'where they would not all fit raw, the plan stays');
+    assert.deepEqual(levels(flat(1, 0), 329), ['1100', 230], 'and they fold together where the budget asks for it');
     assert.deepEqual(levels(flat(1, 1)), ['1100', 230], 'a group folded as a whole stays');
 
     // A chunk no raise moves keeps its level, and the rest of its group the fold.
@@ -1076,6 +1078,22 @@ for (const [name, make] of greedySolvers) {
       [['A', 1, ['a0', 'a1'], 20, 'P'], ['B', 1, ['b0', 'b1'], 20, 'P'], ['P', 2, ['A', 'B'], 15]],
     );
     assert.deepEqual(levels(nested), ['1100', 230]);
+
+    // A solve that has to fold A leaves B as it was carried, though B fits raw then.
+    const raises = carriedStore(
+      [['a0', 'A', 300, 0], ['a1', 'A', 300, 0], ['b0', 'B', 100, 1], ['b1', 'B', 100, 0]],
+      [['A', 1, ['a0', 'a1'], 20], ['B', 1, ['b0', 'b1'], 20]],
+    );
+    assert.deepEqual(levels(raises, 600), ['1110', 150]);
+
+    // The lock on a0 sends A whatever a1 does, so a1 raw would only be sent
+    // twice. a1 stays in A, or comes down to it from P, which a2 and b1 end.
+    const locked = (a1: number, b0: number) => carriedStore(
+      [['a0', 'A', 100, 1, 'locked'], ['a1', 'A', 100, a1], ['a2', 'A', 100, 0], ['b0', 'B', 100, b0], ['b1', 'B', 100, 0]],
+      [['A', 1, ['a0', 'a1', 'a2'], 20, 'P'], ['B', 1, ['b0', 'b1'], 20, 'P'], ['P', 2, ['A', 'B'], 15]],
+    );
+    assert.deepEqual(levels(locked(1, 0)), ['11000', 330]);
+    assert.deepEqual(levels(locked(2, 2)), ['11000', 330]);
   });
 
   // P (200) stands for x0's 20 and for y0 and y1, whose own Y is 100. Raw,

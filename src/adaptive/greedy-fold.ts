@@ -5,13 +5,14 @@
  * algorithm, so it lives here as a private implementation detail behind the
  * solver protocol — the picker never sees intermediate steps. Monotonic by
  * construction: greedy steps only raise (kv-stable is the only solver that
- * plans bidirectionally, and it solves in closed form). There are two
- * exceptions. The seed: a pinned chunk starts at 0, whatever it carried, a
- * chunk carried at a level where it has no summary starts at the next level
- * down where it has one, and a group carried folded in part starts at a level
- * all of it shares. And, where the caller asks for it, a solve whose
- * plans it would all refuse, which undoes the folds that cost more than what
- * they replace (`withoutCostlyFolds`).
+ * plans bidirectionally, and it solves in closed form). There are three
+ * exceptions. The seed: a pinned chunk starts at 0, whatever it carried, and
+ * a chunk carried at a level where it has no summary starts at the next level
+ * down where it has one. Groups carried folded in part, which are lowered
+ * where the plan needs no raise either way (`unfoldPartialGroups`). And, where
+ * the caller asks for it, a solve whose plans it would all refuse, which
+ * undoes the folds that cost more than what they replace
+ * (`withoutCostlyFolds`).
  *
  * A chunk's summary at a level is the one `SummaryTree.ancestorAt` gives, so
  * it lists the chunk. Raising a summary moves the leaves whose summary at its
@@ -76,6 +77,15 @@ export type GreedyStep = (state: GreedyState, budget: FoldingBudget) => GreedyOp
 /**
  * Drive greedy steps to a full solution.
  *
+ * Levels are carried one chunk at a time, so a summary can be carried for some
+ * of its chunks and not for others, as after an unpin: the others are sent raw
+ * beside a recall that holds them, and count twice. Where the carried levels
+ * need no raise, and need none either with such groups lowered
+ * (`unfoldPartialGroups`), the lowered plan is the solution if the caller
+ * takes it (`FoldingBudget.acceptsLowered`). Otherwise the solve starts from
+ * the carried levels as they are: from the lowered ones it could fold what the
+ * carried plan sends raw, and be refused where that plan fits.
+ *
  * A step is called with the current state and must return a raise, a
  * produce (recorded; solving stops — the caller enqueues production and the
  * next compile retries), or null (done). The internal bound is a safety net
@@ -104,11 +114,19 @@ export function runGreedy(inputs: PickerInputs, budget: FoldingBudget, steps: re
   if (budget.undoCostlyFolds && accepted < budget.totalBudget) {
     budget = { ...budget, totalBudget: accepted, targetBudget: Math.min(budget.targetBudget, accepted) };
   }
+  // At or below this, a step asks for nothing and the caller accepts the plan.
+  const target = Math.min(budget.targetBudget, accepted);
   const solves: Solve[] = [];
   for (const step of steps) {
     const solve = solveWith(inputs, budget, step);
     const line = solve.passedOver ? budget.totalBudget : accepted;
-    if (solve.engine.tokenCount() <= line) return solutionOf(solve.engine, solve.produced, budget);
+    if (solve.engine.tokenCount() <= line) {
+      const solution = solutionOf(solve.engine, solve.produced, budget);
+      if (solve.raises.length > 0 || solve.engine.tokenCount() > target) return solution;
+      if (!solve.engine.unfoldPartialGroups() || solve.engine.tokenCount() > target) return solution;
+      const lowered = solutionOf(solve.engine, [], budget);
+      return budget.acceptsLowered?.(lowered.frontier) === false ? solution : lowered;
+    }
     solves.push(solve);
     if (!solve.passedOver) break;
   }
@@ -143,10 +161,9 @@ function replay(inputs: PickerInputs, solve: Solve, raises: number): GreedyEngin
  * So as not to fold everything as deep as that last plan does, a binary
  * search looks for an earlier one that gets within the soft target this way,
  * or, where the last doesn't, for one that gets as small as it. A raise adds
- * folds to choose from, so the plans shrink along the solve. On a non-nested
- * tree a group can still be folded in part (`projectToValidCut`), so one can
- * grow on the way, and the search can then settle on a later plan than the
- * first that would do.
+ * folds to choose from, so the plans mostly shrink along the solve. Where a
+ * group was carried half folded, one can grow on the way, and the search can
+ * then settle on a later plan than the first that would do.
  */
 function withoutCostlyFolds(inputs: PickerInputs, budget: FoldingBudget, solve: Solve, smallest: number): FoldingSolution {
   const line = Math.max(smallest, budget.targetBudget);
@@ -246,27 +263,14 @@ class GreedyEngine implements GreedyState {
     this.tailChunkIds = inputs.tailChunkIds;
     this.headTokens = inputs.headTokens;
     this.tailTokens = inputs.tailTokens;
-    // Levels are carried one chunk at a time, so a summary can be carried for
-    // some of its chunks and not for others, as after an unpin: the others
-    // would render raw beside a recall that holds them, and count twice. Such
-    // a group starts where all of it can, as kv-control's carried frontier
-    // does. The chunks no raise moves keep their level and hold no group back.
-    const held = new Set<ChunkId>();
-    for (const c of this.chunkOrder) if (!this.isFoldable(c)) held.add(c.id);
-    projectToValidCut(this.resolutions, this.tree, this.chunkOrder, held, new Map(), held);
-  }
-
-  /** Whether a raise may move the chunk: it isn't in the head or tail window,
-   *  pinned or locked. */
-  private isFoldable(c: PickerChunk): boolean {
-    return !(c.pinned || c.lockedByAgent || this.headChunkIds.has(c.id) || this.tailChunkIds.has(c.id));
   }
 
   foldableMiddle(): readonly GreedyChunkView[] {
     if (this.foldableCache) return this.foldableCache;
     const out: GreedyChunkView[] = [];
     for (const c of this.chunkOrder) {
-      if (!this.isFoldable(c)) continue;
+      if (this.headChunkIds.has(c.id) || this.tailChunkIds.has(c.id)) continue;
+      if (c.pinned || c.lockedByAgent) continue;
       out.push(this.makeView(c));
     }
     this.foldableCache = out;
@@ -304,7 +308,9 @@ class GreedyEngine implements GreedyState {
     const targetLevel = summary.level;
     for (const id of summary.leafChunkIds) {
       const chunk = this.chunkById.get(id);
-      if (!chunk || !this.isFoldable(chunk)) continue;
+      if (!chunk) continue;
+      if (chunk.pinned || chunk.lockedByAgent) continue;
+      if (this.headChunkIds.has(id) || this.tailChunkIds.has(id)) continue;
       if (this.tree.ancestorAt(id, targetLevel)?.id !== groupRoot) continue;
       const current = this.resolutions.get(id) ?? 0;
       if (current < targetLevel) this.resolutions.set(id, targetLevel);
@@ -314,15 +320,47 @@ class GreedyEngine implements GreedyState {
   }
 
   /**
+   * Lower each group folded in part to levels its chunks share, as
+   * kv-control does with its carried levels (`projectToValidCut`). The
+   * chunks no raise moves keep their level and hold no group back. A summary
+   * one of them renders is sent whatever the rest of its group does, so a
+   * chunk that renders it too stays there: raw, it would be sent twice.
+   * Returns whether it lowered any.
+   */
+  unfoldPartialGroups(): boolean {
+    const foldable = this.foldableMiddle();
+    const held = new Set(this.chunkById.keys());
+    for (const c of foldable) held.delete(c.id);
+    const staying = new Set<SummaryId>();
+    for (const id of held) {
+      if (this.headChunkIds.has(id) || this.tailChunkIds.has(id)) continue;
+      const summary = this.tree.ancestorAt(id, this.resolutions.get(id) ?? 0);
+      if (summary) staying.add(summary.id);
+    }
+    const carried = this.snapshotResolutions();
+    projectToValidCut(this.resolutions, this.tree, this.chunkOrder, held, new Map(), held);
+    if (staying.size > 0) {
+      for (const c of foldable) {
+        for (let level = carried.get(c.id)!; level > c.currentResolution; level--) {
+          const summary = c.ancestorAt(level);
+          if (summary && staying.has(summary.id)) this.resolutions.set(c.id, level);
+        }
+      }
+    }
+    this.foldableCache = null;
+    this.tokenCacheValid = false;
+    return foldable.some((c) => c.currentResolution < carried.get(c.id)!);
+  }
+
+  /**
    * The levels, none above the current ones, that render in the fewest
    * tokens, and that token count. From the lowest level up, each summary's
    * chunks fold into it together unless it costs more than what they render
    * as below it; at the same cost the fold stays. A summary is free where a
    * chunk that can't move, one the agent locked, renders it already, and
    * what a chunk outside the group still renders isn't saved. So where some
-   * chunks of a group sit lower than the rest, as they can on a non-nested
-   * tree, a smaller plan can be missed; at the end of a solve that passes
-   * over, none do.
+   * chunks of a group sit lower than the rest, a smaller plan can be missed;
+   * at the end of a solve that passes over, none do.
    */
   cheapestLevels(): { levels: ReadonlyMap<ChunkId, number>; tokens: number } {
     const foldable = this.foldableMiddle();
