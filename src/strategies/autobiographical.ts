@@ -8733,7 +8733,6 @@ export class AutobiographicalStrategy implements ResettableStrategy {
   private auditAsStart(messages: ReadonlyArray<{ id: MessageId }>, store: MessageStoreView): void {
     const rebuild = (): void => {
       this.resetChunks();
-      this._ownedIdsCache = null;
       this.rebuildChunks(store);
     };
     const applied = store.getTokenCalibration?.();
