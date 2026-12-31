@@ -625,16 +625,19 @@ describe('compressionMergeSplitFallback: two instances sharing a store', () => {
     await reopened.fx.close();
   });
 
-  it("a removal that can't read the stored queue leaves it as it was, and the failed merge behind the others", async (t) => {
+  for (const unread of [false, true]) it(`a removal that ${unread ? "can't read" : 'reads'} the stored queue leaves the failed merge behind the others`, async (t) => {
     t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
-    const fx = await Fixture.grown('removal-unread', { mergeThreshold: 2 }, undefined, 36);
+    const fx = await Fixture.grown(`removal-behind-${unread}`, { mergeThreshold: 2 }, undefined, 36);
     const l1s = fx.inOrder(1);
     const queued = (): number[][] => fx.strategy.queue.map((m) => places(l1s, m.sourceIds));
     // The first pair's merge keeps failing.
     fx.state.respond = (r) => r.kind === 'merge' && r.text.includes('raw-0 ') ? failure({ type: 'network', retryable: true }) : undefined;
     await assert.rejects(fx.ticks(1), /zz provider failure/);
     assert.deepEqual(queued(), [[3, 4], [5, 6], [7, 8], [1, 2]], 'premise: the failed merge went behind the others');
-    await retractUnread(fx, l1s[5]!);
+    const failed = fx.strategy.queue.at(-1);
+    await (unread ? retractUnread : retractFirstOf)(fx, l1s[5]!);
+    assert.deepEqual(queued(), [[3, 4], [7, 8], [1, 2]], 'only the merge of the dropped summary goes');
+    assert.equal(fx.strategy.queue.at(-1), failed, 'and the failed one is still the same object, as a merge in flight has to be');
     t.mock.timers.setTime(Date.now() + 60_000);
     await assert.rejects(fx.ticks(6), /zz provider failure/);
     assert.deepEqual(fx.inOrder(2).map((m) => places(l1s, m.sourceIds)), [[3, 4], [7, 8]],
