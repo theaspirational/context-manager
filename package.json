@@ -23,6 +23,7 @@
     "typecheck": "tsc --noEmit",
     "pretest": "npm run build",
     "test": "node --test dist/test/*.test.js dist/test/adaptive/*.test.js",
+    "preversion": "node scripts/release-bump.mjs",
     "version": "node scripts/release-changelog.mjs && git add CHANGELOG.md changelog.d",
     "prepublishOnly": "npm run build",
     "prepare": "npm run build"
