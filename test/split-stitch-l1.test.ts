@@ -77,7 +77,7 @@ function managerContext(manager: ContextManager): StrategyContext {
   return (manager as unknown as { createStrategyContext(): StrategyContext }).createStrategyContext();
 }
 
-async function build(membrane: unknown, opts: { split?: boolean; placeholder?: boolean; n?: number; toolRound?: boolean; windowCap?: number; participant2?: string; spoof2?: string; preimages?: boolean; messages?: Array<[participant: string, content: ContentBlock[]]> } = {}) {
+async function build(membrane: unknown, opts: { split?: boolean; placeholder?: boolean; n?: number; toolRound?: boolean; windowCap?: number; participant2?: string; spoof2?: string; preimages?: boolean; recover?: boolean; messages?: Array<[participant: string, content: ContentBlock[]]> } = {}) {
   const strategy = new ProbeStrategy({
     compressionModel: 'same-model', targetChunkTokens: 100, recentWindowTokens: 0, headWindowTokens: 0,
     autoTickOnNewMessage: false, minChunkCharsForLLM: 0, mergeThreshold: 99,
@@ -85,6 +85,7 @@ async function build(membrane: unknown, opts: { split?: boolean; placeholder?: b
     compressionSplitFallback: opts.split, compressionSplitPlaceholder: opts.placeholder,
     ...(opts.windowCap !== undefined ? { compressionSplitMaxCallsPer10Min: opts.windowCap } : {}),
     ...(opts.preimages ? { persistMintPreimages: true } : {}),
+    ...(opts.recover ? { recoverLiteralThinkingWrappedCompression: true } : {}),
   } as never);
   const manager = await ContextManager.open({ path: freshPath(), strategy, membrane: membrane as never });
   // A chunk with a tool round waits until the host has declared its tools.
@@ -704,6 +705,7 @@ describe('split-stitch L1 fallback: a refused tool round', () => {
       ['a malformed answer', () => ({ stopReason: 'end_turn' })],
       ['an answer cut off', () => mock.answer('max_tokens', [text('half of')])],
       ['an empty answer', () => mock.answer('end_turn', [])],
+      ['an answer of thinking alone', () => mock.answer('end_turn', [text('<thinking>my own scratch</thinking>')])],
     ];
     for (const [ending, alone] of endings) {
       let asked = 0;
@@ -715,5 +717,81 @@ describe('split-stitch L1 fallback: a refused tool round', () => {
       assert.equal(fx.strategy.entries().length, 0, ending);
       assert.equal(fx.strategy.getCompressionQuarantineStatus().count, retried ? 0 : 1, `quarantined unless it is to be retried (${ending})`);
     }
+  });
+});
+
+describe('split-stitch L1 fallback: a piece that answers only a thinking preamble', () => {
+  after(cleanup);
+
+  const THINKING = '<thinking>only my own scratch, nothing to keep</thinking>';
+  type Stitched = { contentHash: string; calls: number; attempted: { calls: number; refused: number }; leaves: { successful: number }; parts: Array<{ range: [number, number]; kind: string; outcome?: string }> };
+  type Outcome = { curveLabel: string; outcome: string };
+
+  /** Refuses the whole four-message chunk; `answers` gives a piece's answer by the raw- numbers it holds, `piece <numbers>` otherwise. */
+  function scripted(answers: Record<string, string>) {
+    const asked: string[] = [];
+    const membrane = {
+      complete: async (request: NormalizedRequest) => {
+        const key = texts(request).flatMap((t) => /^raw-(\d+) /.exec(t)?.[1] ?? []).join('+');
+        if (key === '0+1+2+3') return { content: [], stopReason: 'refusal', usage: { inputTokens: 100, outputTokens: 0 }, raw: { response: {} } };
+        asked.push(key);
+        return { content: [text(answers[key] ?? `piece ${key}`)], stopReason: 'end_turn', usage: { inputTokens: 100, outputTokens: 20 }, details: {}, raw: { response: {} } };
+      },
+    } as never;
+    return { asked, membrane };
+  }
+  async function fold(answers: Record<string, string>, placeholder = false) {
+    const { asked, membrane } = scripted(answers);
+    const fx = await build(membrane, { split: true, placeholder });
+    await fx.strategy.run(fx.target, managerContext(fx.manager));
+    const outcomes = [...(fx.strategy as unknown as { readCompressionQuarantineProjection(): Map<string, { outcomes: Outcome[] }> }).readCompressionQuarantineProjection().values()][0]?.outcomes;
+    return { ...fx, asked, entry: fx.strategy.entries()[0], split: outcomes?.find((o) => o.curveLabel === 'split-stitch') };
+  }
+
+  it('is asked for again in halves, wherever it stands in the chunk', async () => {
+    const first = await fold({ '0+1': THINKING });
+    assert.deepEqual(first.asked, ['0+1', '0', '1', '2+3']);
+    assert.equal(first.entry?.content, 'piece 0\n\npiece 1\n\npiece 2+3');
+    const later = await fold({ '2+3': THINKING });
+    assert.deepEqual(later.asked, ['0+1', '2+3', '2', '3']);
+    assert.equal(later.entry?.content, 'piece 0+1\n\npiece 2\n\npiece 3');
+    const { attempted, leaves } = later.entry!.stitched as Stitched;
+    assert.deepEqual([attempted.calls, attempted.refused, leaves.successful], [4, 1, 3], 'its call is counted as discarded, not as a piece');
+    const discarded = later.strategy.details()!.usage.discardedAttempts;
+    assert.deepEqual(discarded, { attempts: 1, inputTokens: 100, outputTokens: 20 });
+  });
+
+  it('leaves the chunk raw where it is a single message, recorded as an empty answer', async () => {
+    for (const answers of [{ '0+1': THINKING, '0': THINKING }, { '2+3': THINKING, '3': THINKING }, { '2+3': THINKING, '3': '  ' }] as Array<Record<string, string>>) {
+      const fx = await fold(answers);
+      assert.equal(fx.entry, undefined);
+      assert.equal(fx.split?.outcome, 'unusable_empty');
+      assert.equal(fx.strategy.getCompressionQuarantineStatus().spans[0]?.latestOutcome, 'unusable_empty');
+    }
+  });
+
+  it('gets the placeholder an empty answer gets, which records why; with nothing else folded the chunk stays raw', async () => {
+    const fx = await fold({ '2+3': THINKING, '3': THINKING }, true);
+    const { parts } = fx.entry!.stitched as Stitched;
+    assert.deepEqual(parts.map((p) => [p.kind, p.range, p.outcome]), [['fold', [0, 1], undefined], ['fold', [2, 2], undefined], ['placeholder', [3, 3], 'unusable_empty']]);
+    assert.ok(!fx.entry!.content.includes('scratch') && fx.entry!.content.includes(`message id ${fx.ids[3]}`));
+    const none = await fold(Object.fromEntries(['0+1', '2+3', '0', '1', '2', '3'].map((k) => [k, THINKING])), true);
+    assert.equal(none.entry, undefined);
+    assert.equal(none.split?.outcome, 'unusable_empty');
+  });
+
+  it('keeps what follows the preamble, and stores the stitched pieces as they are', async () => {
+    // Each piece loses one leading block, as a whole chunk's answer does, and no more.
+    const quoted = '<thinking>a quoted block</thinking> was in the log';
+    const { entry } = await fold({ '0+1': `${THINKING}\n${quoted}`, '2+3': `${THINKING}\nthe rest` });
+    assert.equal(entry?.content, `${quoted}\n\nthe rest`);
+    assert.equal((entry!.stitched as Stitched).contentHash, createHash('sha256').update(JSON.stringify(entry!.content)).digest('hex'));
+  });
+
+  it('is unwrapped where recoverLiteralThinkingWrappedCompression is on, in every piece', async () => {
+    const { membrane } = scripted({ '0+1': '<thinking>first half</thinking>', '2+3': '<think>second half</think>' });
+    const fx = await build(membrane, { split: true, recover: true });
+    await fx.strategy.run(fx.target, managerContext(fx.manager));
+    assert.equal(fx.strategy.entries()[0]?.content, 'first half\n\nsecond half');
   });
 });

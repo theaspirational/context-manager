@@ -4440,7 +4440,7 @@ describe('tool-prose hoist admission', () => {
             : log.metadata?.curveLabel === 'source-only-final';
           const trace = logs.find(log => log.event === 'compression:attempt' && matches(log))?.metadata;
           assert.ok(trace);
-          assert.equal(trace.outcome, malformed ? 'provider_error' : fallback === 'split' ? 'success' : 'unusable_empty');
+          assert.equal(trace.outcome, malformed ? 'provider_error' : 'unusable_empty');
           if (malformed) assert.equal(trace.errorType, 'malformed_content');
           if (fallback === 'source-only') {
             const curve = logs.find(log => log.event === 'compression:curve-attempt' && matches(log))?.metadata;
@@ -4452,7 +4452,7 @@ describe('tool-prose hoist admission', () => {
       });
     }
 
-    for (const thinkingFirst of [false, true]) it(`thinking-only split parts trace success with wrapper recovery disabled (thinkingFirst=${thinkingFirst})`, async () => {
+    for (const thinkingFirst of [false, true]) it(`a thinking-only split part is no memory with wrapper recovery disabled (thinkingFirst=${thinkingFirst})`, async () => {
       const hidden = '<thinking>hidden</thinking>';
       const mock = flexibleMembrane([
         { stop: 'refusal' }, { stop: 'refusal' },
@@ -4466,14 +4466,10 @@ describe('tool-prose hoist admission', () => {
       try {
         const logs = await capture(fx);
         const parts = logs.filter(log => log.event === 'compression:attempt' && String(log.metadata?.curveLabel).startsWith('split:'));
-        assert.equal(parts.length, 2);
-        assert.ok(parts.every(log => log.metadata?.outcome === 'success'));
-        assert.equal(fx.target.compressed, true);
-        const memory = fx.strategy.summariesView().find(entry => entry.content.includes('first memory'));
-        assert.ok(memory, 'the raw thinking-only fold does not prevent stitching');
-        // Pins existing extraction behavior; a future fix may remove non-leading thinking blocks.
-        assert.equal(memory.content.includes(hidden), !thinkingFirst,
-          'post-stitch extraction removes only a leading thinking block; fold acceptance is unchanged');
+        assert.deepEqual(parts.map(log => log.metadata?.outcome), thinkingFirst ? ['unusable_empty'] : ['success', 'unusable_empty']);
+        assert.deepEqual(parts.at(-1)!.metadata?.response, { present: true, textChars: hidden.length }, 'the size of what it said, not the text');
+        assert.equal(fx.target.compressed, false);
+        assert.ok(!fx.strategy.summariesView().some(entry => entry.content.includes('first memory') || entry.content.includes(hidden)));
       } finally { fx.manager.close(); }
     });
 

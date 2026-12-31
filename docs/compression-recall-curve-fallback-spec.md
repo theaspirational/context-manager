@@ -307,8 +307,9 @@ ways:
 - the answer the ladder accepted strips to empty. The canonical stage's
   `end_turn` answer, or a later rung's `end_turn` answer with text, ends the
   ladder, and a thinking wrapper is stripped from its text only after that,
-  so an answer that strips to empty takes this exit whichever rung gave it.
-  After the canonical stage's, a recall variant's or split-stitch's, the
+  so an answer that strips to empty takes this exit whichever rung gave it,
+  except split-stitch, which strips each piece's answer before it keeps it.
+  After the canonical stage's or a recall variant's, the
   canonical's plain-prose retry is asked once, and the family exhausts if it
   ends without a summary too. After source-only-final's, a tool-prose
   hoist's or the fallback-model rung's, the family exhausts at once.
@@ -662,12 +663,14 @@ serialized, diagnostics use scalar plan diagnostics captured before dispatch, ex
 marked `requestIdentity: planned-fallback`; its hash, count and estimate describe
 the plan, while latency remains the elapsed attempt time. If both diagnostic
 constructions fail, the durable outcome remains but its attempt trace can be absent.
-Hoist and source-only answers that extract to empty are traced as `unusable_empty`.
-For otherwise valid split-part answers, outcomes instead classify the trimmed
-raw text the fold accepts, not text after summary extraction: empty raw text is `unusable_empty`; nonempty raw
-text is `success`, including `<thinking>hidden</thinking>` alone when wrapper
-recovery is disabled. That thinking-only part is accepted into the raw fold. This is existing fold behavior, not a change to
-acceptance; the stitched summary is still extracted before persistence.
+Hoist, source-only and split-part answers that extract to empty are traced as `unusable_empty`.
+A split part is extracted before it is accepted, so `<thinking>hidden</thinking>`
+alone, when wrapper recovery is disabled, is no part of the stitch: its range is
+split further, or ends as a part with no text does. Its trace also carries
+`response.textChars`, the size of what the model wrote, never the text. A
+split-stitch rung that ends on such a part is recorded as `unusable_empty`, and
+the entry's `stitched.parts` gives each placeholder the `outcome` of the answer
+it stands for. The stitched summary isn't extracted a second time.
 Stripped-versus-unstripped attribution of counted failures is per attempt,
 independent of logging. The flag starts clear, is set at stripped dispatch,
 stays set through rejection handling, and clears when the stripped call

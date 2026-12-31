@@ -1925,6 +1925,8 @@ interface CompressionAttemptTrace {
   persisted: boolean;
   outcome?: CompressionAttemptOutcome | 'success';
   errorType?: string;
+  /** Size of a split piece's answer that extraction left empty; log-only. */
+  response?: { present: boolean; textChars: number };
   admittedTokens?: number;
   budgetTokens?: number;
   /** The model the attempt was sent to, where it isn't the compression model (the fallback-model rung). */
@@ -13559,6 +13561,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     // Rungs within this chunk are sequential; never attribute through a shared error.
     let attemptStripped = false;
     let splitMeta: Record<string, unknown> | undefined;
+    let splitExtraction: { text: string; recoveredWholeWrapper: boolean } | undefined;
     let inFlightError: unknown;
     /** The ladder stopped for a policy block, to run again on the fallback model, which settles the in-flight call. */
     let blockedRerun: CompressionModelBlocked | undefined;
@@ -14756,8 +14759,6 @@ export class AutobiographicalStrategy implements ResettableStrategy {
           }, this.ns, quarantineRecord.chunkSourceHash);
         } else if (!fallbackResponse && !canonicalRejection && this.config.compressionSplitFallback === true && sourceOnlyFallbackRequest) {
           const leafHash = splitLeafHash;
-          const textOf = (m: { content: ContentBlock[] }): string =>
-            m.content.filter((b) => b.type === 'text').map((b) => (b as { text: string }).text).join('\n');
           const hasType = (m: { content: ContentBlock[] }, t: string): boolean => m.content.some((blk) => blk.type === t);
           const groupEnd = (i: number): number => {
             let j = i;
@@ -14782,7 +14783,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
               tools: ctx.tools,
             } as NormalizedRequest;
           };
-          type SplitPart = { range: [number, number]; kind: 'fold' | 'placeholder'; tokens: number; inputTokens?: number; requestHash?: string; responseContentHash?: string; contentHash: string; text: string };
+          type SplitPart = { range: [number, number]; kind: 'fold' | 'placeholder'; outcome?: CompressionAttemptOutcome; tokens: number; inputTokens?: number; requestHash?: string; responseContentHash?: string; contentHash: string; text: string };
           // Each part's share of the target is weighed by what it sends,
           // priced as the store prices it, images, tool calls and tool
           // results included: each message as buildSub sends it, thinking
@@ -14805,6 +14806,9 @@ export class AutobiographicalStrategy implements ResettableStrategy {
           const leafModels = new Set<string>();
           let successfulLeaves = 0;
           let modelReportedLeaves = 0;
+          let recoveredWholeWrapper = false;
+          /** How the last piece to fail did: what ended an abandoned rung, unless an error or a cap did. */
+          let lastFailure: CompressionAttemptOutcome | undefined;
           const splitStart = Date.now();
           let abortReason: string | undefined;
           const MAX_SPLIT_CALLS = this.config.compressionSplitMaxCallsPerChunk ?? 40;
@@ -14825,7 +14829,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
           const fold = async (a: number, b: number, attempt = true): Promise<boolean> => {
             if (abortReason) return false;
             const subset = chunk.messages.slice(a, b + 1);
-            let refused = false;
+            let failure: CompressionAttemptOutcome | undefined;
             if (attempt) {
             // A piece for a model blocked for this chunk is not sent
             // (runAttempt answers it as the block), so it is charged nothing:
@@ -14896,6 +14900,17 @@ export class AutobiographicalStrategy implements ResettableStrategy {
             }
             const assessment = this.assessFallbackCompressionResponse(res);
             const trace = attemptTraces[attemptTraces.length - 1]!;
+            // Each piece is read as any rung's answer is, before it is kept: one
+            // that was only a thinking preamble has said nothing of its messages.
+            const extracted = assessment.outcome === 'valid' ? extractSummaryText(assessment.response, trace) : undefined;
+            const txt = extracted?.text.trim() ?? '';
+            failure = assessment.outcome !== 'valid' ? assessment.outcome : txt ? undefined : 'unusable_empty';
+            trace.outcome = failure ?? 'success';
+            if (failure) {
+              lastFailure = failure;
+              // Its size, not its text: whether an empty answer was blank or only thinking.
+              if (assessment.outcome === 'valid') trace.response = summarizeTelemetryText(assessment.text);
+            }
             {
               const r = res as { usage?: { inputTokens?: number; outputTokens?: number }; details?: { usage?: { cacheCreationTokens?: number; cacheReadTokens?: number } } } | undefined;
               const u = r?.usage;
@@ -14908,7 +14923,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
                 attempted.cacheCreationTokens = (attempted.cacheCreationTokens ?? 0) + (du?.cacheCreationTokens ?? 0);
                 attempted.cacheReadTokens = (attempted.cacheReadTokens ?? 0) + (du?.cacheReadTokens ?? 0);
               }
-              if (assessment.outcome !== 'valid') {
+              if (failure) {
                 attempted.refused++;
                 if (cacheReported) {
                   discardedCache.seen = true;
@@ -14917,7 +14932,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
                 }
               }
             }
-            if (assessment.outcome === 'valid') {
+            if (assessment.outcome === 'valid' && !failure) {
               lastGood = assessment.response;
               inputTokens += assessment.response.usage?.inputTokens ?? 0;
               {
@@ -14928,20 +14943,11 @@ export class AutobiographicalStrategy implements ResettableStrategy {
                 successfulLeaves++;
                 if (d?.model?.actual) { modelReportedLeaves++; leafModels.add(`${d.model.actual}|${d.model.provider ?? ''}`); }
               }
-              // Classify trimmed raw text, not extracted summary text. With
-              // wrapper recovery disabled, even a thinking-only part is success
-              // and folded; extraction happens only after stitching (unchanged).
-              const txt = textOf(assessment.response).trim();
-              trace.outcome = txt ? 'success' : 'unusable_empty';
-              if (txt.length > 0) {
-                parts.push({ range: [a, b], kind: 'fold', tokens: assessment.response.usage?.outputTokens ?? Math.ceil(txt.length / 3), inputTokens: assessment.response.usage?.inputTokens ?? 0, requestHash: trace.requestHash, responseContentHash: sha256Json(assessment.response.content), contentHash: sha256Json(txt), text: txt });
-                return true;
-              }
-            } else {
-              trace.outcome = assessment.outcome;
-              refused = assessment.outcome === 'refusal';
-              if (assessment.outcome === 'provider_error') { trace.errorType = assessment.errorType; abortReason = `provider-error:${assessment.errorType ?? 'unclassified'}`; return false; }
+              if (extracted?.recoveredWholeWrapper) recoveredWholeWrapper = true;
+              parts.push({ range: [a, b], kind: 'fold', tokens: assessment.response.usage?.outputTokens ?? Math.ceil(txt.length / 3), inputTokens: assessment.response.usage?.inputTokens ?? 0, requestHash: trace.requestHash, responseContentHash: sha256Json(assessment.response.content), contentHash: sha256Json(txt), text: txt });
+              return true;
             }
+            if (assessment.outcome === 'provider_error') { trace.errorType = assessment.errorType; abortReason = `provider-error:${assessment.errorType ?? 'unclassified'}`; return false; }
             }
             // Refused (or empty): split at a lawful boundary, never inside a tool round.
             if (b > a) {
@@ -14952,14 +14958,14 @@ export class AutobiographicalStrategy implements ResettableStrategy {
                 // The whole range is one indivisible tool round: refused, one placeholder stands
                 // for all its messages, any text in them too, so neither a call nor a result is
                 // left without the other.
-                if (!refused || this.config.compressionSplitPlaceholder !== true) return false;
+                if (failure !== 'refusal' || this.config.compressionSplitPlaceholder !== true) return false;
                 const uses = subset.flatMap((m) => m.content.filter((blk) => blk.type === 'tool_use')) as Array<{ name: string }>;
                 // Counted, since a chunk can end before the round's last result.
                 const results = subset.reduce((n, m) => n + m.content.filter((blk) => blk.type === 'tool_result').length, 0);
                 // Only a name shaped like a tool's: the model wrote it, and it could hold any text.
                 const names = [...new Set(uses.map((use) => use.name))].filter((name) => /^[\w.:-]{1,128}$/.test(name));
                 const ph = `[Operator note — not the resident's words: ${subset.length} preserved messages with ${uses.length} tool call${uses.length === 1 ? '' : 's'} and ${results} result${results === 1 ? '' : 's'} (${names.length > 0 ? `${names.join(', ')}; ` : ''}message ids ${subset[0].id} to ${subset[subset.length - 1].id}) at this point were not summarized in this entry; their exact source remains in the record.]`;
-                parts.push({ range: [a, b], kind: 'placeholder', tokens: Math.ceil(ph.length / 3), contentHash: sha256Json(ph), text: ph });
+                parts.push({ range: [a, b], kind: 'placeholder', outcome: failure, tokens: Math.ceil(ph.length / 3), contentHash: sha256Json(ph), text: ph });
                 return true;
               }
               const cut = cuts.reduce((best, c) => (Math.abs(c - midWish) < Math.abs(best - midWish) ? c : best), cuts[0]);
@@ -14972,7 +14978,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
             // Structural author only: the store's participant field, never text that could be quoted or spoofed.
             const who = /^(user|assistant|system)$/i.test(m.participant) ? undefined : m.participant;
             const ph = `[Operator note — not the resident's words: one preserved message${who ? ` from ${who}` : ''} at this point (message id ${m.id}) was not summarized in this entry; its exact source remains in the record.]`;
-            parts.push({ range: [a, a], kind: 'placeholder', tokens: Math.ceil(ph.length / 3), contentHash: sha256Json(ph), text: ph });
+            parts.push({ range: [a, a], kind: 'placeholder', ...(failure ? { outcome: failure } : {}), tokens: Math.ceil(ph.length / 3), contentHash: sha256Json(ph), text: ph });
             return true;
           };
           let complete = false;
@@ -15069,6 +15075,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
             this.lastSplitDetails = synthetic.details;
             fallbackResponse = synthetic;
             response = synthetic;
+            splitExtraction = { text: stitchedText, recoveredWholeWrapper };
             splitMeta = { by: 'compressionSplitFallback', at: new Date().toISOString(), calls, attempted, leaves: { successful: successfulLeaves, modelReported: modelReportedLeaves, models: [...leafModels] }, compositeHash, contentHash, parts: partsMeta, placeholders };
             stitchedFoldRequestHashes = parts.flatMap((p) => (p.kind === 'fold' && p.requestHash ? [p.requestHash] : []));
             successfulTrace = {
@@ -15078,7 +15085,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
             this.diag.error(`[autobiographical] split-stitch fold stitched for chunk ${chunk.index}: ${parts.length} part(s), ${placeholders.length} placeholder(s), ${calls} call(s)`);
             logCompressionCall({ event: 'compression:split-stitch', operation: 'compress_l1', metadata: { quarantine_key: quarantineRecord.key, leaf_hash: leafHash, composite_hash: compositeHash, content_hash: contentHash, parts: partsMeta, placeholders, calls, attempted } }, this.ns, quarantineRecord.chunkSourceHash);
           } else {
-            const reason = abortReason ?? 'refused';
+            const endedEmpty = abortReason === undefined && lastFailure === 'unusable_empty';
+            const reason = abortReason ?? (endedEmpty ? 'unusable_empty' : 'refused');
             // A provider error, a piece's rejection or the rung's decision,
             // records its bare type, as every other rung's does (a decision's
             // is persistent-<class>, so the quarantine status reads it as
@@ -15089,7 +15097,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
             const splitOutcome: CompressionRefusalOutcomeRecord = {
               curveLabel: 'split-stitch',
               requestHash: leafHash,
-              outcome: rejectedAs !== undefined ? 'provider_error' : 'refusal',
+              outcome: rejectedAs !== undefined ? 'provider_error' : endedEmpty ? 'unusable_empty' : 'refusal',
               ...(abortReason ? { errorType: rejectedAs ?? abortReason } : {}),
             };
             noteOutcome(splitOutcome);
@@ -15119,9 +15127,10 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       // progress: an end_turn whose text stripped to empty (recorded below
       // before the plain-prose rung was interrupted). It has no text.
       let acceptedResponse = response as NormalizedResponse | undefined;
-      let extraction = acceptedResponse
+      // A stitch's pieces were each extracted already; what they say is stored as it is.
+      let extraction = splitExtraction ?? (acceptedResponse
         ? extractSummaryText(acceptedResponse, successfulTrace)
-        : { text: '', recoveredWholeWrapper: false };
+        : { text: '', recoveredWholeWrapper: false });
       let summaryText = extraction.text;
       if (successfulTrace) {
         successfulTrace.outcome = summaryText.trim() ? 'success' : 'unusable_empty';
