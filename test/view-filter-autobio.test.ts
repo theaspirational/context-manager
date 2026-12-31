@@ -19,10 +19,12 @@
  *     would update it knowingly. A summary whose sources are all hidden stays
  *     stored too, though adaptive resolution doesn't render it meanwhile.
  *
- *  3. What takes content out of memory is a branch from before it entered
- *     (#91). A filter leaves every summary that carries it, and a removal, at
- *     most, drops those that cover the message: later summaries, written with
- *     those in view, still repeat it.
+ *  3. What takes content out of memory is a branch cut before it was stored
+ *     (#91), which a message older than the content doesn't always give: one
+ *     presented again since is cut at that later presentation. A filter
+ *     leaves every summary that carries it, and a removal, at most, drops
+ *     those that cover the message: later summaries, written with those in
+ *     view, still repeat it.
  */
 import { describe, it, after } from 'node:test';
 import assert from 'node:assert';
@@ -209,7 +211,7 @@ describe('viewFilter under AutobiographicalStrategy', () => {
 
     for (const presents of [false, true]) {
       const name = `${adaptiveResolution ? 'adaptive' : 'plain'}, ${presents ? 'presented' : 'legacy'}`;
-      it(`only a branch from before the content entered is free of it: a filter or a removal isn't (${name})`, async () => {
+      it(`only a branch cut before the content was stored is free of it: a filter or a removal isn't (${name})`, async () => {
         const path = freshPath();
         const { membrane } = mockMembrane();
         const open = (viewFilter?: (m: { id: string }) => boolean) =>
@@ -237,6 +239,7 @@ describe('viewFilter under AutobiographicalStrategy', () => {
         // Stored after those summaries, so a branch at it holds them.
         const before = add(100, 'plain');
         const secret = add(101, SECRET);
+        const stored = manager.getMessage(secret)!.sequence;
         for (let i = 102; i < 400; i++) add(i, 'plain');
         await drain(manager);
 
@@ -264,9 +267,21 @@ describe('viewFilter under AutobiographicalStrategy', () => {
         assert.ok(later.some((id) => left.includes(id)), 'later ones that repeat it stay');
         assert.ok((await compiled(manager)).includes(SECRET), 'and still compile');
 
-        // A branch from before the message: the older memory, without it.
+        assert.ok(manager.branchSequenceOf(before) < stored, 'precondition: this cut is before the content');
+        const clean = manager.branchAt(before, 'clean');
+        if (presents) {
+          // Presented again, the same message is cut after the content.
+          manager.retractRows([before]);
+          manager.presentRows([before]);
+          assert.ok(manager.branchSequenceOf(before) > stored, 'the cut is now after the content');
+          await manager.switchBranch(manager.branchAt(before, 'late'));
+          assert.ok(carriers(manager).length > 0, 'so summaries on that branch carry it');
+          assert.ok((await compiled(manager)).includes(SECRET), 'and so does its context');
+        }
+
+        // The branch cut before the message: the older memory, without it.
         // Read before any tick, which could write the older summaries anew.
-        await manager.switchBranch(manager.branchAt(before));
+        await manager.switchBranch(clean);
         assert.deepEqual(idsOf(summaries(manager)), older, 'the branch keeps the summaries from before');
         assert.equal(manager.getMessage(secret), null, 'and does not hold the message');
         assert.equal(carriers(manager).length, 0, 'no summary on it carries the content');

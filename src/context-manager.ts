@@ -186,10 +186,12 @@ interface ContextManagerBaseConfig {
    * hidden from its first instant and can never have been summarized.
    *
    * To excise content that may already have been folded into memory, branch
-   * the chronicle before it entered: `branchAt` a message that was in the
-   * window before the content was stored, then `switchBranch` (strategy
-   * state follows the branch). Removing the message isn't enough. In legacy
-   * mode `removeMessage` leaves the summaries as they are. Once a host
+   * the chronicle before the content was first stored, then `switchBranch`
+   * (strategy state follows the branch). For `branchAt(id)`, check that
+   * `branchSequenceOf(id)` is before that point: once a host presents rows,
+   * an earlier message can be cut where it was last presented, which may be
+   * after the content. Removing the message isn't enough. In legacy mode
+   * `removeMessage` leaves the summaries as they are. Once a host
    * presents rows, a removal takes the row out of the window too, and the
    * strategy is told (ContextStrategy.onRetracted): a strategy that folds
    * rows, such as the autobiographical one, lets go of what covers it, but
@@ -299,9 +301,11 @@ export interface DeriveContextOptions {
    * the fork's name) passes the composed predicate here, so the first compile
    * already reads through it. A predicate isn't part of the derivation
    * record: reopening takes it again (ReopenDerivedOptions.viewFilter).
-   * A row it hides that the parent did fold stays in the summaries the
-   * child inherits. To leave content out of those, derive from before it
-   * entered (`atSequence`).
+   * With AutobiographicalStrategy, a row it hides that the parent did fold
+   * stays in the summaries the child inherits; with KnowledgeStrategy, the
+   * derive can fail or drop merged summaries instead (see its doc). To leave
+   * content out of the summaries, derive from before it was first stored
+   * (`atSequence`).
    */
   viewFilter?: (message: StoredMessage) => boolean;
   debugLogContext?: boolean;
@@ -342,8 +346,9 @@ export interface ReopenDerivedOptions {
   tokenEstimator?: (text: string) => number;
   /**
    * The view the derived manager read through: the one given to `derive`,
-   * else the parent's exclusion predicate, if it had one. One that hides
-   * more leaves the stored summaries as they are.
+   * else the parent's exclusion predicate, if it had one. With
+   * AutobiographicalStrategy, one that hides more leaves the stored
+   * summaries as they are; KnowledgeStrategy is an exception (see its doc).
    */
   viewFilter?: (message: StoredMessage) => boolean;
   debugLogContext?: boolean;
