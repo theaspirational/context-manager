@@ -2068,6 +2068,14 @@ function normalizePinLevels(opts?: PinLevelOptions): { level?: number; maxLevel?
   return maxLevel !== undefined ? { maxLevel } : {};
 }
 
+/** Which of a stored pin's levels `normalizePinLevels` drops as invalid. */
+function invalidPinLevels(pin: ProtectedRange): Array<'level' | 'maxLevel'> {
+  return (['level', 'maxLevel'] as const).filter((key) => {
+    const value = pin?.[key];
+    return value !== undefined && normalizePinLevels({ [key]: value })[key] === undefined;
+  });
+}
+
 /** The fold bound a pinned message position resolves to (the strategy's
  *  `resolvedPinBounds`): raw, a fixed level, or a depth cap. */
 export type ResolvedPinBound = 'raw' | { level: number } | { maxLevel: number };
@@ -4205,8 +4213,26 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     const pinsState = this.store.getStateJson(this.pinsStateId);
     if (pinsState && typeof pinsState === 'object' && Array.isArray((pinsState as { pins?: unknown }).pins)) {
       const ps = pinsState as { pins: ProtectedRange[]; counter?: number };
-      this.pins = ps.pins;
       this.pinIdCounter = typeof ps.counter === 'number' ? ps.counter : ps.pins.length;
+      // pinRange and markDocument store only valid levels, so one that isn't
+      // is damage or a hand edit: it goes, as at pin time, and the pin keeps
+      // its other level if that is valid, or else is raw.
+      const repairs: string[] = [];
+      this.pins = ps.pins.map((pin) => {
+        const bad = invalidPinLevels(pin);
+        if (bad.length === 0) return pin;
+        const { level: _level, maxLevel: _maxLevel, ...rest } = pin;
+        const kept = normalizePinLevels(pin);
+        const label = pin.name ? `${pin.id} ("${pin.name}")` : pin.id;
+        const now = kept.level !== undefined ? `level ${kept.level}`
+          : kept.maxLevel !== undefined ? `maxLevel ${kept.maxLevel}` : 'raw';
+        repairs.push(`${label} lost ${bad.map((key) => `${key} ${JSON.stringify(pin[key])}`).join(' and ')} and is now ${now}`);
+        return { ...rest, ...kept };
+      });
+      if (repairs.length > 0) {
+        this.store.setStateJson(this.pinsStateId, { pins: this.pins, counter: this.pinIdCounter });
+        this.diag.warn(`[autobiographical] dropped stored pin levels that aren't non-negative integers: ${repairs.join('; ')}`);
+      }
     } else {
       this.pins = [];
       this.pinIdCounter = 0;

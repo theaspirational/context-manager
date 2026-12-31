@@ -10,6 +10,7 @@
 import { describe, it, before, after, beforeEach } from 'node:test';
 import assert from 'node:assert';
 import { rmSync, existsSync } from 'node:fs';
+import { JsStore } from '@animalabs/chronicle';
 import { ContextManager, AutobiographicalStrategy } from '../src/index.js';
 import type { ContentBlock } from '@animalabs/membrane';
 import type { SummaryEntry } from '../src/types/index.js';
@@ -246,5 +247,122 @@ describe('AutobiographicalStrategy — pins / documents (gap #3)', () => {
       assert.equal(pin!.level, 3, 'level bound persisted across reopen');
       manager.close();
     }
+  });
+
+  // ---- Stored levels a load can't use (#382) ----
+
+  const openKvUnified = () => ContextManager.open({
+    path: TEST_STORE_PATH,
+    strategy: new TestableStrategy({
+      adaptiveResolution: true,
+      foldingStrategy: 'kv-unified',
+      autoTickOnNewMessage: false,
+      headWindowTokens: 0,
+      recentWindowTokens: 0,
+      kvUnified: {
+        policy: {
+          alpha: 0.7, budgetLowRatio: 0.5, budgetHighRatio: 0.9, budgetUnderLambda: 10, budgetOverLambda: 10,
+          cacheLambda: 1, cacheScale: 1000, cacheReadPrice: 0.1, cacheWritePrice: 1.25,
+          continuityLambda: 1, continuityScale: 1000, continuityRecencyHalfLifeTokens: 1000,
+          continuityRecencyFloor: 0.2, continuityStableHalfLife: 10, continuityStableFloor: 0.25,
+        },
+        tokenBucketSize: 100, continuityBucketSize: 100, fidelityBucketSize: 100, labelCeiling: 10_000,
+        adoptEpsilon: 0, treeifyNonContiguousSummaries: false, preserveGapBearingSummaries: false,
+      },
+    }),
+  });
+
+  /** Read the stored pins state with the store closed, and write back what `edit` makes of it. */
+  function storedPins(edit?: (pins: Array<Record<string, unknown>>) => void): { pins: Array<Record<string, unknown>>; counter: number } {
+    const store = JsStore.openOrCreate({ path: TEST_STORE_PATH });
+    try {
+      const id = store.listStates().map((s) => s.id).find((s) => s.endsWith('autobio:pins'))!;
+      const state = store.getStateJson(id) as { pins: Array<Record<string, unknown>>; counter: number };
+      if (edit) {
+        edit(state.pins);
+        store.setStateJson(id, state);
+        store.sync();
+      }
+      return state;
+    } finally {
+      store.close();
+    }
+  }
+
+  /** Open under kv-unified, compile, and return the pins and the warnings about their levels. */
+  async function reopen(): Promise<{ pins: unknown[]; texts: string[]; warnings: string[] }> {
+    const warnings: string[] = [];
+    const original = console.warn;
+    console.warn = (...args: unknown[]) => { warnings.push(args.map(String).join(' ')); };
+    try {
+      const manager = await openKvUnified();
+      try {
+        const pins = structuredClone(manager.listPins()) as unknown[];
+        const { messages } = await manager.compile({ maxTokens: 1_000_000, reserveForResponse: 0 });
+        const texts = messages.flatMap((m) => m.content.map((b) => (b.type === 'text' ? b.text : b.type)));
+        return { pins, texts, warnings: warnings.filter((w) => w.includes('stored pin levels')) };
+      } finally {
+        manager.close();
+      }
+    } finally {
+      console.warn = original;
+    }
+  }
+
+  const TEXTS = ['zero', 'one', 'two', 'three'];
+  async function seedPin(): Promise<void> {
+    const manager = await openKvUnified();
+    const ids = TEXTS.map((text, i) => manager.addMessage(i % 2 ? 'assistant' : 'user', textBlock(text)));
+    manager.pinAtLevel(ids[1]!, ids[2]!, 1, { name: 'keep' });
+    manager.close();
+  }
+
+  for (const [stored, kept, line] of [
+    [{ level: -1 }, {}, 'lost level -1 and is now raw'],
+    [{ level: 1.5 }, {}, 'lost level 1.5 and is now raw'],
+    [{ level: null }, {}, 'lost level null and is now raw'],
+    [{ maxLevel: 1.5 }, {}, 'lost maxLevel 1.5 and is now raw'],
+    [{ level: 1.5, maxLevel: 2 }, { maxLevel: 2 }, 'lost level 1.5 and is now maxLevel 2'],
+    [{ level: 1, maxLevel: null }, { level: 1 }, 'lost maxLevel null and is now level 1'],
+    [{ level: 1.5, maxLevel: -1 }, {}, 'lost level 1.5 and maxLevel -1 and is now raw'],
+  ] as const) {
+    it(`a load repairs a stored pin with ${JSON.stringify(stored)}, and kv-unified compiles`, async () => {
+      await seedPin();
+      let expected: Record<string, unknown> = {};
+      storedPins((pins) => {
+        const { level: _level, ...rest } = pins[0]!;
+        pins[0] = { ...rest, ...stored };
+        expected = { ...rest, ...kept };
+      });
+
+      const first = await reopen();
+      assert.deepEqual(first.pins, [expected]);
+      assert.deepEqual(first.texts, TEXTS);
+      assert.equal(first.warnings.length, 1);
+      assert.ok(first.warnings[0]!.includes(`: pin-0 ("keep") ${line} ns=`), first.warnings[0]);
+      assert.deepEqual(storedPins(), { pins: [expected], counter: 1 }, 'the repair is written back');
+
+      assert.deepEqual((await reopen()).warnings, [], 'and so is not made again');
+    });
+  }
+
+  it('a load names every pin it repairs in one warning, and leaves pins with valid levels as stored', async () => {
+    await seedPin();
+    const { pins: before } = storedPins((pins) => {
+      const { level: _level, name: _name, ...pin } = pins[0]!;
+      pins.splice(0, 1,
+        { ...pin, id: 'pin-a', level: 1.5 },
+        { ...pin, id: 'pin-b', level: 0 },
+        { ...pin, id: 'pin-c', level: 2, maxLevel: 3 },
+        { ...pin, id: 'pin-d' },
+        { ...pin, id: 'pin-e', maxLevel: -1 });
+    });
+
+    const { pins, warnings } = await reopen();
+    const { level: _a, ...a } = before[0]!;
+    const { maxLevel: _e, ...e } = before[4]!;
+    assert.deepEqual(pins, [a, before[1], before[2], before[3], e]);
+    assert.equal(warnings.length, 1);
+    assert.ok(warnings[0]!.includes(': pin-a lost level 1.5 and is now raw; pin-e lost maxLevel -1 and is now raw ns='), warnings[0]);
   });
 });
