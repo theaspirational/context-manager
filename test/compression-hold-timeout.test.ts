@@ -196,10 +196,45 @@ describe('compression hold timeouts', () => {
         assert.strictEqual(notified, 1);
         assert.deepStrictEqual(unhandled, [], 'no unhandled rejection');
         assert.deepStrictEqual(
-          errors.map((args) => args.map(String)),
+          // Only the hook's lines: CM_CACHE_DIAG=1 logs others to console.error.
+          errors.map((args) => args.map(String)).filter(([line]) => line.startsWith('Strategy onCompressionHoldsReleased failed:')),
           [['Strategy onCompressionHoldsReleased failed: ns=agents/zz-holds', 'Error: hook failed']],
           "logged once, with the manager's namespace",
         );
+      } finally {
+        console.error = orig;
+        process.off('unhandledRejection', onUnhandled);
+        m.close();
+      }
+    });
+  }
+
+  for (const [kind, fail] of [
+    ['throws', () => { throw new Error('hook failed'); }],
+    ['rejects', () => Promise.reject(new Error('hook failed'))],
+  ] as const) {
+    it(`a log call that throws when onCompressionHoldsReleased ${kind} does not escape`, async () => {
+      const strategy = new (class extends PassthroughStrategy {
+        onCompressionHoldsReleased(_ctx: StrategyContext): unknown { return fail(); }
+      })();
+      const m = await ContextManager.open({ path: PATH, strategy });
+      const unhandled: string[] = [];
+      const onUnhandled = (err: unknown) => { unhandled.push(String(err)); };
+      let attempts = 0;
+      const orig = console.error;
+      process.on('unhandledRejection', onUnhandled);
+      console.error = (...args: unknown[]) => {
+        if (!String(args[0]).startsWith('Strategy onCompressionHoldsReleased failed:')) return;
+        attempts++;
+        throw new Error('log failed');
+      };
+      try {
+        const id = m.addMessage('User', [{ type: 'text', text: 'a' }], undefined, undefined, { holdCompression: true });
+        assert.doesNotThrow(() => m.releaseCompression([id]));
+        assert.strictEqual(m.getCompressionHolds().size, 0);
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        assert.strictEqual(attempts, 1);
+        assert.deepStrictEqual(unhandled, [], 'no unhandled rejection');
       } finally {
         console.error = orig;
         process.off('unhandledRejection', onUnhandled);
