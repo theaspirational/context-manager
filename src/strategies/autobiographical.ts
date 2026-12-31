@@ -3811,6 +3811,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
   /** Drop every branch-derived mirror without touching durable state. */
   private clearBranchMirrors(): void {
     this.chunks = [];
+    this.auditFrontier = [];
     this.pendingCompression = null;
     this.pendingCompressionWork = null;
     this.compressionQueue = [];
@@ -8116,6 +8117,10 @@ export class AutobiographicalStrategy implements ResettableStrategy {
   private _storeOrder = new Map<MessageId, number>();
   /** The listing `_storeOrder` was built from; undefined means none supplied. */
   private _storeOrderSource: ReadonlyArray<{ id: MessageId }> | undefined;
+  /** Audit-only opens: the messages no record owns that the last rebuild
+   *  would have chunked (rebuildChunks), which only ownedMembers reads. No
+   *  chunk, record or queued work stands for them. */
+  private auditFrontier: MessageId[] = [];
   /** Load-time audit result (see assertStoreTopology). */
   private topologyViolations: TopologyViolation[] = [];
 
@@ -8216,11 +8221,14 @@ export class AutobiographicalStrategy implements ResettableStrategy {
 
   /** Owned message ids, chunk members first, then live L1 sources: ownership
    *  authority is chunk members ∪ live L1 sourceIds (an L1 is coverage even
-   *  where its chunk record is missing; see ownedMessageIds). */
+   *  where its chunk record is missing; see ownedMessageIds). In an
+   *  audit-only open the messages a start would chunk count as chunk
+   *  members (auditFrontier). */
   private ownedMembers(): { members: MessageId[]; chunkMember: Set<MessageId> } {
     const chunkMember = new Set<MessageId>();
     const members: MessageId[] = [];
     for (const ch of this.chunks) for (const m of ch.messages) if (!chunkMember.has(m.id)) { chunkMember.add(m.id); members.push(m.id); }
+    for (const id of this.auditFrontier) if (!chunkMember.has(id)) { chunkMember.add(id); members.push(id); }
     const seen = new Set(chunkMember);
     for (const id of this.liveL1Ids()) {
       const s = this.summaryById(id);
@@ -22403,6 +22411,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
   /** Empty the chunk list and its queue for a rebuild: an attempt in flight finds its queue superseded. */
   protected resetChunks(): void {
     this.chunks = [];
+    this.auditFrontier = [];
     this.compressionQueue = [];
     this.compressionQueueGeneration++;
     this.toolsDeferredChunks.clear();
@@ -22521,11 +22530,9 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     // ---- 3. Chunk the frontier: compressible messages not owned by any record. ----
     // An audit-only open never mints records: its head window and chunk size
     // are not the resident's, and a record written here would be compressed
-    // by the resident at its next boot.
-    if (this.config.auditOnly) {
-      this.orderCompressionQueue();
-      return;
-    }
+    // by the resident at its next boot. It notes which messages the chunks
+    // would own (auditFrontier), so that the topology audit finds the holes
+    // a start under this config finds.
     const messagesToChunk = this.getCompressibleMessages(store, consumed);
     const livePosition = position;
 
@@ -22537,6 +22544,13 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     // by the size-based close and the subclass boundary hint below — both
     // persist the boundary identically.
     const closeCurrent = (endExclusive: number): void => {
+      if (this.config.auditOnly) {
+        for (const m of currentChunk) this.auditFrontier.push(m.id);
+        currentChunk = [];
+        currentTokens = 0;
+        chunkFilteredStart = endExclusive;
+        return;
+      }
       const chunk: Chunk = {
         index: this.chunks.length,
         startIndex: chunkFilteredStart,
@@ -22634,6 +22648,11 @@ export class AutobiographicalStrategy implements ResettableStrategy {
 
     // NOTE: no trailing-partial chunk. An unclosed chunk is not a chunk —
     // it compresses only after the running sum closes it.
+
+    if (this.config.auditOnly) {
+      this.orderCompressionQueue();
+      return;
+    }
 
     // ---- 4. L1 holdback: keep the newest X closed chunks out of the
     // speculative queue (default 1). The chunk at the live edge is the one
@@ -25570,6 +25589,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
   private saveDryRunState(store: MessageStoreView): () => void {
     const saved = {
       chunks: this.chunks,
+      auditFrontier: this.auditFrontier,
       compressionQueue: this.compressionQueue,
       compressionQueueGeneration: this.compressionQueueGeneration,
       // The dry rebuild orders its queue (orderCompressionQueue), which prunes
@@ -25607,6 +25627,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     };
     return () => {
       this.chunks = saved.chunks;
+      this.auditFrontier = saved.auditFrontier;
       this.compressionQueue = saved.compressionQueue;
       this.compressionQueueGeneration = saved.compressionQueueGeneration;
       this.compressionFailureOrder = saved.compressionFailureOrder;

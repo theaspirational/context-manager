@@ -1,4 +1,5 @@
 import { DEFAULT_RUNS_CONFIG, type RepairRunsConfig } from '../src/repair/topology.js';
+import { DEFAULT_AUTOBIOGRAPHICAL_CONFIG, type AutobiographicalConfig } from '../src/types/strategy.js';
 
 export const RUNS_USAGE =
   '    --merge-threshold <n>        mergeThreshold (6)\n' +
@@ -31,16 +32,17 @@ export function positionalArg(args: readonly string[], valueFlags: readonly stri
   return found[0];
 }
 
+function count(args: readonly string[], name: string, fallback: number): number | { error: string } {
+  const raw = flagValue(args, name);
+  if (raw === undefined) return fallback;
+  if (typeof raw !== 'string') return raw;
+  const n = Number(raw);
+  return Number.isInteger(n) && n >= 0 ? n : { error: `${name} must be a whole number, got ${raw}` };
+}
+
 export function runsFromArgs(args: readonly string[]): RepairRunsConfig | { error: string } {
-  const count = (name: string, fallback: number): number | { error: string } => {
-    const raw = flagValue(args, name);
-    if (raw === undefined) return fallback;
-    if (typeof raw !== 'string') return raw;
-    const n = Number(raw);
-    return Number.isInteger(n) && n >= 0 ? n : { error: `${name} must be a whole number, got ${raw}` };
-  };
-  const mergeThreshold = count('--merge-threshold', DEFAULT_RUNS_CONFIG.mergeThreshold);
-  const mergeMaxSourceSpanMessages = count('--merge-max-span', DEFAULT_RUNS_CONFIG.mergeMaxSourceSpanMessages);
+  const mergeThreshold = count(args, '--merge-threshold', DEFAULT_RUNS_CONFIG.mergeThreshold);
+  const mergeMaxSourceSpanMessages = count(args, '--merge-max-span', DEFAULT_RUNS_CONFIG.mergeMaxSourceSpanMessages);
   if (typeof mergeThreshold !== 'number') return mergeThreshold;
   if (typeof mergeMaxSourceSpanMessages !== 'number') return mergeMaxSourceSpanMessages;
   const holds = flagValue(args, '--merge-hold');
@@ -63,4 +65,29 @@ export function runsLine(runs: RepairRunsConfig): string {
     `mergeHoldSummaryIds ${runs.mergeHoldSummaryIds.length ? runs.mergeHoldSummaryIds.join(',') : 'none'}, ` +
     `speculativeProduction ${runs.speculativeProduction ? 'on' : 'off'} ` +
     `(carryStrandedSummaries ${runs.carryStrandedSummaries ? 'on' : 'off'}; pass the resident's own; see --help)`;
+}
+
+/** The resident settings that mainly decide which messages no record owns a start chunks, so which holes its topology audit finds. */
+export type ChunkingConfig = Pick<AutobiographicalConfig, 'headWindowTokens' | 'recentWindowTokens' | 'targetChunkTokens'>;
+
+export const CHUNKING_USAGE =
+  '    --head-window-tokens <n>     headWindowTokens (0)\n' +
+  '    --recent-window-tokens <n>   recentWindowTokens (30000)\n' +
+  '    --target-chunk-tokens <n>    targetChunkTokens (3000)';
+
+export const CHUNKING_VALUE_FLAGS = ['--head-window-tokens', '--recent-window-tokens', '--target-chunk-tokens'] as const;
+
+export function chunkingFromArgs(args: readonly string[]): ChunkingConfig | { error: string } {
+  const headWindowTokens = count(args, '--head-window-tokens', DEFAULT_AUTOBIOGRAPHICAL_CONFIG.headWindowTokens);
+  const recentWindowTokens = count(args, '--recent-window-tokens', DEFAULT_AUTOBIOGRAPHICAL_CONFIG.recentWindowTokens);
+  const targetChunkTokens = count(args, '--target-chunk-tokens', DEFAULT_AUTOBIOGRAPHICAL_CONFIG.targetChunkTokens);
+  if (typeof headWindowTokens !== 'number') return headWindowTokens;
+  if (typeof recentWindowTokens !== 'number') return recentWindowTokens;
+  if (typeof targetChunkTokens !== 'number') return targetChunkTokens;
+  return { headWindowTokens, recentWindowTokens, targetChunkTokens };
+}
+
+export function chunkingLine(chunking: ChunkingConfig): string {
+  return `chunking settings the topology audit read for messages no chunk owns: headWindowTokens ${chunking.headWindowTokens}, ` +
+    `recentWindowTokens ${chunking.recentWindowTokens}, targetChunkTokens ${chunking.targetChunkTokens} (pass the resident's own; see --help)`;
 }

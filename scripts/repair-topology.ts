@@ -4,7 +4,7 @@
  * on-disk state lags its process.
  *
  * Usage:
- *   node dist/scripts/repair-topology.js <store-path> --namespace <ns> [--apply] [--release-head[=moved|all]] [--release-head-limit <n>] [--mode lossless|compact|rebuild] [--rebuild-since <messageId|ISO date>] [--json] [--messages-state <id>] [run settings]
+ *   node dist/scripts/repair-topology.js <store-path> --namespace <ns> [--apply] [--release-head[=moved|all]] [--release-head-limit <n>] [--mode lossless|compact|rebuild] [--rebuild-since <messageId|ISO date>] [--json] [--messages-state <id>] [chunking settings] [run settings]
  *
  * Both opens (verification, and the audit) are audit-only: they enqueue no
  * merges, and mint chunk records only as every open migrates a store that
@@ -77,7 +77,14 @@
  * slot, as before.
  *
  * After --apply the store is reopened with topologyPolicy 'reject'; the run
- * fails if the audit still finds a crossed summary.
+ * fails if the audit still finds a crossed summary. That audit also counts
+ * the messages no record owns that a start would chunk, which the plan
+ * doesn't: it fails where a summary spans such messages, those a split L1
+ * released among them. Pass the resident's --head-window-tokens,
+ * --recent-window-tokens and --target-chunk-tokens, which mainly decide
+ * which messages those are (see audit-topology). A start records those
+ * messages as chunks even where it then refuses the store, and a repair
+ * after that plans over them.
  * Exit 0 = nothing crossed is left, or a dry run's plan leaves nothing
  * crossed (nothing to do, a dry run, or applied and verified);
  * a summary listed as `STILL STRANDED …` doesn't change it. 2 = plan
@@ -85,16 +92,16 @@
  */
 
 import { JsStore } from '@animalabs/chronicle';
-import { ContextManager, AutobiographicalStrategy } from '../src/index.js';
+import { ContextManager, AutobiographicalStrategy, StoreTopologyError } from '../src/index.js';
 import { loadedAsWritten, planTopologyRepair, type RepairInputs, type RepairRecord, type RepairSummary } from '../src/repair/topology.js';
 import { compressionQuarantineHolds } from '../src/strategies/autobiographical.js';
 import { releasedRecordsLine, summaryIdCounterPast } from '../src/strategies/settle-summaries.js';
-import { flagValue, positionalArg, runsFromArgs, runsLine, RUN_VALUE_FLAGS, RUNS_USAGE } from './run-flags.js';
+import { flagValue, positionalArg, runsFromArgs, runsLine, RUN_VALUE_FLAGS, RUNS_USAGE, chunkingFromArgs, chunkingLine, CHUNKING_VALUE_FLAGS, CHUNKING_USAGE } from './run-flags.js';
 import { WindowIndex } from '../src/window-index.js';
 import type { StoredMessage } from '../src/types/index.js';
 
 const args = process.argv.slice(2);
-const positional = positionalArg(args, ['--namespace', '--release-head-limit', '--mode', '--rebuild-since', '--messages-state', ...RUN_VALUE_FLAGS]);
+const positional = positionalArg(args, ['--namespace', '--release-head-limit', '--mode', '--rebuild-since', '--messages-state', ...RUN_VALUE_FLAGS, ...CHUNKING_VALUE_FLAGS]);
 if (typeof positional === 'object') { console.error(positional.error); process.exit(1); }
 const storePath = positional;
 const flag = (name: string): string | undefined => {
@@ -104,7 +111,8 @@ const flag = (name: string): string | undefined => {
 };
 const namespace = flag('--namespace');
 const USAGE = 'usage: repair-topology <store-path> --namespace <ns> [--apply] [--release-head[=moved|all]] [--release-head-limit <n>] [--mode lossless|compact|rebuild] [--rebuild-since <messageId|ISO date>] [--json] [--messages-state <id>]\n' +
-  '  rebuild reads these resident settings, which change which summaries stand alone (pass them as the resident has them):\n' + RUNS_USAGE;
+  '  rebuild reads these resident settings, which change which summaries stand alone (pass them as the resident has them):\n' + RUNS_USAGE + '\n' +
+  '  the check after --apply reads these, for messages no chunk owns yet:\n' + CHUNKING_USAGE;
 if (args.includes('--help')) { console.log(USAGE); process.exit(0); }
 if (!storePath || !namespace) {
   console.error(USAGE);
@@ -112,6 +120,8 @@ if (!storePath || !namespace) {
 }
 const runs = runsFromArgs(args);
 if ('error' in runs) { console.error(runs.error); process.exit(1); }
+const chunking = chunkingFromArgs(args);
+if ('error' in chunking) { console.error(chunking.error); process.exit(1); }
 const apply = args.includes('--apply');
 const json = args.includes('--json');
 const releaseHead: false | 'moved' | 'all' = args.includes('--release-head=all') ? 'all' : (args.includes('--release-head') || args.includes('--release-head=moved')) ? 'moved' : false;
@@ -246,8 +256,9 @@ if (mode === 'rebuild') {
     '  A summarizer that needs tool definitions (Fable, Mythos) compresses nothing without them: give --tools-log a log of the resident\'s requests.');
 }
 console.error('APPLIED; verifying with the load-time audit (topologyPolicy reject)…');
+console.error(`  ${chunkingLine(chunking)}`);
 try {
-  const strategy = new AutobiographicalStrategy({ adaptiveResolution: true, hierarchical: true, autoTickOnNewMessage: false, topologyPolicy: 'reject', auditOnly: true });
+  const strategy = new AutobiographicalStrategy({ adaptiveResolution: true, hierarchical: true, autoTickOnNewMessage: false, topologyPolicy: 'reject', auditOnly: true, ...chunking });
   const manager = await ContextManager.open({ path: storePath, strategy, namespace, membrane: { complete: async () => ({ content: [] }) } as never });
   manager.close();
   const report = strategy.getLatestLoadRepairReport();
@@ -273,5 +284,10 @@ try {
   console.error('VERIFIED: the store opens under topologyPolicy reject, and the open changed nothing the repair wrote.');
 } catch (error) {
   console.error(`VERIFICATION FAILED: ${(error as Error).message}`);
+  // The plan left nothing crossed among the messages it counts, so the holes are messages no chunk owns.
+  if (error instanceof StoreTopologyError) {
+    console.error('  The holes are messages no chunk owns yet, which this repair can\'t plan over: run again now, it finds nothing to do. ' +
+      'Start the resident once (the start may refuse the store, but it records them as chunks), stop it, then run this repair again.');
+  }
   process.exit(2);
 }

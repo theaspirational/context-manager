@@ -6,10 +6,21 @@
  * interleavings, hand surgery), of a manager opened without `isolate`:
  * the script opens the namespace's shared `messages` slot, so an isolated
  * manager's slot isn't audited, as before.
- * It runs the same audit as `initialize` (topologyPolicy).
+ * It runs the same audit as `initialize` (topologyPolicy), over the messages
+ * the chunk records and L1s own and those no record owns that a start would
+ * chunk. Which those are depends mainly on the resident's head window, recent
+ * window and chunk size, which the store doesn't hold: pass them as the
+ * resident has them (--head-window-tokens, --recent-window-tokens,
+ * --target-chunk-tokens), or the audit can name a hole that the resident's
+ * start doesn't find, or miss one it does. The text output prints the values
+ * it used. The resident's other settings aren't read, so it can still differ
+ * where one moves a window (toolResultMaxLastN, say, which shrinks what the
+ * recent window counts) or folds pinned messages (a pin with a level or cap,
+ * under kv-stable or kv-unified). Once a host presents rows, a start drops
+ * the summaries named here instead of refusing the store (topologyPolicy).
  *
  * Usage:
- *   node dist/scripts/audit-topology.js <store-path> [--namespace <ns>] [--json] [--carry-preview[=drain]] [run settings]
+ *   node dist/scripts/audit-topology.js <store-path> [--namespace <ns>] [--json] [--carry-preview[=drain]] [chunking settings] [run settings]
  *
  * It also lists the summaries no merge can take as the store stands
  * (`getStrandedSummaries()`), by the run rule, which reads the resident's run
@@ -30,8 +41,9 @@
  * Exit code 0 = no topology violation, 2 = violations found, 1 = could not
  * open. Stranded summaries, and a stranded check that couldn't run, are
  * reported, not counted in the exit code.
- * Opens the store audit-only: no frontier chunking, no merge enqueue, and no
- * dropping of queued merges the grouping grammar refuses. The open still
+ * Opens the store audit-only: no chunk record or queued compression for the
+ * messages no record owns, no merge enqueue, and no dropping of queued
+ * merges the grouping grammar refuses. The open still
  * writes. Opening a chronicle store takes its lock and may rewrite its state
  * index, and loading persists the strategy's repair of what readers can't
  * use (see `auditOnly`). So run it on a stopped resident's store, and on a
@@ -39,18 +51,19 @@
  */
 
 import { ContextManager, AutobiographicalStrategy } from '../src/index.js';
-import { flagValue, positionalArg, runsFromArgs, runsLine, RUN_VALUE_FLAGS, RUNS_USAGE } from './run-flags.js';
+import { flagValue, positionalArg, runsFromArgs, runsLine, RUN_VALUE_FLAGS, RUNS_USAGE, chunkingFromArgs, chunkingLine, CHUNKING_VALUE_FLAGS, CHUNKING_USAGE } from './run-flags.js';
 
 async function main(): Promise<void> {
   const args = process.argv.slice(2);
   const usage = 'Usage: audit-topology <store-path> [--namespace <ns>] [--json] [--carry-preview[=drain]]\n' +
+    '  the topology audit reads these resident settings, for messages no chunk owns yet (pass them as the resident has them):\n' + CHUNKING_USAGE + '\n' +
     '  --carry-preview lists what carryStrandedSummaries would do to the store as it stands: each carry, and each merge that\n' +
     '  would then land, in order, read as the resident\'s own merge check reads the store (=drain: as drain-autobiographical does)\n' +
     '  the stray list and the preview read these resident settings (pass them as the resident has them):\n' + RUNS_USAGE;
   if (args.includes('--help')) { console.log(usage); process.exit(0); }
   const namespace = flagValue(args, '--namespace');
   if (typeof namespace === 'object') { console.error(namespace.error); process.exit(1); }
-  const storePath = positionalArg(args, ['--namespace', ...RUN_VALUE_FLAGS]);
+  const storePath = positionalArg(args, ['--namespace', ...RUN_VALUE_FLAGS, ...CHUNKING_VALUE_FLAGS]);
   if (typeof storePath === 'object') { console.error(storePath.error); process.exit(1); }
   if (!storePath) {
     console.error(usage);
@@ -58,6 +71,8 @@ async function main(): Promise<void> {
   }
   const runs = runsFromArgs(args);
   if ('error' in runs) { console.error(runs.error); process.exit(1); }
+  const chunking = chunkingFromArgs(args);
+  if ('error' in chunking) { console.error(chunking.error); process.exit(1); }
   const json = args.includes('--json');
   const previewAs = args.find((a) => a === '--carry-preview' || a.startsWith('--carry-preview='));
   if (previewAs !== undefined && previewAs !== '--carry-preview' && previewAs !== '--carry-preview=drain') {
@@ -70,6 +85,7 @@ async function main(): Promise<void> {
     autoTickOnNewMessage: false,
     topologyPolicy: 'report',
     auditOnly: true,
+    ...chunking,
     mergeThreshold: runs.mergeThreshold,
     mergeMaxSourceSpanMessages: runs.mergeMaxSourceSpanMessages,
     mergeHoldSummaryIds: runs.mergeHoldSummaryIds,
@@ -96,12 +112,13 @@ async function main(): Promise<void> {
         `check the namespace (--namespace agents/<Name>) and that the copy carries the strategy state.`);
     }
     if (json) {
-      console.log(JSON.stringify({ store: storePath, namespace, messages: manager.getMessageCount(), summaries: internals.summaries.length, levels, chunks: internals.chunks.length, linkedChunks: linked, runs, violations, debt, stranded, ...(preview ? { carryPreview: preview } : {}) }, null, 2));
+      console.log(JSON.stringify({ store: storePath, namespace, messages: manager.getMessageCount(), summaries: internals.summaries.length, levels, chunks: internals.chunks.length, linkedChunks: linked, runs, chunking, violations, debt, stranded, ...(preview ? { carryPreview: preview } : {}) }, null, 2));
     } else {
       console.log(`${storePath}${namespace ? ` (${namespace})` : ''}: ${manager.getMessageCount()} messages, ${seen}, ` +
         `${violations.length} topology violation(s), compression debt ${debt.state}`);
       // What the report couldn't read, what that means and what to do, a line each.
       if (debt.error !== undefined) for (const line of debt.error.split('\n')) console.log(`  ${line}`);
+      console.log(`  ${chunkingLine(chunking)}`);
       console.log(`  ${runsLine(runs)}`);
       if (stranded.summaries === null) {
         const same = stranded.error === debt.error;

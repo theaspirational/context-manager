@@ -2565,11 +2565,17 @@ export interface AutobiographicalConfig {
   topologyPolicy?: 'reject' | 'report';
   /**
    * Open for inspection only: `initialize` still loads and audits the store,
-   * but never chunks the uncovered frontier, enqueues merges, or drops queued
+   * but never writes chunk records or queues compression for the messages no
+   * record owns, enqueues merges, or drops queued
    * merges that the current grouping grammar refuses. Audit and repair tooling
    * opens stores this way; a plain open under a config that is not the
    * resident's own would otherwise mint chunk records with the wrong head
-   * window and chunk size. Loading repairs what readers can't use on every
+   * window and chunk size. The topology audit still counts the messages a
+   * start under this config would chunk as owned, so it finds the holes that
+   * start finds. To find those the resident's start finds, give it the
+   * resident's config: `headWindowTokens`, `recentWindowTokens` and
+   * `targetChunkTokens` above all, and what else decides the windows' sizes
+   * or which pins keep messages raw (`foldingStrategy`). Loading repairs what readers can't use on every
    * open, this one included, and persists the repair: it keeps one of a
    * summary's duplicate copies, rebuilds sources and ranges it can recover,
    * drops summaries that are empty, whose sources or range it can't recover,
