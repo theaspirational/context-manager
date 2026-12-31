@@ -114,6 +114,28 @@ describe('an unpin over part of a folded chunk, under the greedy solvers', () =>
         assert.deepEqual([await cause(4_200), await cause(4_200)], ['budget-fit', undefined]);
       }));
 
+    it(`${foldingStrategy}: a compile with no earlier one on its branch to compare with names no cause`, () =>
+      withStore('cause-reset', plain, 1_000, async ({ manager, strategy, ids, saved }) => {
+        const cause = async (maxTokens: number) =>
+          (await manager.compile({ maxTokens, reserveForResponse: 0 })).provenance!.layout!.cause;
+        const home = manager.currentBranch().name;
+        await manager.fork('unfolded');
+        await manager.switchBranch(home);
+        await cause(3_200);
+        const pin = manager.pinRange(ids[1]!, ids[2]!);
+        await cause(9_000);
+        manager.unpin(pin);
+        assert.equal(await cause(9_000), 'budget-fit', 'premise: the chunk is sent raw');
+        await manager.switchBranch('unfolded');
+        assert.equal(saved(), '0000000', 'premise: nothing is folded here');
+        assert.equal(await cause(9_000), undefined, 'on a branch with nothing to lower');
+        await manager.switchBranch(home);
+        assert.equal(saved(), '1001000');
+        assert.equal(await cause(9_000), undefined, 'back where the chunk was already sent raw');
+        strategy.discardRenderingFrontier();
+        assert.equal(await cause(9_000), undefined, 'after the frontier is discarded');
+      }));
+
     it(`${foldingStrategy}: the fold diff names the levels saved, not those sent`, () =>
       withStore('diff', plain, 1_000, async ({ manager, ids, send, saved }) => {
         await send(3_200);

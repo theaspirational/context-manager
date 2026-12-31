@@ -8,6 +8,6 @@
   and refuse as before, and the prompt can change back when room gets short. A
   compile does as before where a tool call sent raw would be without exactly
   one result in the same or the next stored message, or a result without such a
-  call, and where the model binds thinking. Messages still pinned, locked or in
-  the head or recent window can be sent beside a memory that holds them, as
-  before.
+  call, where only one of the two is in the head window, and where the model
+  binds thinking. Messages still pinned, locked or in the head or recent window
+  can be sent beside a memory that holds them, as before.

@@ -2520,8 +2520,9 @@ export class AutobiographicalStrategy implements ResettableStrategy {
   /** Why the last committed select changed resolutions (takeSelectionCause). */
   private pendingSelectionCause: string | undefined;
   /** Whether the last committed select sent levels other than those it saved
-   *  (FoldingSolution.levelsToSave). In memory only. */
-  private sentLowered = false;
+   *  (FoldingSolution.levelsToSave). In memory only: undefined until the
+   *  first one after a load or a discarded frontier, which has none to compare with. */
+  private sentLowered: boolean | undefined;
 
   get maxMessageTokens(): number { return this.config.maxMessageTokens; }
 
@@ -3506,6 +3507,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
   discardRenderingFrontier(): void {
     this.requireLoadedBranch('discardRenderingFrontier');
     this._prevCacheKeys = undefined;
+    this.sentLowered = undefined;
     this.preparedWindowTokens = undefined;
     this.lastFrontierTokens = undefined;
     this.transitionBlocked = undefined;
@@ -3884,6 +3886,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     this.pins = [];
     this.pinIdCounter = 0;
     this.resolutions.clear();
+    this.sentLowered = undefined;
     this.locked.clear();
     this._adaptivePicker = null;
     this.lastFrontierTokens = undefined;
@@ -18961,7 +18964,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       if (commits) {
         // A group sent lowered, or no longer, changes the request without a saved change.
         const lowered = result.levelsToSave !== undefined;
-        if (lowered !== this.sentLowered) selectionCause = 'budget-fit';
+        if (this.sentLowered !== undefined && lowered !== this.sentLowered) selectionCause = 'budget-fit';
         this.sentLowered = lowered;
         this.pendingSelectionCause = selectionCause;
       }
