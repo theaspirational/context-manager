@@ -737,6 +737,34 @@ describe('compressionMergeSplitFallback: two instances sharing a store', () => {
     });
   }
 
+  it('an answer dropped because the other edited a summary under it leaves the queue as it is after a reload (#607)', async () => {
+    const fx = await Fixture.grown('in-flight-obsolete', { mergeThreshold: 2 }, undefined, 36);
+    const l1s = fx.inOrder(1);
+    const stored = () => fx.manager.getStore().getStateJson(QUEUE) as Array<{ sourceIds: string[] }>;
+    let land!: (response: unknown) => void;
+    const held = new Promise((resolve) => { land = resolve; });
+    fx.state.respond = (r) => r.kind === 'merge' ? held : undefined;
+    const from = fx.sent.length;
+    const ticking = fx.ticks(1);
+    for (let i = 0; i < 100 && fx.sent.length === from; i++) await new Promise((resolve) => setImmediate(resolve));
+    assert.deepEqual(fx.sent.slice(from).map((r) => r.kind), ['merge'], 'premise: a merge request is out');
+
+    const other = await Fixture.beside(fx, { mergeThreshold: 2 });
+    await quietly(() => other.manager.editSummaryText(l1s[0]!.id, 'zz edited elsewhere', { by: 'operator' }, { apply: true }));
+    const before = fx.strategy.all;
+    await retractFirstOf(fx, l1s[8]!);
+    assert.ok(before.every((s) => !fx.strategy.all.includes(s)), 'premise: the removal reloaded the state');
+    const queue = stored();
+    assert.deepEqual(queue.map((m) => places(l1s, m.sourceIds)), [[1, 2], [3, 4], [5, 6], [7, 8]], 'premise: four merges wait');
+
+    land(answer('end_turn', [{ type: 'text', text: 'zz merged' }]));
+    await ticking;
+    assert.deepEqual(fx.inOrder(2), [], 'the answer is not written');
+    assert.deepEqual({ memory: fx.strategy.queue, store: stored() }, { memory: queue, store: queue }, 'and its merge waits where it was');
+    await other.close();
+    await fx.close();
+  });
+
   for (const ended of ['refused to the end', 'cleared'] as const) {
     it(`the one whose try the other ${ended} makes no call for it`, async () => {
       const g = await pairWaiting(`stale-${ended.replace(/\W+/g, '-')}`, [1, 2, 3]);
