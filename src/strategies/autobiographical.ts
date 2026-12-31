@@ -3699,7 +3699,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       if (abortIfStale()) return;
       this.migrateChunkRecords(ctx.messageStore);
       if (abortIfStale()) return;
-      this.rebuildChunks(ctx.messageStore);
+      if (this.config.auditOnly) this.rebuildForAudit(ctx.messageStore);
+      else this.rebuildChunks(ctx.messageStore);
       if (abortIfStale()) return;
       this.releaseRowsThatLeft(ctx);
       if (abortIfStale()) return;
@@ -3708,6 +3709,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       this.demoteSplitSummaries(messages, ctx);
       if (abortIfStale()) return;
       this.assertStoreTopology(messages);
+      // Only that audit reads what rebuildForAudit noted.
+      this.auditFrontier = null;
       // Kick the merge ladder for pre-existing unmerged summaries. Normally a
       // compression/merge completion does this, but a store that boots with a
       // backlog above threshold and an empty queue (e.g. after a pyramid
@@ -3811,7 +3814,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
   /** Drop every branch-derived mirror without touching durable state. */
   private clearBranchMirrors(): void {
     this.chunks = [];
-    this.auditFrontier = [];
+    this.auditFrontier = null;
+    this._ownedIdsCache = null;
     this.pendingCompression = null;
     this.pendingCompressionWork = null;
     this.compressionQueue = [];
@@ -8117,10 +8121,10 @@ export class AutobiographicalStrategy implements ResettableStrategy {
   private _storeOrder = new Map<MessageId, number>();
   /** The listing `_storeOrder` was built from; undefined means none supplied. */
   private _storeOrderSource: ReadonlyArray<{ id: MessageId }> | undefined;
-  /** Audit-only opens: the messages no record owns that the last rebuild
-   *  would have chunked (rebuildChunks), which only ownedMembers reads. No
-   *  chunk, record or queued work stands for them. */
-  private auditFrontier: MessageId[] = [];
+  /** The messages no record owns that a start would chunk, while an
+   *  audit-only load audits the topology; null at every other time (see
+   *  rebuildForAudit). No chunk, record or queued work stands for them. */
+  private auditFrontier: MessageId[] | null = null;
   /** Load-time audit result (see assertStoreTopology). */
   private topologyViolations: TopologyViolation[] = [];
 
@@ -8221,14 +8225,14 @@ export class AutobiographicalStrategy implements ResettableStrategy {
 
   /** Owned message ids, chunk members first, then live L1 sources: ownership
    *  authority is chunk members ∪ live L1 sourceIds (an L1 is coverage even
-   *  where its chunk record is missing; see ownedMessageIds). In an
-   *  audit-only open the messages a start would chunk count as chunk
-   *  members (auditFrontier). */
+   *  where its chunk record is missing; see ownedMessageIds). While an
+   *  audit-only load audits, the messages a start would chunk count as
+   *  chunk members (auditFrontier). */
   private ownedMembers(): { members: MessageId[]; chunkMember: Set<MessageId> } {
     const chunkMember = new Set<MessageId>();
     const members: MessageId[] = [];
     for (const ch of this.chunks) for (const m of ch.messages) if (!chunkMember.has(m.id)) { chunkMember.add(m.id); members.push(m.id); }
-    for (const id of this.auditFrontier) if (!chunkMember.has(id)) { chunkMember.add(id); members.push(id); }
+    for (const id of this.auditFrontier ?? []) if (!chunkMember.has(id)) { chunkMember.add(id); members.push(id); }
     const seen = new Set(chunkMember);
     for (const id of this.liveL1Ids()) {
       const s = this.summaryById(id);
@@ -8470,7 +8474,9 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    * the open throws StoreTopologyError on what it names (assertStoreTopology),
    * but once a host presents, an open that isn't audit-only first demotes
    * every summary it names (demoteSplitSummaries) and throws only on what it
-   * still names after that.
+   * still names after that. An audit-only load also counts the messages a
+   * start would chunk as owned (rebuildForAudit); a later call doesn't, so
+   * getTopologyViolations() has what that load found.
    */
   auditStoreTopology(messages: ReadonlyArray<{ id: MessageId }>): TopologyViolation[] {
     this.refreshStoreOrder(messages);
@@ -22411,11 +22417,30 @@ export class AutobiographicalStrategy implements ResettableStrategy {
   /** Empty the chunk list and its queue for a rebuild: an attempt in flight finds its queue superseded. */
   protected resetChunks(): void {
     this.chunks = [];
-    this.auditFrontier = [];
     this.compressionQueue = [];
     this.compressionQueueGeneration++;
     this.toolsDeferredChunks.clear();
     this.toolsDeferredMerge = undefined;
+  }
+
+  /**
+   * The rebuild of an audit-only load, which notes the messages a start
+   * would chunk (auditFrontier) for the topology audit that follows, so that
+   * the audit finds the holes a start under this config finds. It prices
+   * them at a multiplier of 1, as a start does before its first compile: on
+   * a branch switch the store still has the one the last branch learned. It
+   * leaves no ownership set behind (ownedMessageIds, kept by counts alone).
+   */
+  private rebuildForAudit(store: MessageStoreView): void {
+    const applied = store.getTokenCalibration?.();
+    if (applied !== undefined) store.setTokenCalibration?.(1);
+    this.auditFrontier = [];
+    try {
+      this.rebuildChunks(store);
+    } finally {
+      if (applied !== undefined) store.setTokenCalibration?.(applied);
+      this._ownedIdsCache = null;
+    }
   }
 
   /**
@@ -22530,9 +22555,12 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     // ---- 3. Chunk the frontier: compressible messages not owned by any record. ----
     // An audit-only open never mints records: its head window and chunk size
     // are not the resident's, and a record written here would be compressed
-    // by the resident at its next boot. It notes which messages the chunks
-    // would own (auditFrontier), so that the topology audit finds the holes
-    // a start under this config finds.
+    // by the resident at its next boot. While it loads, it only notes which
+    // messages the chunks would own (rebuildForAudit).
+    if (this.config.auditOnly && !this.auditFrontier) {
+      this.orderCompressionQueue();
+      return;
+    }
     const messagesToChunk = this.getCompressibleMessages(store, consumed);
     const livePosition = position;
 
@@ -22544,7 +22572,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     // by the size-based close and the subclass boundary hint below — both
     // persist the boundary identically.
     const closeCurrent = (endExclusive: number): void => {
-      if (this.config.auditOnly) {
+      if (this.auditFrontier) {
         for (const m of currentChunk) this.auditFrontier.push(m.id);
         currentChunk = [];
         currentTokens = 0;
@@ -22649,7 +22677,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     // NOTE: no trailing-partial chunk. An unclosed chunk is not a chunk —
     // it compresses only after the running sum closes it.
 
-    if (this.config.auditOnly) {
+    if (this.auditFrontier) {
       this.orderCompressionQueue();
       return;
     }
@@ -25589,7 +25617,6 @@ export class AutobiographicalStrategy implements ResettableStrategy {
   private saveDryRunState(store: MessageStoreView): () => void {
     const saved = {
       chunks: this.chunks,
-      auditFrontier: this.auditFrontier,
       compressionQueue: this.compressionQueue,
       compressionQueueGeneration: this.compressionQueueGeneration,
       // The dry rebuild orders its queue (orderCompressionQueue), which prunes
@@ -25627,7 +25654,6 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     };
     return () => {
       this.chunks = saved.chunks;
-      this.auditFrontier = saved.auditFrontier;
       this.compressionQueue = saved.compressionQueue;
       this.compressionQueueGeneration = saved.compressionQueueGeneration;
       this.compressionFailureOrder = saved.compressionFailureOrder;

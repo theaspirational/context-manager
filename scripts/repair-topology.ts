@@ -82,11 +82,22 @@
  * doesn't: it fails where a summary spans such messages, those a split L1
  * released among them. Pass the resident's --head-window-tokens,
  * --recent-window-tokens and --target-chunk-tokens, which mainly decide
- * which messages those are (see audit-topology). A start records those
- * messages as chunks even where it then refuses the store, and a repair
- * after that plans over them.
- * Exit 0 = nothing crossed is left, or a dry run's plan leaves nothing
- * crossed (nothing to do, a dry run, or applied and verified);
+ * which messages those are (see audit-topology for what they leave out).
+ * The repair is written by then, and isn't undone. Run again as it stands, it
+ * finds nothing to do, because the plan sees those messages only once chunk
+ * records hold them. Don't start the resident for that: once a host presents
+ * rows, a start under topologyPolicy 'reject' drops the summaries the check
+ * named and those above them. On a copy, with the resident stopped, open the
+ * namespace once with the resident's own settings but `topologyPolicy:
+ * 'report'` and `autoTickOnNewMessage: false` (not `auditOnly`), and close
+ * it: that records the messages and drops no summary for being crossed,
+ * though it still lets go of what covers rows out of the window. Then run the
+ * repair on the copy again.
+ * Exit 0 = nothing crossed is left among the messages chunk records and L1s
+ * own, or a dry run's plan leaves nothing crossed there (nothing to do, a dry
+ * run, or applied and verified). Only an applied repair is checked against
+ * the messages a start would chunk: where there is nothing to do, run
+ * audit-topology for that;
  * a summary listed as `STILL STRANDED …` doesn't change it. 2 = plan
  * incomplete or verification failed; 1 = usage/open error.
  */
@@ -242,7 +253,7 @@ const changes = plan.detached.length + plan.adopted.length + plan.rehomed.length
   (plan.settled.line ? 1 : 0) + plan.settled.releasedRecords + plan.settled.filteredRecords + (counterBehind ? 1 : 0) +
   (plan.resettled.line ? 1 : 0) + plan.resettled.filteredRecords + plan.resettled.releasedRecords +
   plan.resolutionsClamped;
-if (changes === 0) { console.error(plan.before.length === 0 && plan.strandedLeft.length === 0 ? 'store is clean; nothing to do' : 'nothing to change'); store.close(); process.exit(0); }
+if (changes === 0) { console.error(plan.before.length === 0 && plan.strandedLeft.length === 0 ? 'store is clean; nothing to do' : 'nothing to change'); console.error('  (messages no chunk owns yet aren\'t checked here; audit-topology checks them)'); store.close(); process.exit(0); }
 if (!apply) { console.error('DRY RUN — nothing written (add --apply)'); store.close(); process.exit(0); }
 if (counterBehind) store.setStateJson(counterState, counterPast);
 store.setStateJson(sumsState, plan.result.summaries);
@@ -284,10 +295,11 @@ try {
   console.error('VERIFIED: the store opens under topologyPolicy reject, and the open changed nothing the repair wrote.');
 } catch (error) {
   console.error(`VERIFICATION FAILED: ${(error as Error).message}`);
-  // The plan left nothing crossed among the messages it counts, so the holes are messages no chunk owns.
+  // The plan left nothing crossed among the messages it counts, so the holes are most likely messages no chunk owns.
   if (error instanceof StoreTopologyError) {
-    console.error('  The holes are messages no chunk owns yet, which this repair can\'t plan over: run again now, it finds nothing to do. ' +
-      'Start the resident once (the start may refuse the store, but it records them as chunks), stop it, then run this repair again.');
+    console.error('  The repair is written. What the check still finds is most likely messages no chunk owns yet, which the plan can\'t see: run again now, it finds nothing to do. ' +
+      'Check that the chunking settings above are the resident\'s. Keep the resident stopped: its start would refuse the store or, once a host presents rows, drop the summaries named here. ' +
+      'The header of scripts/repair-topology.ts says how to record those messages on a copy without that, and repair it again.');
   }
   process.exit(2);
 }

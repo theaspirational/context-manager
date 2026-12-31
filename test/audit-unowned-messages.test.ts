@@ -26,13 +26,8 @@ after(() => rmSync(dir, { recursive: true, force: true }));
 interface Node { id: string; level: number; of: Array<number | string>; parent?: string }
 const span = (from: number, to: number): number[] => Array.from({ length: to - from + 1 }, (_, i) => from + i);
 
-/** A store of `count` messages of about 100 tokens, the summaries given, and a compressed record per L1. Returns the message ids. */
-async function seed(path: string, count: number, nodes: readonly Node[]): Promise<string[]> {
-  const strategy = new AutobiographicalStrategy({ ...CONFIG, auditOnly: true });
-  const manager = await ContextManager.open({ path, namespace: NS, strategy, membrane: MEMBRANE });
-  const m = span(0, count - 1).map((i) => manager.addMessage(i % 2 ? 'agent' : 'user', [{ type: 'text', text: `message ${i} ` + 'w '.repeat(200) }]));
-  manager.close();
-  const store = JsStore.open({ path });
+/** Writes the summaries given on the store's current branch, and a compressed record per L1. */
+function writeNodes(store: JsStore, m: readonly string[], nodes: readonly Node[], records = true): void {
   const leaves = (n: Node): number[] => n.of.flatMap((x) => (typeof x === 'number' ? [x] : leaves(nodes.find((y) => y.id === x)!)));
   store.setStateJson(SUMMARIES, nodes.map((n) => ({
     id: n.id, level: n.level, content: `s ${n.id}`, tokens: 50, created: 1, sourceLevel: n.level - 1,
@@ -40,8 +35,19 @@ async function seed(path: string, count: number, nodes: readonly Node[]): Promis
     sourceRange: { first: m[Math.min(...leaves(n))]!, last: m[Math.max(...leaves(n))]! },
     ...(n.parent ? { mergedInto: n.parent } : {}),
   } as SummaryEntry)));
-  store.setStateJson(CHUNKS, nodes.filter((n) => n.level === 1).map((n) => (
+  if (records) store.setStateJson(CHUNKS, nodes.filter((n) => n.level === 1).map((n) => (
     { id: `c-${n.id}`, sourceIds: n.of.map((x) => m[x as number]!), compressed: true, summaryId: n.id })));
+}
+
+/** A store of `count` messages of about 100 tokens, with writeNodes' summaries and records. Returns the message ids. */
+async function seed(path: string, count: number, nodes: readonly Node[], how: { presented?: boolean; records?: boolean } = {}): Promise<string[]> {
+  const strategy = new AutobiographicalStrategy({ ...CONFIG, auditOnly: true });
+  const manager = await ContextManager.open({ path, namespace: NS, strategy, membrane: MEMBRANE });
+  const m = span(0, count - 1).map((i) => manager.addMessage(i % 2 ? 'agent' : 'user', [{ type: 'text', text: `message ${i} ` + 'w '.repeat(200) }]));
+  if (how.presented) manager.presentRows([]);
+  manager.close();
+  const store = JsStore.open({ path });
+  writeNodes(store, m, nodes, how.records);
   store.close();
   return m;
 }
@@ -123,6 +129,54 @@ describe('an audit-only open of a store whose summary spans messages no record o
   });
 });
 
+describe('an audit-only manager that switches branches', () => {
+  const windows = { headWindowTokens: 0, recentWindowTokens: 1900, targetChunkTokens: 300 };
+  const pair = (second: number[], merged: boolean): Node[] => [
+    { id: 'L1-a', level: 1, of: span(5, 9), ...(merged ? { parent: 'L2-x' } : {}) },
+    { id: 'L1-b', level: 1, of: second, ...(merged ? { parent: 'L2-x' } : {}) },
+    ...(merged ? [{ id: 'L2-x', level: 2, of: ['L1-a', 'L1-b'] }] : []),
+  ];
+
+  /** The two ways to open one store's `main` audit-only: afresh, or on branch `other` and then switched. */
+  async function openBothWays(main: Node[], other: Node[], multiplier?: number) {
+    const switchedPath = join(dir, `switched-${copies++}`);
+    const m = await seed(switchedPath, 24, main);
+    const freshPath = copyOf(switchedPath);
+    const store = JsStore.open({ path: switchedPath });
+    const mainBranch = store.currentBranch().name;
+    store.createBranch('other');
+    store.switchBranch('other');
+    writeNodes(store, m, other);
+    if (multiplier !== undefined) store.setStateJson(`${NS}/autobio:calibration`, { multiplier, pricing: AutobiographicalStrategy.CALIBRATION_PRICING_EPOCH });
+    store.close();
+    const open = (path: string) => ContextManager.open({ path, namespace: NS, strategy: new AutobiographicalStrategy({ ...CONFIG, ...windows, auditOnly: true }), membrane: MEMBRANE });
+    const switched = await open(switchedPath);
+    await switched.compile({ maxTokens: 100_000, reserveForResponse: 5 });
+    return { fresh: await open(freshPath), switched, toMain: () => switched.switchBranch(mainBranch) };
+  }
+
+  const cases: Array<[string, Node[], Node[], number?]> = [
+    ['compiles as a fresh open does, not by what the last branch owned', pair(span(10, 14), false), pair(span(15, 19), false)],
+    ['finds no hole that the last branch\'s ownership would make', pair(span(15, 19), true), pair(span(10, 14), true)],
+    ['finds no hole that the last branch\'s token multiplier would make', pair(span(15, 19), true), [], 1.8],
+  ];
+  for (const [name, main, other, multiplier] of cases) {
+    it(name, async () => {
+      const { fresh, switched, toMain } = await openBothWays(main, other, multiplier);
+      try {
+        await toMain(); // throws under the default 'reject' where the audit names a summary
+        // The strategy keeps the store's multiplier until its next compile, so what that compiles is its own matter.
+        if (multiplier !== undefined) return;
+        // Room for main's own recent window, not for the one the other branch's chunks would give it.
+        const budget = { maxTokens: main.length === 2 ? 2400 : 100_000, reserveForResponse: 5 };
+        // The content alone: cache markers follow what a manager sent before.
+        const sent = async (manager: ContextManager) => (await manager.compile(budget)).messages.map((x) => [x.participant, x.content]);
+        assert.deepEqual(await sent(switched), await sent(fresh));
+      } finally { fresh.close(); switched.close(); }
+    });
+  }
+});
+
 describe('the topology scripts on messages no record owns', () => {
   const script = (name: string, path: string, ...flags: string[]) =>
     spawnSync(process.execPath, [join(process.cwd(), `dist/scripts/${name}.js`), path, '--namespace', NS, ...flags], { encoding: 'utf8' });
@@ -148,32 +202,63 @@ describe('the topology scripts on messages no record owns', () => {
     assert.match(bad.stderr, /--head-window-tokens must be a whole number, got big/);
   });
 
-  it('repair-topology fails its check where the messages it released leave a summary with a hole', async () => {
-    const path = join(dir, 'repair');
-    // L1-a is crossed: the repair keeps 5–9 and releases 15–17, which stand inside L2-x.
-    await seed(path, 60, [
-      { id: 'L1-a', level: 1, of: [...span(5, 9), ...span(15, 17)], parent: 'L2-x' },
-      { id: 'L1-b', level: 1, of: span(10, 14), parent: 'L2-x' },
-      { id: 'L1-c', level: 1, of: span(18, 22), parent: 'L2-x' },
-      { id: 'L2-x', level: 2, of: ['L1-a', 'L1-b', 'L1-c'] },
-    ]);
-    const inHead = script('repair-topology', copyOf(path), '--apply', ...windows, '--head-window-tokens', '2500');
-    assert.equal(inHead.status, 0, inHead.stderr);
-    assert.match(inHead.stderr, /VERIFIED/);
+  it('audit-topology reads the recent window and chunk size, and by default finds the hole in a store from before chunk records', async () => {
+    const path = join(dir, 'script-settings');
+    await seed(path, 24, HOLED);
+    assert.equal(script('audit-topology', path, '--recent-window-tokens', '700', '--target-chunk-tokens', '300').status, 2);
+    assert.equal(script('audit-topology', path, '--recent-window-tokens', '700', '--target-chunk-tokens', '3000').status, 0);
+    assert.equal(script('audit-topology', path, '--recent-window-tokens', '5000', '--target-chunk-tokens', '300').status, 0);
 
-    const applied = script('repair-topology', path, '--apply', ...windows);
-    assert.match(applied.stdout, /split L1 L1-a: keep 5, release /, 'premise: the repair released messages');
-    assert.equal((await startRefuses(path, { recentWindowTokens: 0, targetChunkTokens: 1000 })).length, 1, 'premise: a start refuses what it wrote');
-    assert.equal(applied.status, 2, applied.stderr);
-    assert.match(applied.stderr, /VERIFICATION FAILED: store topology rejected: .*L2 L2-x /);
-    assert.doesNotMatch(applied.stderr, /VERIFIED/);
-
-    // What the failure tells the operator to do: a refused start records the messages, and the repair then sees them.
-    assert.match(applied.stderr, /Start the resident once .* then run this repair again/);
-    await assert.rejects(ContextManager.open({ path, namespace: NS, strategy: new AutobiographicalStrategy({ ...CONFIG, recentWindowTokens: 0, targetChunkTokens: 1000 }), membrane: MEMBRANE }), StoreTopologyError);
-    const again = script('repair-topology', path, '--apply', ...windows);
-    assert.equal(again.status, 0, again.stderr);
-    assert.match(again.stderr, /VERIFIED/);
-    assert.deepEqual(await startRefuses(path, { recentWindowTokens: 0, targetChunkTokens: 1000 }), [], 'and a start opens the store');
+    // As in the issue: no chunk records, and no flags.
+    const legacy = join(dir, 'script-legacy');
+    await seed(legacy, 400, HOLED, { records: false });
+    assert.equal((await startRefuses(legacy, {})).length, 1, 'premise: a start refuses it');
+    const audit = script('audit-topology', legacy);
+    assert.equal(audit.status, 2, audit.stderr);
+    assert.match(audit.stdout, /\n {2}L2 L2-x: 10 leaves .*, 5 hole\(s\)/);
   });
+
+  for (const presented of [false, true]) {
+    it(`repair-topology fails its check where the messages it released leave a summary with a hole, and says how to go on (${presented ? 'rows presented' : 'none presented'})`, async () => {
+      const path = join(dir, `repair-${presented}`);
+      const settings = { recentWindowTokens: 0, targetChunkTokens: 1000 };
+      // L1-a is crossed: the repair keeps 5–9 and releases 15–17, which stand inside L2-x.
+      await seed(path, 60, [
+        { id: 'L1-a', level: 1, of: [...span(5, 9), ...span(15, 17)], parent: 'L2-x' },
+        { id: 'L1-b', level: 1, of: span(10, 14), parent: 'L2-x' },
+        { id: 'L1-c', level: 1, of: span(18, 22), parent: 'L2-x' },
+        { id: 'L2-x', level: 2, of: ['L1-a', 'L1-b', 'L1-c'] },
+      ], { presented });
+      const inHead = script('repair-topology', copyOf(path), '--apply', ...windows, '--head-window-tokens', '2500');
+      assert.equal(inHead.status, 0, inHead.stderr);
+      assert.match(inHead.stderr, /VERIFIED/);
+
+      const applied = script('repair-topology', path, '--apply', ...windows);
+      assert.match(applied.stdout, /split L1 L1-a: keep 5, release /, 'premise: the repair released messages');
+      assert.equal(applied.status, 2, applied.stderr);
+      assert.match(applied.stderr, /VERIFICATION FAILED: store topology rejected: .*L2 L2-x /);
+      assert.doesNotMatch(applied.stderr, /VERIFIED/);
+      assert.match(applied.stderr, /Keep the resident stopped: its start would refuse the store or, once a host presents rows, drop the summaries named here/);
+      const kept = (at: string): string[] => { const store = JsStore.open({ path: at }); try { return (store.getStateJson(SUMMARIES) as SummaryEntry[]).map((s) => s.id); } finally { store.close(); } };
+      const started = copyOf(path);
+      const start = ContextManager.open({ path: started, namespace: NS, strategy: new AutobiographicalStrategy({ ...CONFIG, ...settings }), membrane: MEMBRANE });
+      if (presented) {
+        (await start).close();
+        assert.ok(!kept(started).includes('L2-x'), 'a start drops the summary');
+      } else await assert.rejects(start, StoreTopologyError);
+
+      const again = script('repair-topology', path, '--apply', ...windows);
+      assert.equal(again.status, 0);
+      assert.match(again.stderr, /nothing to do\n.*messages no chunk owns yet aren't checked here; audit-topology checks them/);
+
+      // The way on that the script's header gives: a report open records the messages, and the repair then sees them.
+      const recording = await ContextManager.open({ path, namespace: NS, strategy: new AutobiographicalStrategy({ ...CONFIG, ...settings, topologyPolicy: 'report' }), membrane: MEMBRANE });
+      recording.close();
+      const repaired = script('repair-topology', path, '--apply', ...windows);
+      assert.equal(repaired.status, 0, repaired.stderr);
+      assert.match(repaired.stderr, /VERIFIED/);
+      assert.deepEqual(await startRefuses(path, settings), [], 'a start opens the store');
+      assert.ok(kept(path).includes('L2-x'), 'and the summary is kept');
+    });
+  }
 });

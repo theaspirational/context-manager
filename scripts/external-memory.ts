@@ -70,7 +70,7 @@
  * loses a leading <thinking> wrapper; this text doesn't), and the line
  * printed gives the length and sha256 of what is stored.
  *
- * The store is opened audit-only (no new chunk records), under a lock, and
+ * The store is opened audit-only (no frontier chunking), under a lock, and
  * the open still writes what any audit-only open does (see `auditOnly`),
  * with a note on stderr when it wrote; export-request and a dry run write
  * nothing else. Work the strategy would reach only by changing its own state

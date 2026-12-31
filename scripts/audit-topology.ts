@@ -13,11 +13,14 @@
  * resident has them (--head-window-tokens, --recent-window-tokens,
  * --target-chunk-tokens), or the audit can name a hole that the resident's
  * start doesn't find, or miss one it does. The text output prints the values
- * it used. The resident's other settings aren't read, so it can still differ
- * where one moves a window (toolResultMaxLastN, say, which shrinks what the
- * recent window counts) or folds pinned messages (a pin with a level or cap,
- * under kv-stable or kv-unified). Once a host presents rows, a start drops
- * the summaries named here instead of refusing the store (topologyPolicy).
+ * it used. The resident's other settings aren't read, and any that prices,
+ * prunes or pins messages can make the answers differ all the same
+ * (attachmentsIgnoreSize, toolResultMaxLastN, and foldingStrategy where a pin
+ * has a level or cap, for example). For its exact settings, open a copy with
+ * its own strategy, `auditOnly: true` and `topologyPolicy: 'report'`, and
+ * read getTopologyViolations(). Once a host presents rows, a start under
+ * topologyPolicy 'reject' first drops the summaries named here, and those
+ * above them, and refuses the store only for what is still crossed then.
  *
  * Usage:
  *   node dist/scripts/audit-topology.js <store-path> [--namespace <ns>] [--json] [--carry-preview[=drain]] [chunking settings] [run settings]
@@ -41,9 +44,9 @@
  * Exit code 0 = no topology violation, 2 = violations found, 1 = could not
  * open. Stranded summaries, and a stranded check that couldn't run, are
  * reported, not counted in the exit code.
- * Opens the store audit-only: no chunk record or queued compression for the
- * messages no record owns, no merge enqueue, and no dropping of queued
- * merges the grouping grammar refuses. The open still
+ * Opens the store audit-only: no frontier chunking (the audit only works out
+ * what it would take), no merge enqueue, and no dropping of queued merges the
+ * grouping grammar refuses. The open still
  * writes. Opening a chronicle store takes its lock and may rewrite its state
  * index, and loading persists the strategy's repair of what readers can't
  * use (see `auditOnly`). So run it on a stopped resident's store, and on a
@@ -108,7 +111,7 @@ async function main(): Promise<void> {
     const seen = `${internals.summaries.length} summaries (${Object.entries(levels).map(([k, v]) => `${k}:${v}`).join(' ') || 'none'}), ` +
       `${internals.chunks.length} chunks (${linked} linked to an L1)`;
     if (internals.summaries.length === 0 || (internals.chunks.length > 0 && linked === 0)) {
-      console.error(`⚠️ audit saw ${seen} — a store with no summaries or no chunk→L1 links has nothing to audit; ` +
+      console.error(`⚠️ audit saw ${seen} — ${internals.summaries.length === 0 ? 'a store with no summaries has nothing to audit' : 'no chunk is linked to an L1, so it counted every L1 as live'}; ` +
         `check the namespace (--namespace agents/<Name>) and that the copy carries the strategy state.`);
     }
     if (json) {

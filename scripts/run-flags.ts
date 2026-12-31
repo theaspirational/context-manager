@@ -67,7 +67,7 @@ export function runsLine(runs: RepairRunsConfig): string {
     `(carryStrandedSummaries ${runs.carryStrandedSummaries ? 'on' : 'off'}; pass the resident's own; see --help)`;
 }
 
-/** The resident settings that mainly decide which messages no record owns a start chunks, so which holes its topology audit finds. */
+/** The resident settings that mainly decide which messages no record owns a start chunks, so which holes its topology audit finds. Not all of them: see audit-topology. */
 export type ChunkingConfig = Pick<AutobiographicalConfig, 'headWindowTokens' | 'recentWindowTokens' | 'targetChunkTokens'>;
 
 export const CHUNKING_USAGE =
@@ -89,5 +89,5 @@ export function chunkingFromArgs(args: readonly string[]): ChunkingConfig | { er
 
 export function chunkingLine(chunking: ChunkingConfig): string {
   return `chunking settings the topology audit read for messages no chunk owns: headWindowTokens ${chunking.headWindowTokens}, ` +
-    `recentWindowTokens ${chunking.recentWindowTokens}, targetChunkTokens ${chunking.targetChunkTokens} (pass the resident's own; see --help)`;
+    `recentWindowTokens ${chunking.recentWindowTokens}, targetChunkTokens ${chunking.targetChunkTokens} (pass the resident's own; its other settings aren't read)`;
 }
