@@ -36,6 +36,7 @@ import {
 import { holdsSystemChange, systemChangePositions } from '../system-changes.js';
 import { cleanStarts, stripUnpairedToolBlocks } from '../normalize-tool-messages.js';
 import { roomUnderRequestLimit } from '../request-limit.js';
+import { planCacheMarkers } from '../cache-markers.js';
 
 /**
  * Options for {@link WindowedPassthroughStrategy}.
@@ -251,10 +252,10 @@ const DEFAULT_MAX_LIVE_IMAGE_BYTES = 0;
  * the oversized window instead.
  */
 export class WindowedPassthroughStrategy implements ContextStrategy {
-  readonly name = 'windowed-passthrough';
+  readonly name: string = 'windowed-passthrough';
   readonly maxMessageTokens?: number;
   /** Renders the window raw; history before the anchor is not rendered, but for its system changes. */
-  readonly renderedForms = ['raw', 'omitted'] as const;
+  readonly renderedForms: ReadonlyArray<'raw' | 'summary' | 'omitted'> = ['raw', 'omitted'];
 
   private readonly reAnchorFraction: number;
   private readonly anchorStateIdOverride?: string;
@@ -301,7 +302,7 @@ export class WindowedPassthroughStrategy implements ContextStrategy {
   private stateId: string | null = null;
   /** Its namespace, set in initialize(), which its stderr lines name (#239). */
   private ns = '';
-  private readonly diag: Diagnostics = namespaceDiagnostics(() => this.ns);
+  protected readonly diag: Diagnostics = namespaceDiagnostics(() => this.ns);
   /** The branch (name + generation) the in-memory state was loaded from. */
   private loadedBranch: StoreBranchGeneration | null = null;
   /** Content identity of the previous committed compile's entries. */
@@ -635,7 +636,7 @@ export class WindowedPassthroughStrategy implements ContextStrategy {
    * naming another `v` is another version's and loads as no anchor (see
    * the class doc).
    */
-  private loadBranchState(): void {
+  protected loadBranchState(): void {
     this.anchor = 0;
     this.anchorOrdinal = null;
     this.anchorMoved = false;
@@ -710,7 +711,7 @@ export class WindowedPassthroughStrategy implements ContextStrategy {
    * manager (undo/redo do). Detect that via the store's branch generation
    * and reload, so the window is always the current branch's.
    */
-  private syncToBranch(): void {
+  protected syncToBranch(): void {
     if (!this.store) return;
     const current = observeStoreBranch(this.store);
     if (
@@ -892,8 +893,11 @@ export class WindowedPassthroughStrategy implements ContextStrategy {
   }
 
   /** A stored message's content as select sends it under the per-message
-   *  cap: the content itself when no cap is set or nothing needs cutting. */
-  private cappedContent(msg: StoredMessage): ContentBlock[] {
+   *  cap: the content itself when no cap is set or nothing needs cutting.
+   *  select prices and sends what this returns, and renderAsNewest renders
+   *  it, so a subclass that reshapes a message here (CompactingStrategy's
+   *  pruned tool results) is priced as it is sent. */
+  protected cappedContent(msg: StoredMessage): ContentBlock[] {
     const cap = this.maxMessageTokens ?? 0;
     return cap <= 0 ? msg.content : truncateContent(msg.content, cap);
   }
@@ -952,6 +956,17 @@ export class WindowedPassthroughStrategy implements ContextStrategy {
       if (i !== undefined && !shown(i) && holdsSystemChange(messages[i]!.content)) return this.cappedContent(messages[i]!);
       return rendered.get(id) ?? null;
     });
+  }
+
+  /**
+   * The position in `messages` (the view, as select reads it) at which
+   * select's window starts before any re-anchor (windowStart). Read as a
+   * preview, so a sequence anchor not yet converted to an ordinal is
+   * converted for this read alone (see presentedAnchor).
+   */
+  protected currentWindowStart(messages: readonly StoredMessage[]): number {
+    this.syncToBranch();
+    return this.windowStart(messages, cleanStarts(messages), this.presentedAnchor(true));
   }
 
   /** 'window' when the last committed select moved the window's start. */
@@ -1109,27 +1124,9 @@ export class WindowedPassthroughStrategy implements ContextStrategy {
 
   private placeCacheMarkers(entries: ContextEntry[]): void {
     for (const e of entries) if (e.cacheMarker) e.cacheMarker = false;
-    const n = entries.length;
-    if (n === 0) {
-      this.prevCacheKeys = [];
-      return;
-    }
-    // Bytes are what the provider hashes: key on participant + content.
-    const keys = entries.map((e) => `${e.participant} ${JSON.stringify(e.content)}`);
-    const prev = this.prevCacheKeys;
-    let firstDiff = n;
-    if (prev) {
-      let i = 0;
-      while (i < n && i < prev.length && keys[i] === prev[i]) i++;
-      firstDiff = i;
-    }
+    const { keys, markers } = planCacheMarkers(entries, this.prevCacheKeys);
     this.prevCacheKeys = keys;
-
-    const marks = new Set<number>();
-    const stableEnd = prev ? firstDiff - 1 : -1;
-    if (stableEnd >= 0) marks.add(stableEnd); // previous request's cached prefix, named explicitly
-    marks.add(n - 1);                          // end → pure-append reuse
-    for (const idx of marks) entries[idx].cacheMarker = true;
+    for (const idx of markers) entries[idx].cacheMarker = true;
   }
 
   /**
