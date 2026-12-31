@@ -15,6 +15,10 @@ const DEFAULT_RESEARCH_PREFIXES = ['mcpl:', 'zulip:'];
 const DEFAULT_SUBAGENT_PREFIXES = ['subagent:'];
 const DEFAULT_LESSON_NAMES = ['lessons:create', 'lessons:update'];
 
+const KEEP_LEADS =
+  'IMPORTANT: Preserve any items marked with [LEAD] — these are unresolved questions ' +
+  'that must survive consolidation until explicitly resolved or dropped.';
+
 /**
  * Domain-aware compression strategy for knowledge extraction workflows.
  *
@@ -287,10 +291,17 @@ export class KnowledgeStrategy extends AutobiographicalStrategy {
       `Please consolidate these ${sources.length} ${levelLabel} (${phaseDesc}) ` +
       `into a single cohesive memory. ` +
       `Aim for about ${targetTokens} tokens. Write as you would to yourself — this is your ` +
-      `autobiography, capturing the arc of what happened. ` +
-      `IMPORTANT: Preserve any items marked with [LEAD] — these are unresolved questions ` +
-      `that must survive consolidation until explicitly resolved or dropped.`
+      `autobiography, capturing the arc of what happened. ${KEEP_LEADS}`
     );
+  }
+
+  /** A merge retried after a refusal takes this instruction, not the one above. */
+  protected getSourceMergeInstruction(
+    targetLevel: SummaryLevel,
+    sources: SummaryEntry[],
+    targetTokens: number
+  ): string {
+    return `${super.getSourceMergeInstruction(targetLevel, sources, targetTokens)} ${KEEP_LEADS}`;
   }
 
   // ============================================================================

@@ -4,7 +4,7 @@ import { validateCompressionInstructions } from '../src/index.js';
 import { compressionInstruction } from '../src/compression-instructions.js';
 import type { CompressionInstructions, SummaryLevel, SummaryEntry } from '../src/index.js';
 import type { NormalizedRequest } from '@animalabs/membrane';
-import { Probe, run, custom, instruction, texts } from './compression-instructions-harness.js';
+import { KnowledgeProbe, Probe, run, custom, instruction, texts } from './compression-instructions-harness.js';
 
 const text = (value: string) => ({ type: 'text' as const, text: value });
 
@@ -306,5 +306,24 @@ it('source-retry subclasses receive only level, sources and target tokens, inclu
     assert.equal((received.at(-1)![1] as unknown[]).length, 2);
     assert.equal(typeof received.at(-1)![2], 'number');
     assert.ok(calls.length === 2);
+  }
+});
+
+it('KnowledgeStrategy asks to keep [LEAD] items in a merge retried after a refusal, after the text every strategy sends', async () => {
+  const keepLeads = 'IMPORTANT: Preserve any items marked with [LEAD] — these are unresolved questions ' +
+    'that must survive consolidation until explicitly resolved or dropped.';
+  // With a limit of 2 the retry is the last attempt, which carries the summaries alone.
+  for (const mergeAttemptLimit of [5, 2]) {
+    for (const pin of ['own', 'mixed', 'inherited'] as const) {
+      for (const config of [undefined, custom]) {
+        const [first, retry] = await run('fallback', pin, config, { mergeAttemptLimit }, KnowledgeProbe);
+        assert.ok(instruction(first!).endsWith(keepLeads), 'first attempt');
+        const [, base] = await run('fallback', pin, config, { mergeAttemptLimit });
+        const attribution = '\n\nAttribution discipline:';
+        const [wording, suffix] = instruction(base!).split(attribution);
+        assert.equal(suffix !== undefined, mergeAttemptLimit === 2, 'premise: only the last attempt asks for the summaries alone');
+        assert.equal(instruction(retry!), `${wording} ${keepLeads}${suffix === undefined ? '' : attribution + suffix}`);
+      }
+    }
   }
 });

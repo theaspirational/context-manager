@@ -144,8 +144,10 @@ Precedence:
    KnowledgeStrategy's phase/ordinary-merge overrides. Source-level retries use
    the separate `getSourceMergeInstruction` hook, whose base implementation uses
    configured `merge`/`witnessedMerge` text. Subclasses must override that hook
-   separately to supply their own retry wording. `prepareCompressionRequest`
-   still runs afterward. This option does not force subclasses to use it.
+   separately to supply their own retry wording. KnowledgeStrategy's override
+   adds its `[LEAD]` sentence after that text, configured or built in.
+   `prepareCompressionRequest` still runs afterward. This option does not
+   force subclasses to use it.
 2. A nonempty existing `witnessedInstruction` wins over the built-in witnessed
    L1 text, including when custom templates are configured. Combining a
    nonempty one with a `templates.witnessedChunk` override throws a
