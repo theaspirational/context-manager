@@ -171,4 +171,40 @@ describe('compression hold timeouts', () => {
     assert.strictEqual(notified, 1);
     m.close();
   });
+
+  for (const [kind, reject] of [
+    ['promise', () => Promise.reject(new Error('hook failed'))],
+    ['thenable', () => ({ then: (_resolve: unknown, fail: (error: unknown) => void) => fail(new Error('hook failed')) })],
+  ] as const) {
+    it(`an onCompressionHoldsReleased that returns a rejecting ${kind} is logged, not left unhandled`, async () => {
+      let notified = 0;
+      const strategy = new (class extends PassthroughStrategy {
+        // `void` in the type, but TypeScript accepts an async method there.
+        onCompressionHoldsReleased(_ctx: StrategyContext): unknown { notified++; return reject(); }
+      })();
+      const m = await ContextManager.open({ path: PATH, strategy, namespace: 'agents/zz-holds' });
+      const unhandled: string[] = [];
+      const onUnhandled = (err: unknown) => { unhandled.push(String(err)); };
+      const errors: unknown[][] = [];
+      const orig = console.error;
+      process.on('unhandledRejection', onUnhandled);
+      console.error = (...args: unknown[]) => { errors.push(args); };
+      try {
+        const id = m.addMessage('User', [{ type: 'text', text: 'a' }], undefined, undefined, { holdCompression: true });
+        m.releaseCompression([id]);
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        assert.strictEqual(notified, 1);
+        assert.deepStrictEqual(unhandled, [], 'no unhandled rejection');
+        assert.deepStrictEqual(
+          errors.map((args) => args.map(String)),
+          [['Strategy onCompressionHoldsReleased failed: ns=agents/zz-holds', 'Error: hook failed']],
+          "logged once, with the manager's namespace",
+        );
+      } finally {
+        console.error = orig;
+        process.off('unhandledRejection', onUnhandled);
+        m.close();
+      }
+    });
+  }
 });

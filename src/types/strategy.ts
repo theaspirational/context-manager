@@ -564,6 +564,11 @@ export interface ContextStrategy {
   /**
    * Called when ContextManager.releaseCompression actually released a hold.
    * Compressing strategies should re-queue work the hold deferred.
+   *
+   * It is synchronous and not awaited. A throw is logged through the
+   * manager's diagnostics and doesn't reach the caller. A promise or other
+   * thenable it returns anyway isn't awaited either; its rejection is logged
+   * the same way.
    */
   onCompressionHoldsReleased?(ctx: StrategyContext): void;
 

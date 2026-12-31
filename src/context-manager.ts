@@ -1658,12 +1658,20 @@ export class ContextManager {
       return;
     }
     this.holdReleaseNotifyPending = false;
+    // Holds are already gone; the strategy's next rebuild (addMessage,
+    // compile) re-queues the work.
+    const failed = terminalCatch((err: unknown) =>
+      this.diag.error('Strategy onCompressionHoldsReleased failed:', err));
     try {
-      this.strategy.onCompressionHoldsReleased(this.createStrategyContext());
+      // The hook is synchronous by contract. A promise or other thenable one
+      // returns anyway isn't awaited, and its rejection is logged rather than
+      // left unhandled, as detachStrategy does.
+      const returned = this.strategy.onCompressionHoldsReleased(this.createStrategyContext()) as unknown;
+      if (typeof (returned as PromiseLike<unknown> | null | undefined)?.then === 'function') {
+        Promise.resolve(returned as PromiseLike<unknown>).catch(failed);
+      }
     } catch (err) {
-      // Holds are already gone; the strategy's next rebuild (addMessage,
-      // compile) re-queues the work.
-      this.diag.error('Strategy onCompressionHoldsReleased failed:', err);
+      failed(err);
     }
   }
 
