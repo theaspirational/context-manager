@@ -136,8 +136,9 @@ as a repair fallback: it can waive holds while leaving inspection unreadable.
 - `countsTowardShapeCap` uses the native gate's shared predicate: current
   accounting version, current source-only/tool-prose/fallback-model
   configuration, and the model the chunk would be asked of now
-  (`compressionModel`, or `compressionFallbackModel` while a provider's policy
-  block of the chunk stands against the former), within this record's
+  (`compressionModel`, or a different `compressionFallbackModel` while a
+  provider's policy block of the chunk is recorded for the former and not for
+  the fallback), within this record's
   source-only request-hash regime. `sameRegimeRecords`
   counts all same-source records in that regime, including this one, regardless
   of output limit; it is zero when this record does not count. Different stored

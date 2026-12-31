@@ -810,8 +810,9 @@ describe('R1 native review regressions', () => {
       const again = strategy.closedChunks().find((c) => c.messages.map((message) => message.id).join() === ids);
       assert.ok(again, 'premise: the same chunk after the reopen');
       await strategy.run(again, (manager as unknown as { createStrategyContext(): StrategyContext }).createStrategyContext());
-      const counted = inspect(strategy).records.filter((record) => record.countsTowardShapeCap);
-      for (const record of counted) assert.equal(record.sameRegimeRecords, counted.length);
+      const { records } = inspect(strategy);
+      const counted = records.filter((record) => record.countsTowardShapeCap);
+      for (const record of records) assert.equal(record.sameRegimeRecords, record.countsTowardShapeCap ? counted.length : 0);
       return { models, counted: counted.map((record) => record.recordedModel) };
     } finally { await manager.close(); }
   }
@@ -823,11 +824,11 @@ describe('R1 native review regressions', () => {
     // Each context budget is another request shape of the chunk; the fixture's is the first.
     const ask = (model: string, budget: number) =>
       askAgain(fx.path, fx.chunk, { compressionModel: model, compressionContextBudgetTokens: budget });
-    for (const [budget, count] of [[101_000, 2], [102_000, 3]] as const) {
-      assert.deepEqual(await ask(first, budget), { models: [first], counted: Array(count).fill(first) });
-    }
+    assert.deepEqual(await ask(first, 101_000), { models: [first], counted: [first, first] });
+    assert.deepEqual(await ask(second, 101_000), { models: [second], counted: [second] });
+    assert.deepEqual(await ask(first, 102_000), { models: [first], counted: [first, first, first] }, 'three records of two models hold neither');
     assert.deepEqual(await ask(first, 103_000), { models: [], counted: [first, first, first] }, 'premise: the cap holds a fourth shape');
-    for (const [budget, count] of [[103_000, 1], [104_000, 2], [105_000, 3]] as const) {
+    for (const [budget, count] of [[104_000, 2], [105_000, 3]] as const) {
       assert.deepEqual(await ask(second, budget), { models: [second], counted: Array(count).fill(second) });
     }
     assert.deepEqual(await ask(second, 106_000), { models: [], counted: [second, second, second] }, 'the second model has the same cap');
@@ -850,16 +851,23 @@ describe('R1 native review regressions', () => {
     assert.deepEqual(await ask(106_000, [own]), { models: [], counted: [fallback, fallback, fallback] });
   });
 
-  it('#373 inspection reports a failed read of the ladder progress as unreadable, without the store error', async (t) => {
+  it('#373 inspection reads the ladder progress only where a block can change the model, and reports only a store failure as unreadable', async (t) => {
     const fx = await fixture(t, 'model-progress-read');
+    const { config: live } = fx.strategy as unknown as { config: { compressionFallbackModel?: string } };
     const get = fx.store.getStateJson.bind(fx.store);
     const broken = mock.method(fx.store, 'getStateJson', (id: string) => {
       if (id === fx.strategy.progressId) throw new Error('private store path');
       return get(id);
     });
     try {
+      assert.equal(inspect(fx.strategy).records[0]!.sameRegimeRecords, 1, 'no fallback model: not read');
+      live.compressionFallbackModel = 'fallback-model';
+      assert.equal(inspect(fx.strategy, { key: hash('absent') }).records.length, 0, 'no record selected: not read');
       assert.deepEqual(fx.strategy.inspectCompressionRefusalQuarantine(), { status: 'unreadable', reason: 'store-read' });
     } finally { broken.mock.restore(); }
+    const bug = new TypeError('fake state id bug');
+    Object.defineProperty(fx.strategy, 'compressionFamilyProgressStateId', { get: () => { throw bug; } });
+    assert.throws(() => fx.strategy.inspectCompressionRefusalQuarantine(), (error) => error === bug);
   });
 
   it('F11 a transient checkpoint read failure throws even if a later postread would succeed', async (t) => {

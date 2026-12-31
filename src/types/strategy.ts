@@ -2162,10 +2162,10 @@ export interface AutobiographicalConfig {
   /** Participant name for the summary (defaults to "Summary") */
   summaryParticipant?: string;
   /**
-   * Model to use for compression (defaults to claude-sonnet). A chunk in the
-   * compression quarantine gets a fresh bounded attempt from a model that
-   * hasn't refused it. A model's refusals stay on record, so going back to it
-   * doesn't start its count again.
+   * Model to use for compression. No default: without it the strategy refuses
+   * to write summaries. A chunk held after its refused request shapes reached
+   * the cap under one model has a cap of its own under another. The records
+   * stay, so going back to a model doesn't start its count again.
    */
   compressionModel?: string;
   /**

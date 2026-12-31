@@ -617,9 +617,10 @@ number of active holds or checkpoint bytes. Persistent hygiene failure can appen
 repeated full checkpoints and grow replay history; the warning is once per load. A hold remains until an exact-generation operator clear, an automatic
 paid-off/orphan sweep or successful-compression clear, or its ledger entry is
 found unusable. Changing request keys does not remove old holds; they can still
-count toward the same-source/regime shape cap. The model asked is part of the
-regime: another model gets a cap of its own, and going back to the first meets
-the records it left.
+count toward the same-source/regime shape cap. The ladder's model is part
+of the regime: another model gets a cap of its own, and going back to the first
+counts its holds that are still active. A refusal on the `fallback-model` rung
+counts under the ladder's model, not under the fallback.
 
 ## Observability
 

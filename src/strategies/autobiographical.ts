@@ -3072,15 +3072,16 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       if (!binding) return { status: 'branchUnavailable' };
       const identity = this.loadedBranchIdentity;
       const projection = this.readCompressionQuarantineProjection(true, true);
-      // A chunk whose block a family's progress records is asked of the fallback model.
-      let progress: Map<string, CompressionFamilyProgress>;
-      try { progress = this.readCompressionFamilyProgress(); } catch (error) { throw new CompressionQuarantineStoreReadError(error); }
+      const selected = options.key === undefined ? [...projection.keys()].sort() : projection.has(options.key) ? [options.key] : [];
+      // A policy block recorded in the progress changes the model a chunk is asked of only where there is another to go to.
+      const { compressionModel: own, compressionFallbackModel: fallback } = this.config;
+      const progress = selected.length > 0 && own && fallback && fallback !== own
+        ? this.readCompressionFamilyProgress(true) : new Map<string, CompressionFamilyProgress>();
       try {
         if (this.loadedBranchIdentity !== identity || !this.isBranchIdentityCurrent(identity)) return { status: 'branchUnavailable' };
       } catch { return { status: 'branchUnavailable' }; }
       const limit = options.limit ?? 50;
       const chunksByHash = new Map(this.chunks.map((chunk) => [sha256Json(chunk.messages.map((message) => message.id)), chunk]));
-      const selected = options.key === undefined ? [...projection.keys()].sort() : projection.has(options.key) ? [options.key] : [];
       const records = selected.slice(0, limit).map((key): CompressionQuarantineRecordView => {
         const active = projection.get(key)!;
         const record = active.record;
@@ -3098,7 +3099,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
           toolProseFallback: this.toolProseHoistOptions(),
           fallbackModel: this.config.compressionFallbackModel || undefined,
         };
-        const model = this.config.compressionModel
+        const model = own
           ? this.chunkCompressionModel(this.blockedChunkModels(record.chunkSourceHash, progress)) : undefined;
         const countsTowardShapeCap = compressionQuarantineCountsTowardShapeCap(record, record.chunkSourceHash, regime, model);
         const sameRegimeRecords = countsTowardShapeCap ? [...projection.values()].filter((item) =>
@@ -6925,10 +6926,16 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     }, this.ns);
   }
 
-  private readCompressionFamilyProgress(): Map<string, CompressionFamilyProgress> {
+  /** `classifyStoreReadErrors` as in readCompressionQuarantineProjection: only what the store throws is classified. */
+  private readCompressionFamilyProgress(classifyStoreReadErrors = false): Map<string, CompressionFamilyProgress> {
     const progress = new Map<string, CompressionFamilyProgress>();
     if (!this.store) return progress;
-    const stored = this.store.getStateJson(this.compressionFamilyProgressStateId);
+    const id = this.compressionFamilyProgressStateId;
+    let stored: unknown;
+    try { stored = this.store.getStateJson(id); } catch (error) {
+      if (classifyStoreReadErrors) throw new CompressionQuarantineStoreReadError(error);
+      throw error;
+    }
     for (const entry of Array.isArray(stored) ? stored : []) {
       const candidate = entry as Partial<CompressionFamilyProgress> | null;
       if (
