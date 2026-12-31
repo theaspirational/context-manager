@@ -2932,8 +2932,7 @@ export interface AutobiographicalConfig {
    * recall pairs) and narrates it as if it just happened (the
    * "68 initiations" incident). Chunks containing any non-text blocks
    * (tool cycles, images) are never stubbed. Set to 0 to disable. A chunk
-   * whose messages were removed until nothing is left to ask about is
-   * stubbed either way.
+   * whose messages were all removed before its turn is stubbed either way.
    */
   minChunkCharsForLLM?: number;
 

@@ -12487,8 +12487,10 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     onToolsDeferred?: () => void,
   ): Promise<void> {
     const callbacks = [onQuarantineSkip, onRequestStopped, onJoinedWorkDiscarded, onToolsDeferred] as const;
+    // What this turn's requests show of the chunk, the run on the fallback model's too.
+    const asked = this.askedChunk(chunk, ctx.messageStore);
     try {
-      await this.compressChunkOnce(chunk, ctx, ...callbacks);
+      await this.compressChunkOnce(chunk, asked, ctx, ...callbacks);
     } catch (error) {
       if (!(error instanceof CompressionModelBlocked)) throw error;
       // A provider blocked the chunk for the compression model, and the
@@ -12508,7 +12510,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
           error.settleJoined?.({ discarded: true });
           return;
         }
-        await this.compressChunkOnce(chunk, ctx, ...callbacks);
+        await this.compressChunkOnce(chunk, asked, ctx, ...callbacks);
       } catch (rerunError) {
         const failed = { error: rerunError, membrane: ctx.membrane };
         error.settleJoined?.(failed);
@@ -12542,38 +12544,30 @@ export class AutobiographicalStrategy implements ResettableStrategy {
   }
 
   /**
-   * The chunk as this take-up's requests show it: without the messages that
-   * have left the store or the view (#321). A host that never calls
-   * presentRows doesn't tell the strategy of a removal, so a waiting chunk can
-   * still hold the message. compressChunkOnce reads this once, before its
-   * first request, and every request it makes shows the same; the next
-   * take-up reads it again. Everything else goes by the chunk itself, the
-   * summary's sources too: they are what finds a summary already written
-   * (findExactL1). A strategy that keeps no chunk records gets the chunk as it
-   * is (#566).
+   * The chunk as its requests show it: without the messages that have left
+   * the store or the view (#321). A host that never calls presentRows doesn't
+   * tell the strategy of a removal, so a waiting chunk can still hold the
+   * message. Read once a turn, before the first request, for every request of
+   * that turn (compressChunkHierarchical); the next turn reads it again.
+   * Everything else goes by the chunk itself, the summary's sources too: they
+   * are what finds a summary already written (findExactL1).
+   *
+   * A message with a tool block stays, so a call and its result aren't parted,
+   * unless the whole chunk is gone: then no message is left, and the chunk is
+   * stubbed. A strategy that keeps no chunk records gets the chunk as it is
+   * (#566).
    */
   private askedChunk(chunk: Chunk, store: MessageStoreView): Chunk {
     if (!this.chunkPersistenceEnabled) return chunk;
-    const messages = chunk.messages.filter((m) => store.get(m.id) !== null);
+    const there = new Set(chunk.messages.filter((m) => store.get(m.id) !== null));
+    if (there.size === chunk.messages.length) return chunk;
+    const messages = there.size === 0 ? [] : chunk.messages.filter((m) => there.has(m) || hasToolBlocks(m.content));
     return messages.length === chunk.messages.length ? chunk : { ...chunk, messages };
-  }
-
-  /**
-   * thinChunkChars of what a take-up asks about (askedChunk). Also 0 when
-   * messages were left out and the rest would reach the summarizer empty:
-   * only thinking, say, or a tool result whose call is gone.
-   */
-  private thinAskedChars(chunk: Chunk, asked: Chunk): number | undefined {
-    const thin = this.thinChunkChars(asked);
-    if (thin !== undefined || asked === chunk) return thin;
-    // The empty text keeps stripUnpairedToolBlocks from putting its placeholder in an emptied message.
-    const content: ContentBlock[] = [{ type: 'text', text: '' }, ...asked.messages.flatMap((m) => compressionInputContent(m.content))];
-    const [sent] = stripUnpairedToolBlocks([{ participant: '', content }]);
-    return sent!.content.some((b) => b.type !== 'text' || b.text.trim() !== '') ? undefined : 0;
   }
 
   private async compressChunkOnce(
     chunk: Chunk,
+    asked: Chunk,
     ctx: StrategyContext,
     onQuarantineSkip?: () => void,
     onRequestStopped?: () => void,
@@ -12696,22 +12690,20 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     // pairs) and narrates it as if it just happened — each such L1 then
     // compounds through merges (the "68 initiations" incident). Store a
     // mechanical stub without an LLM call instead. Chunks with any
-    // non-text blocks (tool cycles, images) are never stubbed. A chunk that
-    // lost messages and has nothing left to ask about is (thinAskedChars):
-    // its span is still done, for another instance on the store too.
-    const asked = this.askedChunk(chunk, ctx.messageStore);
+    // non-text blocks (tool cycles, images) are never stubbed. A chunk whose
+    // every message is gone is, whatever it held (askedChunk). One that lost
+    // only some is judged whole: what is left is asked about, however short.
     const minChunkChars = this.config.minChunkCharsForLLM ?? 200;
-    const substantiveChars = this.thinAskedChars(chunk, asked);
+    const substantiveChars = asked.messages.length === 0 ? 0 : this.thinChunkChars(chunk);
     if (substantiveChars !== undefined) {
       const messageIds = chunk.messages.map(m => m.id);
       const stub: SummaryEntry = {
         id: `L1-${this.nextSummaryIdCounter()}`,
         level: 1,
-        content: asked.messages.length === 0
-          ? `(${messageIds.length} messages here were removed before they were summarized.)`
-          : `(A quiet stretch: ${asked.messages.length} messages of routine ` +
-            `system traffic — heartbeats, empty turns, notices. Nothing ` +
-            `happened worth remembering.)`,
+        content:
+          `(A quiet stretch: ${chunk.messages.length} messages of routine ` +
+          `system traffic — heartbeats, empty turns, notices. Nothing ` +
+          `happened worth remembering.)`,
         tokens: 40,
         sourceLevel: 0,
         sourceIds: messageIds,
@@ -12720,7 +12712,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         phaseType: chunk.phaseType,
         // Stamped as an L1 of the same chunk would be, so a merge of
         // inherited summaries that includes a quiet stretch stays witnessed.
-        ...(this.chunkIsWitnessed(asked) ? { witnessed: true } : {}),
+        ...(this.chunkIsWitnessed(chunk) ? { witnessed: true } : {}),
       };
       this.pushSummary(stub);
       chunk.compressed = true;
@@ -17074,7 +17066,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       if (chunk.compressed || chunk.messages.some((m) => covered.has(m.id))) {
         throw new Error(`chunk ${target.chunkRecordId} is compressed already, or an L1 covers a message of it`);
       }
-      if (this.thinAskedChars(chunk, this.askedChunk(chunk, ctx.messageStore)) !== undefined) {
+      if (this.askedChunk(chunk, ctx.messageStore).messages.length === 0 || this.thinChunkChars(chunk) !== undefined) {
         throw new Error(`chunk ${target.chunkRecordId} is a quiet stretch, which the strategy stubs without a request`);
       }
       const ids = chunk.messages.map((m) => m.id);
@@ -17291,11 +17283,9 @@ export class AutobiographicalStrategy implements ResettableStrategy {
   /**
    * The substantive text length of a chunk the thin-chunk guard stubs (an L1
    * written without a model call: no non-text block, and less trimmed text
-   * than minChunkCharsForLLM), or undefined for a chunk it doesn't. 0 for a
-   * chunk with no message, whatever minChunkCharsForLLM says.
+   * than minChunkCharsForLLM), or undefined for a chunk it doesn't.
    */
   protected thinChunkChars(chunk: Chunk): number | undefined {
-    if (chunk.messages.length === 0) return 0;
     const minChunkChars = this.config.minChunkCharsForLLM ?? 200;
     if (minChunkChars <= 0) return undefined;
     let substantiveChars = 0;

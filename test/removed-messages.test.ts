@@ -14,6 +14,10 @@ const text = (t: string): ContentBlock[] => [{ type: 'text', text: t }];
 const body = (i: number): ContentBlock[] => text(`M${i} ${'word '.repeat(18)}`);
 const REFUSED = { stopReason: 'refusal', content: [] };
 const EMPTY = { stopReason: 'end_turn', content: [] };
+const BLOCKED = { type: 'safety', providerErrorCode: 'cyber_policy' };
+const signed = (sig = 'zz-sig'): ContentBlock[] => [{ type: 'thinking', thinking: 'zz '.repeat(30), signature: sig }] as unknown as ContentBlock[];
+const call = (payload: string, id = 'u'): ContentBlock[] => [{ type: 'tool_use', id, name: 'look', input: { q: `${payload} ${'word '.repeat(18)}` } }] as unknown as ContentBlock[];
+const result = (payload: string, id = 'u'): ContentBlock[] => [{ type: 'tool_result', toolUseId: id, content: `${payload} ${'word '.repeat(18)}` }] as unknown as ContentBlock[];
 
 class Probe extends AutobiographicalStrategy {
   all(): SummaryEntry[] {
@@ -29,6 +33,8 @@ interface Scene {
   onCall: (n: number) => unknown;
   open(config?: Record<string, unknown>, extra?: Record<string, unknown>): Promise<Agent>;
   add(manager: ContextManager, count: number): void;
+  /** Declares the tool `look` and adds these messages, from the user and the assistant in turn unless `from` says so. */
+  addAll(manager: ContextManager, contents: ContentBlock[][], from?: string[]): void;
   names(ids: readonly string[]): string;
   /** The messages request n (from 1) asks a summary of. */
   asked(n: number): string;
@@ -56,6 +62,10 @@ async function scene(run: (s: Scene) => Promise<void>): Promise<void> {
     },
     add(manager, count) {
       for (let k = 0; k < count; k++) s.ids.push(manager.addMessage(s.ids.length % 2 ? 'assistant' : 'user', body(s.ids.length)));
+    },
+    addAll(manager, contents, from) {
+      (manager as unknown as { setToolDefinitions(tools: unknown[]): void }).setToolDefinitions([{ name: 'look', description: '', inputSchema: { type: 'object', properties: {} } }]);
+      for (const [i, content] of contents.entries()) s.ids.push(manager.addMessage(from?.[i] ?? (s.ids.length % 2 ? 'assistant' : 'user'), content));
     },
     names: (ids) => ids.map((id) => s.ids.indexOf(id)).join(','),
     asked: (n) => {
@@ -119,26 +129,42 @@ describe('removed messages (#321)', () => {
     absent(s, 'M1');
   }));
 
-  it('a chunk left too thin for a model call gets its note without one', () => scene(async (s) => {
+  it('what is left of a chunk is asked about, however short; a chunk too short from the start gets its note, as before', () => scene(async (s) => {
     const a = await s.open({ minChunkCharsForLLM: 300 });
     s.add(a.manager, 4);
-    a.manager.removeMessages(s.ids[1]! as never, s.ids[2]! as never);
+    a.manager.removeMessages(s.ids[1]! as never, s.ids[3]! as never);
     await a.manager.tick();
-    assert.strictEqual(s.requests.length, 0);
-    assert.match(a.strategy.all()[0]!.content, /^\(A quiet stretch: 2 messages/);
-    assert.deepStrictEqual(s.stored(a), ['0,1,2,3']);
+    assert.deepStrictEqual(allAsked(s), ['0']);
+    absent(s, 'M1');
+    assert.deepStrictEqual(a.strategy.all().map((x) => x.content), ['MEM1']);
+    const b = await s.open({ minChunkCharsForLLM: 500 }, { namespace: 'other' });
+    s.add(b.manager, 4);
+    b.manager.removeMessage(s.ids[5]! as never);
+    for (let i = 0; i < 3; i++) await b.manager.tick();
+    assert.strictEqual(s.requests.length, 1);
+    assert.match(b.strategy.all()[0]!.content, /^\(A quiet stretch: 4 messages/);
   }));
 
-  it('a chunk with no message left gets a note without a call, and the next chunk is compressed', () => scene(async (s) => {
-    const a = await s.open();
-    s.add(a.manager, 8);
-    a.manager.removeMessages(s.ids[0]! as never, s.ids[3]! as never);
-    await a.manager.tick();
-    await a.manager.tick();
-    assert.deepStrictEqual(allAsked(s), ['4,5,6,7']);
-    assert.strictEqual(a.strategy.all()[0]!.content, '(4 messages here were removed before they were summarized.)');
-    assert.strictEqual(a.strategy.getCompressionDebt().pendingChunks, 0);
-  }));
+  for (const [name, contents] of [
+    ['', [body(0), body(1), body(2), body(3)]],
+    [', a tool call and its result among them', [body(0), body(1), call('M2'), result('M3')]],
+  ] as const) {
+    it(`a chunk with no message left gets the quiet-stretch note without a call, and the next chunk is compressed${name}`, () => scene(async (s) => {
+      const a = await s.open();
+      s.addAll(a.manager, [...contents]);
+      s.add(a.manager, 4);
+      a.manager.removeMessages(s.ids[0]! as never, s.ids[3]! as never);
+      const [chunk] = (a.strategy as unknown as { chunks: Array<{ recordId: string }> }).chunks;
+      await assert.rejects(a.manager.exportMemoryRequest({ chunkRecordId: chunk!.recordId }), /is a quiet stretch/);
+      await a.manager.tick();
+      await a.manager.tick();
+      assert.deepStrictEqual(allAsked(s), ['4,5,6,7']);
+      for (const gone of ['M0', 'M1', 'M2', 'M3']) absent(s, gone);
+      assert.match(a.strategy.all()[0]!.content, /^\(A quiet stretch: 4 messages/);
+      assert.deepStrictEqual(s.stored(a), ['0,1,2,3', '4,5,6,7']);
+      assert.strictEqual(a.strategy.getCompressionDebt().pendingChunks, 0);
+    }));
+  }
 
   it('the summary of a chunk whose one lived message was removed is asked for and stamped as witnessed', () => scene(async (s) => {
     const a = await s.open({ witnessedBeforeSequence: 0, identityReminder: 'LIVED', witnessedIdentityReminder: 'INHERITED' });
@@ -177,41 +203,64 @@ describe('removed messages (#321)', () => {
     assert.ok(s.carries(4, 'M9') && !s.carries(4, 'M8'), 'the transition carries M8');
   }));
 
-  describe('a chunk whose rest a summarizer can\'t use', () => {
-    const signed = [{ type: 'thinking', thinking: 'zz '.repeat(30), signature: 'zz-sig' }] as unknown as ContentBlock[];
-    const call = [{ type: 'tool_use', id: 'u', name: 'look', input: { q: 'word '.repeat(18) } }] as unknown as ContentBlock[];
-    const result = [{ type: 'tool_result', toolUseId: 'u', content: 'RESULT '.repeat(18) }] as unknown as ContentBlock[];
-    const image = [{ type: 'image', source: { type: 'base64', mediaType: 'image/png', data: 'aGk=' } }] as unknown as ContentBlock[];
-    /** One chunk of four `messages`, taken up once those at `lost` were removed. */
-    const left = (messages: ContentBlock[][], lost: number[], check: (s: Scene, a: Agent) => void) => scene(async (s) => {
-      const a = await s.open({ minChunkCharsForLLM: 200 });
-      for (const [i, content] of messages.entries()) s.ids.push(a.manager.addMessage(i % 2 ? 'assistant' : 'user', content));
-      s.add(a.manager, 4);
-      const [chunk] = (a.strategy as unknown as { chunks: Array<{ messages: unknown[] }> }).chunks;
-      assert.strictEqual(chunk!.messages.length, 4, 'premise: they are one chunk');
-      (a.manager as unknown as { setToolDefinitions(tools: unknown[]): void }).setToolDefinitions([{ name: 'look', description: '', inputSchema: { type: 'object', properties: {} } }]);
-      for (const i of lost) a.manager.removeMessage(s.ids[i]! as never);
+  describe('a message with a tool call or result is sent as before, removed or not', () => {
+    it('a call and its result stay together when one of them is removed, and a removed text beside them is left out', () => scene(async (s) => {
+      const a = await s.open();
+      s.addAll(a.manager, [body(0), call('M1'), result('M2'), body(3)]);
+      a.manager.removeMessages(s.ids[0]! as never, s.ids[1]! as never);
       await a.manager.tick();
-      check(s, a);
-    });
-    const noted = (count: number) => (s: Scene, a: Agent): void => {
-      assert.strictEqual(s.requests.length, 0);
-      assert.match(a.strategy.all()[0]!.content, new RegExp(`^\\(A quiet stretch: ${count} messages`));
-    };
-    const asked = (s: Scene): void => assert.strictEqual(s.requests.length, 1);
+      assert.deepStrictEqual(allAsked(s), ['1,2,3']);
+      absent(s, 'M0');
+    }));
 
-    it('gets the note when only thinking is left', () => left([body(0), signed, body(2), body(3)], [0, 2, 3], noted(1)));
-    it('gets the note when only a tool result without its call is left', () => left([body(0), body(1), call, result], [0, 1, 2], noted(1)));
-    it('is asked about when a tool call and its result are left', () => left([body(0), body(1), call, result], [0, 1], asked));
-    it('is asked about when an image is left', () => left([body(0), body(1), body(2), image], [0, 1, 2], asked));
-    it('is asked about as before when it lost nothing', () => left([signed, signed, signed, signed], [], asked));
+    for (const [lost, name] of [[[1, 2], 'the first result and the second call'], [[2], 'the second call']] as const) {
+      it(`two calls with one id each keep their own result with ${name} removed`, () => scene(async (s) => {
+        const a = await s.open();
+        s.addAll(a.manager, [call('M0'), result('M1'), call('M2'), result('M3')], ['assistant', 'user', 'assistant', 'user']);
+        for (const i of lost) a.manager.removeMessage(s.ids[i]! as never);
+        await a.manager.tick();
+        const { messages } = JSON.parse(s.requests[0]!) as { messages: Array<{ content: ContentBlock[] }> };
+        const blocks = messages.flatMap((m) => m.content).filter((b) => b.type !== 'text');
+        assert.deepStrictEqual(blocks.map((b) => `${b.type} ${/\bM\d\b/.exec(JSON.stringify(b))![0]}`), ['tool_use M0', 'tool_result M1', 'tool_use M2', 'tool_result M3']);
+      }));
+    }
+
+    for (const minChunkCharsForLLM of [0, 200]) {
+      it(`a result whose call is pinned in the history before the chunk is asked about with it (minimum length ${minChunkCharsForLLM})`, () => scene(async (s) => {
+        const a = await s.open({ minChunkCharsForLLM });
+        s.addAll(a.manager, [call('M0 FINDME')], ['assistant']);
+        a.manager.pinRange(s.ids[0]! as never, s.ids[0]! as never);
+        s.addAll(a.manager, [result('M1 RESULT'), body(2), signed('zz-1'), signed('zz-2')], ['user', 'user', 'assistant', 'assistant']);
+        const [chunk] = (a.strategy as unknown as { chunks: Array<{ recordId: string; messages: Array<{ id: string }> }> }).chunks;
+        assert.strictEqual(s.names(chunk!.messages.map((m) => m.id)), '1,2,3,4', 'premise: the call is in front of the chunk');
+        a.manager.removeMessage(s.ids[2]! as never);
+        const { request } = await a.manager.exportMemoryRequest({ chunkRecordId: chunk!.recordId });
+        await a.manager.tick();
+        for (const sent of [JSON.stringify(request), s.requests[0]!]) assert.ok(sent.includes('FINDME') && sent.includes('RESULT') && !/\bM2\b/.test(sent));
+        assert.deepStrictEqual(a.strategy.all().map((x) => x.content), ['MEM1']);
+      }));
+    }
+
+    it('the pieces of a split chunk keep the pair, so no summary is made of a piece that shows nothing', () => scene(async (s) => {
+      const a = await s.open({
+        minChunkCharsForLLM: 200, compressionRefusalCurveFallbacks: 0, compressionSourceOnlyFallback: true,
+        compressionSplitFallback: true, compressionSplitPlaceholder: true,
+      });
+      s.addAll(a.manager, [body(0), body(1), call('M2'), result('M3')]);
+      a.manager.removeMessage(s.ids[2]! as never);
+      s.onCall = (n) => (s.asked(n) === '' ? { stopReason: 'end_turn', content: text('REMEMBERED') } : REFUSED);
+      for (let i = 0; i < 3; i++) await a.manager.tick();
+      assert.ok(allAsked(s).includes('2,3'), 'premise: the pair was asked about as a piece');
+      assert.ok(!allAsked(s).includes(''), 'a request shows nothing');
+      assert.deepStrictEqual(a.strategy.all(), []);
+    }));
   });
 
-  // A take-up is one go at compressing a chunk, with every request it makes.
-  describe('each take-up of a chunk looks at what is left', () => {
+  // A turn is one go at compressing a chunk, with every request it makes.
+  describe('each turn of a chunk looks at what is left', () => {
     const NOT_NOW = { type: 'rate_limit', retryable: true, providerAdmission: 'deferred', retryAfterMs: 0 };
 
-    it('a message removed during a take-up is in its later requests, as before; one removed before it stays out', () => scene(async (s) => {
+    it('a message removed during a turn is in its later requests, as before; one removed before it stays out', () => scene(async (s) => {
       const a = await s.open();
       s.add(a.manager, 4);
       a.manager.removeMessage(s.ids[0]! as never);
@@ -226,7 +275,7 @@ describe('removed messages (#321)', () => {
       ['the provider failed', { type: 'overloaded', retryable: true, httpStatus: 529 }],
       ['the caller\'s admission held the request back', NOT_NOW],
     ] as const) {
-      it(`a message removed after ${name} is not in the next take-up`, () => scene(async (s) => {
+      it(`a message removed after ${name} is not in the next turn`, () => scene(async (s) => {
         const a = await s.open();
         s.add(a.manager, 4);
         s.onCall = (n) => { if (n === 1) throw Object.assign(new Error('not now'), error); };
@@ -239,18 +288,59 @@ describe('removed messages (#321)', () => {
       }));
     }
 
-    it('the run on the fallback model after a policy block is a take-up of its own', () => scene(async (s) => {
+    it('the run on the fallback model after a policy block leaves out what the turn left out, and doesn\'t look again', () => scene(async (s) => {
       const a = await s.open({ compressionFallbackModel: 'other' });
+      s.add(a.manager, 4);
+      a.manager.removeMessage(s.ids[0]! as never);
+      s.onCall = (n) => {
+        if (n !== 1) return;
+        a.manager.removeMessage(s.ids[1]! as never);
+        throw Object.assign(new Error('blocked'), BLOCKED);
+      };
+      await a.manager.tick();
+      assert.deepStrictEqual(allAsked(s), ['1,2,3', '1,2,3']);
+      assert.ok(s.requests[1]!.includes('"model":"other"'));
+      absent(s, 'M0');
+    }));
+
+    const IMPORTANT = text(`IMPORTANT ${'changed '.repeat(60)}`);
+    it('a hold placed and messages removed before a policy block: the chunk waits, and is asked about once released', () => scene(async (s) => {
+      const a = await s.open({ minChunkCharsForLLM: 200, compressionFallbackModel: 'other' });
+      s.add(a.manager, 4);
+      s.onCall = (n) => {
+        if (n !== 1) return;
+        a.manager.holdCompression([s.ids[1]! as never]);
+        a.manager.removeMessages(s.ids[2]! as never, s.ids[3]! as never);
+        throw Object.assign(new Error('blocked'), BLOCKED);
+      };
+      await a.manager.tick();
+      assert.deepStrictEqual(a.strategy.all(), [], 'nothing is written while the hold stands');
+      a.manager.editMessage(s.ids[1]! as never, IMPORTANT);
+      a.manager.releaseCompression([s.ids[1]! as never]);
+      await a.manager.tick();
+      assert.ok(s.requests.at(-1)!.includes('IMPORTANT'), 'the edited message is asked about');
+      absent(s, 'M2', s.requests.length);
+      assert.strictEqual(a.strategy.all().length, 1);
+    }));
+
+    it('a row edited and presented again before a policy block is not covered by a note over its old place', () => scene(async (s) => {
+      const config = { minChunkCharsForLLM: 300, compressionFallbackModel: 'other' };
+      const a = await s.open(config);
       s.add(a.manager, 4);
       s.onCall = (n) => {
         if (n !== 1) return;
         a.manager.removeMessage(s.ids[1]! as never);
-        throw Object.assign(new Error('blocked'), { type: 'safety', providerErrorCode: 'cyber_policy' });
+        a.manager.presentRows([s.ids[0]!, s.ids[2]!, s.ids[3]!] as never);
+        a.manager.retractRows([s.ids[3]!] as never);
+        a.manager.editMessage(s.ids[3]! as never, IMPORTANT);
+        a.manager.presentRows([s.ids[3]!] as never);
+        throw Object.assign(new Error('blocked'), BLOCKED);
       };
-      await a.manager.tick();
-      assert.deepStrictEqual(allAsked(s), ['0,1,2,3', '0,2,3']);
-      assert.ok(s.requests[1]!.includes('"model":"other"'));
-      absent(s, 'M1', 2);
+      for (let i = 0; i < 2; i++) await a.manager.tick();
+      assert.deepStrictEqual(s.stored(a), ['0,2']);
+      assert.ok((await compiled(a)).includes('IMPORTANT'));
+      await s.closeAll();
+      assert.ok((await compiled(await s.open(config))).includes('IMPORTANT'), 'after a reopen too');
     }));
 
     for (const [name, config, last] of [
