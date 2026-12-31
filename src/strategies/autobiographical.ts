@@ -9942,7 +9942,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    * a record left with no source goes. A pointer naming a dropped summary
    * is cleared, so a summary the drop leaves without its parent renders and
    * merges again, and a queued merge of a dropped summary goes, from the
-   * queue as the store holds it (unqueueMergesOf). A copy is
+   * queue as the store holds it (unqueueMergesOfDropped). A copy is
    * changed, as the open changes one, never a summary in place.
    *
    * The summaries are written first, then the records, then the queue,
@@ -10015,7 +10015,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     if (refolded.length > 0 || emptied.length > 0) {
       this.writeUnfolded(this.chunksStateId, records, () => { this.chunkRecords = records; });
     }
-    if (dropped.size > 0) this.unqueueMergesOf(dropped);
+    if (dropped.size > 0) this.unqueueMergesOfDropped();
     return { dropped: [...dropped], orphaned, refolded, emptied };
   }
 
@@ -10024,18 +10024,14 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    * summary. It filters the queue as the store holds it, not this instance's:
    * another instance sharing the store may have queued merges since, which
    * this one didn't hear (#590). An entry the load wouldn't keep
-   * (readableMergeQueue) goes too, and memory takes the same list. Where the
-   * read throws, the queue isn't written: memory lets go of the dropped
-   * summaries' merges, and the error is thrown on, as a write's is.
+   * (readableMergeQueue) goes too. Memory takes the entries that stay, in its
+   * own retry order (installMergeQueue). A read that throws leaves the queue
+   * as it was, in the store and in memory, as a write that didn't land does:
+   * a merge of a dropped summary still in it is skipped when its turn comes
+   * (executeMerge).
    */
-  private unqueueMergesOf(dropped: ReadonlySet<string>): void {
-    let stored: unknown[];
-    try {
-      stored = this.store ? this.readMergeOfferQueue() : this.mergeQueue;
-    } catch (error) {
-      this.mergeQueue = this.mergeQueue.filter((merge) => !merge.sourceIds.some((id) => dropped.has(id)));
-      throw error;
-    }
+  private unqueueMergesOfDropped(): void {
+    const stored: unknown[] = this.store ? this.readMergeOfferQueue() : this.mergeQueue;
     // The summaries are written by now, so one that was dropped isn't among them.
     const kept = this.readableMergeQueue(stored, this.summaryIndex());
     if (kept.length === stored.length) this.installMergeQueue(kept);

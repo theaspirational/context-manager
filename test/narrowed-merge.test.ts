@@ -609,30 +609,32 @@ describe('compressionMergeSplitFallback: two instances sharing a store', () => {
     await reopened.fx.close();
   });
 
-  it("a removal that can't read the stored queue doesn't write it, and lets go of its own merge", async () => {
-    const { g, other } = await narrowedBeside('removal-unread');
-    const store = g.fx.manager.getStore() as unknown as { getStateJson?: (id: string) => unknown; setStateJson?: (id: string, value: unknown) => unknown };
+  it("a removal that can't read the stored queue leaves it as it was, and the failed merge behind the others", async (t) => {
+    t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+    const fx = await Fixture.grown('removal-unread', { mergeThreshold: 2 }, undefined, 36);
+    const l1s = fx.inOrder(1);
+    const queued = (): number[][] => fx.strategy.queue.map((m) => places(l1s, m.sourceIds));
+    // The first pair's merge keeps failing.
+    fx.state.respond = (r) => r.kind === 'merge' && r.text.includes('raw-0 ') ? failure({ type: 'network', retryable: true }) : undefined;
+    await assert.rejects(fx.ticks(1), /zz provider failure/);
+    assert.deepEqual(queued(), [[3, 4], [5, 6], [7, 8], [1, 2]], 'premise: the failed merge went behind the others');
+    const store = fx.manager.getStore() as unknown as { getStateJson?: (id: string) => Array<{ sourceIds: string[] }> };
     const before = store.getStateJson!(QUEUE);
     const read = store.getStateJson!.bind(store);
-    const write = store.setStateJson!.bind(store);
-    let writes = 0;
     store.getStateJson = (id) => {
       if (id === QUEUE) throw new Error('zz the queue is unreadable');
       return read(id);
     };
-    store.setStateJson = (id, value) => {
-      if (id === QUEUE) writes++;
-      return write(id, value);
-    };
-    let lines: string[];
-    try { ({ lines } = await retractFirst(other)); } finally {
-      delete store.getStateJson;
-      delete store.setStateJson;
-    }
+    const { lines } = await quietly(() => { fx.manager.retractRows([l1s[5]!.sourceIds[0]!], { undone: true }); })
+      .finally(() => { delete store.getStateJson; });
     assert.ok(lines.some((line) => line.includes('zz the queue is unreadable')), `the failure is logged: ${lines.join('\n')}`);
-    assert.deepEqual({ writes, stored: store.getStateJson!(QUEUE), memory: waiting(other) }, { writes: 0, stored: before, memory: [] });
-    await other.fx.close();
-    await g.fx.close();
+    assert.deepEqual(store.getStateJson!(QUEUE), before);
+    t.mock.timers.setTime(Date.now() + 60_000);
+    await assert.rejects(fx.ticks(6), /zz provider failure/);
+    assert.deepEqual(fx.inOrder(2).map((m) => places(l1s, m.sourceIds)), [[3, 4], [7, 8]],
+      'the others merge before it is tried again, and nothing merges over the dropped summary');
+    assert.ok(!store.getStateJson!(QUEUE).some((m) => m.sourceIds.includes(l1s[5]!.id)), 'whose entry is gone');
+    await fx.close();
   });
 
   for (const ended of ['refused to the end', 'cleared'] as const) {
