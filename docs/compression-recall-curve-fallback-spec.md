@@ -59,6 +59,8 @@ Build and issue the request exactly as current `compressChunkHierarchical()` doe
 
 If the canonical stage answers `end_turn` with persistable text, mint it as before. A refusal or an incomplete answer takes the bounded curve below. A request-attributable rejection, or a rung its failures decided, goes to source-only-final once (see Durable refusal quarantine), and an answer whose text strips to empty gets one plain-prose retry.
 
+An answer that isn't kept is recorded by the same assessment on the canonical stage and the plain-prose retry as on the later rungs: `provider_error` with a `malformed_*` error type (a missing or unknown `stopReason`, or malformed content), otherwise `refusal`, `unusable_empty` (no text) or `incomplete`. An `end_turn` answer whose text strips to empty is `unusable_empty`. The record doesn't choose the next request, on this attempt or a resumed one: the answer's `stopReason` does. So a malformed canonical answer is not a rejected request, and a canonical rung's refusal counts as one for the fallback-model rung even when its content is malformed.
+
 On a refusal or an incomplete answer, retain the complete canonical request and canonical selected recall frontier for variant construction.
 
 ### Candidate nodes

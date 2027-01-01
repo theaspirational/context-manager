@@ -896,7 +896,7 @@ describe('every rung keeps its own identity across a resume', () => {
     await assert.rejects(fx.strategy.run(fx.target(), managerContext(fx.manager)), /zz network failure/);
     assert.equal(mock.calls.length, 3);
     const outcomes = (progressSlot(fx.manager) as Array<{ outcomes: Array<{ curveLabel: string; outcome: string }> }>)[0]!.outcomes;
-    assert.deepEqual(outcomes.map((o) => [o.curveLabel, o.outcome]), [['canonical', 'incomplete'], ['canonical-no-tools', 'unusable_empty']]);
+    assert.deepEqual(outcomes.map((o) => [o.curveLabel, o.outcome]), [['canonical', 'unusable_empty'], ['canonical-no-tools', 'unusable_empty']]);
     await fx.strategy.run(fx.target(), managerContext(fx.manager));
     assert.equal(mock.calls.length, 4, 'neither the canonical nor the no-tools request is paid again');
     assert.ok(JSON.stringify(mock.calls[3]).includes('plain prose'));

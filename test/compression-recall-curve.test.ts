@@ -5274,12 +5274,12 @@ describe('tool-prose hoist admission', () => {
             const trace = logs.find(log => log.event === 'compression:attempt' && log.metadata?.curveLabel === retryLabel)?.metadata;
             assert.ok(trace, 'the canonical-stage retry answered');
             assert.equal(trace.stopReason, stopReason);
-            const expected = stopReason === 'refusal' ? 'refusal' : 'incomplete';
+            const expected = stopReason === 'refusal' ? 'refusal' : 'unusable_empty';
             assert.equal(trace.outcome, expected);
             assert.equal(exhaustedOutcomes(fx).find(o => o.curveLabel === retryLabel)?.outcome, expected);
             const incomplete = logs.find(log => log.event === 'compression:canonical-incomplete')?.metadata;
             assert.equal(incomplete?.curveLabel, 'canonical');
-            assert.equal(incomplete?.outcome, 'incomplete');
+            assert.equal(incomplete?.outcome, 'unusable_empty', 'a tool call with no text');
           } finally { fx.manager.close(); }
         });
       }
@@ -5306,7 +5306,7 @@ describe('tool-prose hoist admission', () => {
           for (const label of ['canonical', ...(rejectedLabel === 'canonical-toolless' ? ['canonical-no-tools'] : [])]) {
             const answered = attempts.find(log => log.metadata?.curveLabel === label)?.metadata;
             assert.equal(answered?.stopReason, 'tool_use');
-            assert.equal(answered?.outcome, 'incomplete', 'the tool-use answer retains its own outcome');
+            assert.equal(answered?.outcome, 'unusable_empty', 'the tool-use answer, which has no text, retains its own outcome');
           }
           const final = attempts.find(log => log.metadata?.curveLabel === rejectedLabel)?.metadata;
           assert.ok(final);

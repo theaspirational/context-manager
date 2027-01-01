@@ -1485,6 +1485,25 @@ function isFailureDecision(entry: { outcome: string; errorType?: string }): bool
   return entry.outcome === 'provider_error' && typeof entry.errorType === 'string' && entry.errorType.startsWith('persistent-');
 }
 
+/**
+ * A rung whose call gave no answer: rejected, or decided by its failures. An
+ * answer assessed as malformed is `provider_error` too, with an errorType
+ * `malformed_*` (assessFallbackCompressionResponse).
+ */
+function isRejectedCall(entry: CompressionRefusalOutcomeRecord): boolean {
+  return entry.outcome === 'provider_error' && !entry.errorType?.startsWith('malformed_');
+}
+
+/**
+ * A canonical-stage record of an `end_turn` answer that gave no memory, which
+ * the plain-prose retry follows. An empty answer under another stopReason is
+ * `unusable_empty` too, and is followed by that stopReason. An older record of
+ * an empty `end_turn` answer can state none.
+ */
+function isEmptyEndTurn(entry: CompressionRefusalOutcomeRecord): boolean {
+  return entry.stopReason === 'end_turn' || (entry.stopReason === undefined && entry.outcome === 'unusable_empty');
+}
+
 /** One request's admission against compressionContextBudgetTokens (see compressionAdmission). */
 interface CompressionAdmission {
   expansionDeltaTokens: number;
@@ -5341,6 +5360,25 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     // healthy provider leg.
     if (stopReason !== 'end_turn') return { outcome: 'incomplete', stopReason };
     return { outcome: 'valid', response: response as NormalizedResponse, text, onlyTextBlocks };
+  }
+
+  /**
+   * What is recorded of a canonical-stage or plain-prose answer that isn't
+   * kept: the later rungs' assessment of it, so the same answer is recorded
+   * alike whichever rung asked. How the ladder goes on still follows the
+   * answer's stopReason.
+   */
+  private assessUnkeptAnswer(
+    response: unknown,
+  ): Pick<CompressionRefusalOutcomeRecord, 'outcome' | 'stopReason' | 'errorType'> {
+    const assessment = this.assessFallbackCompressionResponse(response);
+    // A valid answer that isn't kept is one whose text stripped to empty.
+    if (assessment.outcome === 'valid') return { outcome: 'unusable_empty', stopReason: 'end_turn' };
+    return {
+      outcome: assessment.outcome,
+      ...(assessment.stopReason !== undefined ? { stopReason: assessment.stopReason } : {}),
+      ...(assessment.outcome === 'provider_error' ? { errorType: assessment.errorType } : {}),
+    };
   }
 
   /**
@@ -13824,7 +13862,11 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         // Nonterminal answers are classified now; end_turn is not success
         // until extraction below has actually produced usable text.
         if (CANONICAL_STAGE_LABELS.has(curveLabel) || curveLabel === 'canonical-plain-prose') {
-          if (stopReason !== 'end_turn') trace.outcome = stopReason === 'refusal' ? 'refusal' : 'incomplete';
+          if (stopReason !== 'end_turn') {
+            const { outcome, errorType } = this.assessUnkeptAnswer(response);
+            trace.outcome = outcome;
+            if (errorType !== undefined) trace.errorType = errorType;
+          }
         }
         attemptTraces.push(trace);
         attemptRequestsByHash.set(trace.requestHash, acceptedRequest);
@@ -14236,16 +14278,15 @@ export class AutobiographicalStrategy implements ResettableStrategy {
           noteOutcome({
             curveLabel: 'canonical',
             requestHash: canonicalRequestHash,
-            outcome: canonicalStopReason === 'refusal' ? 'refusal' : 'incomplete',
-            ...(canonicalStopReason !== undefined ? { stopReason: canonicalStopReason } : {}),
+            ...this.assessUnkeptAnswer(response),
           });
         }
-      } else if (canonicalStep.outcome.outcome === 'provider_error') {
+      } else if (isRejectedCall(canonicalStep.outcome)) {
         canonicalRejection = canonicalStep.outcome;
         canonicalRejectionTrace = canonicalStep.trace;
       } else {
         canonicalStopReason = canonicalStep.outcome.stopReason;
-        if (canonicalStep.outcome.outcome === 'unusable_empty') {
+        if (isEmptyEndTurn(canonicalStep.outcome)) {
           answeredRung = { curveLabel: 'canonical', requestHash: canonicalRequestHash };
         }
       }
@@ -14290,16 +14331,15 @@ export class AutobiographicalStrategy implements ResettableStrategy {
             noteOutcome({
               curveLabel: 'canonical-no-tools',
               requestHash: noToolsHash,
-              outcome: retryStopReason === 'refusal' ? 'refusal' : 'incomplete',
-              ...(retryStopReason !== undefined ? { stopReason: retryStopReason } : {}),
+              ...this.assessUnkeptAnswer(retryStep.response),
             });
           }
-        } else if (retryStep.outcome.outcome === 'provider_error') {
+        } else if (isRejectedCall(retryStep.outcome)) {
           canonicalRejection = retryStep.outcome;
           canonicalRejectionTrace = retryStep.trace;
         } else {
           retryStopReason = retryStep.outcome.stopReason;
-          if (retryStep.outcome.outcome === 'unusable_empty') {
+          if (isEmptyEndTurn(retryStep.outcome)) {
             // Known from progress: it answered, with nothing usable. Resume at
             // the plain-prose retry, not at this rung.
             canonicalStopReason = 'end_turn';
@@ -14332,14 +14372,13 @@ export class AutobiographicalStrategy implements ResettableStrategy {
               noteOutcome({
                 curveLabel: 'canonical-toolless',
                 requestHash: toolslessHash,
-                outcome: toolslessStop === 'refusal' ? 'refusal' : 'incomplete',
-                ...(toolslessStop !== undefined ? { stopReason: toolslessStop } : {}),
+                ...this.assessUnkeptAnswer(toolslessStep.response),
               });
             }
-          } else if (toolslessStep.outcome.outcome === 'provider_error') {
+          } else if (isRejectedCall(toolslessStep.outcome)) {
             canonicalRejection = toolslessStep.outcome;
             canonicalRejectionTrace = toolslessStep.trace;
-          } else if (toolslessStep.outcome.outcome === 'unusable_empty') {
+          } else if (isEmptyEndTurn(toolslessStep.outcome)) {
             canonicalStopReason = 'end_turn';
             answeredRung = { curveLabel: 'canonical-toolless', requestHash: toolslessHash };
           }
@@ -14719,7 +14758,9 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         if (
           !fallbackResponse && fallbackModel && model === this.requireCompressionModel() && canonicalOutcome === 'refusal' &&
           familyRecord.every((noted) =>
-            noted.outcome === 'refusal' || noted.outcome === 'admission_rejected' || noted.curveLabel.endsWith(':carrier-rejected'))
+            noted.outcome === 'refusal' || noted.outcome === 'admission_rejected' || noted.curveLabel.endsWith(':carrier-rejected') ||
+            // A canonical rung's refusal with malformed content is recorded `provider_error`.
+            (CANONICAL_STAGE_LABELS.has(noted.curveLabel) && noted.stopReason === 'refusal'))
         ) {
           const curveLabel = 'fallback-model';
           const fallbackModelRequest: NormalizedRequest = { ...request, config: { ...request.config, model: fallbackModel } };
@@ -15193,7 +15234,15 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         emptyRung = answeredRung
           ?? (successfulTrace ? { curveLabel: successfulTrace.curveLabel, requestHash: successfulTrace.requestHash } : undefined)
           ?? { curveLabel: 'canonical', requestHash: canonicalRequestHash };
-        noteOutcome({ ...emptyRung, outcome: 'unusable_empty', stopReason: 'end_turn' });
+        // No response where this answer is known from progress, and noted.
+        const empty = acceptedResponse
+          ? this.assessUnkeptAnswer(acceptedResponse)
+          : { outcome: 'unusable_empty' as const, stopReason: 'end_turn' };
+        if (successfulTrace && empty.errorType !== undefined) {
+          successfulTrace.outcome = empty.outcome;
+          successfulTrace.errorType = empty.errorType;
+        }
+        noteOutcome({ ...emptyRung, ...empty });
         this.diag.warn(
           `[autobiographical] L1 summary stripped to empty (thinking-wrapped generation) — retrying once with plain-prose instruction`,
         );
@@ -15220,9 +15269,12 @@ export class AutobiographicalStrategy implements ResettableStrategy {
             proseOutcome = {
               curveLabel: 'canonical-plain-prose',
               requestHash: proseRequestHash,
-              outcome: proseStop === 'end_turn' ? 'unusable_empty' : proseStop === 'refusal' ? 'refusal' : 'incomplete',
-              ...(proseStop !== undefined ? { stopReason: proseStop } : {}),
+              ...this.assessUnkeptAnswer(proseStep.response),
             };
+            if (proseOutcome.errorType !== undefined) {
+              proseTrace.outcome = proseOutcome.outcome;
+              proseTrace.errorType = proseOutcome.errorType;
+            }
             noteOutcome(proseOutcome);
           }
         } else {
