@@ -939,6 +939,58 @@ describe('compression refusal recall curves', () => {
     }
   });
 
+  // Messages 4 to 7 are the newer L2's, two to each of its L1s; 0 to 3 the older's.
+  for (const [what, removed] of [
+    ['the first message of its first child', [4]],
+    ['the last message of its first child', [5]],
+    ['the first message of its last child', [6]],
+    ['its last message', [7]],
+    ['a message of each child', [4, 7]],
+  ] as Array<[string, number[]]>) {
+    it(`still expands the newest parent first once ${what} is removed (#368)`, async () => {
+      const mock = scriptedMembrane(['refusal']);
+      const fx = await fixture(mock.membrane);
+      for (const i of removed) fx.manager.removeMessage(fx.ids[i]!);
+      await fx.strategy.run(fx.target, managerContext(fx.manager));
+
+      assert.deepEqual(mock.calls.map((call) => recallIds(call.request)), [
+        ['L2-200', 'L2-201'],
+        ['L2-200', 'L1-102', 'L1-103'],
+        ['L1-100', 'L1-101', 'L2-201'],
+      ]);
+      for (const { request } of mock.calls) for (const i of removed) {
+        assert.ok(!JSON.stringify(request).includes(`raw-${i} `), 'no request carries a removed message');
+      }
+      fx.manager.close();
+    });
+  }
+
+  it('expands an L3 into its L2s in order once the first message of each L2 is removed (#368)', async () => {
+    const mock = scriptedMembrane(['refusal']);
+    const fx = await fixture(mock.membrane);
+    const top = summary('L3-300', 3, fx.parents.map((parent) => parent.id).reverse(), fx.ids[0]!, fx.ids[7]!);
+    fx.strategy.seed(top);
+    for (const parent of fx.parents) fx.strategy.linkChild(parent, top.id);
+    for (const i of [0, 4]) fx.manager.removeMessage(fx.ids[i]!);
+    await fx.strategy.run(fx.target, managerContext(fx.manager));
+
+    assert.deepEqual(mock.calls.map((call) => recallIds(call.request)), [['L3-300'], ['L2-200', 'L2-201']]);
+    fx.manager.close();
+  });
+
+  it('does not expand a parent once one of its children has no message left (#368)', async () => {
+    const mock = scriptedMembrane(['refusal']);
+    const fx = await fixture(mock.membrane);
+    for (const i of [4, 5]) fx.manager.removeMessage(fx.ids[i]!);
+    await fx.strategy.run(fx.target, managerContext(fx.manager));
+
+    assert.deepEqual(mock.calls.map((call) => recallIds(call.request)), [
+      ['L2-200', 'L2-201'],
+      ['L1-100', 'L1-101', 'L2-201'],
+    ]);
+    fx.manager.close();
+  });
+
   it('rejects malformed levels on a deeper recursive edge', async () => {
     const mock = scriptedMembrane(['refusal']);
     const fx = await fixture(mock.membrane);
@@ -2610,6 +2662,34 @@ describe('compression refusal recall curves', () => {
       assert.equal(rawLog.includes('successful memory from attempt 1'), false, 'summary body must not enter telemetry');
       assert.equal(rawLog.includes('private-L2-200'), false, 'reasoning text must not enter telemetry');
       assert.equal(rawLog.includes('enc-L2-200'), false, 'redacted reasoning payload must not enter telemetry');
+    } finally {
+      if (previous === undefined) delete process.env.CONTEXT_MANAGER_COMPRESSION_LOG;
+      else process.env.CONTEXT_MANAGER_COMPRESSION_LOG = previous;
+    }
+  });
+
+  it('logs the same leaf coverage for each attempt whether or not messages were removed (#368)', async () => {
+    const previous = process.env.CONTEXT_MANAGER_COMPRESSION_LOG;
+    const coverage = async (removed: number[]): Promise<void> => {
+      const logPath = `${freshPath()}-coverage.jsonl`;
+      paths.push(logPath);
+      process.env.CONTEXT_MANAGER_COMPRESSION_LOG = logPath;
+      const fx = await fixture(scriptedMembrane(['refusal']).membrane);
+      const sha = (ids: string[]) => createHash('sha256').update(JSON.stringify(ids)).digest('hex');
+      const recorded = [fx.ids.slice(0, 8), fx.ids.slice(4, 8), fx.ids.slice(0, 4)].map(sha);
+      for (const i of removed) fx.manager.removeMessage(fx.ids[i]!);
+      await fx.strategy.run(fx.target, managerContext(fx.manager));
+      fx.manager.close();
+      const logged = readFileSync(logPath, 'utf8').trim().split('\n')
+        .map((line) => JSON.parse(line) as { event?: string; metadata?: Record<string, unknown> })
+        .filter((entry) => entry.event === 'compression:attempt')
+        .map((entry) => entry.metadata?.leafCoverageHash);
+      assert.deepEqual(logged, recorded);
+    };
+    try {
+      await coverage([]);
+      await coverage([0, 4, 7]);
+      await coverage([5]);
     } finally {
       if (previous === undefined) delete process.env.CONTEXT_MANAGER_COMPRESSION_LOG;
       else process.env.CONTEXT_MANAGER_COMPRESSION_LOG = previous;

@@ -48,6 +48,26 @@ class TestableStrategy extends AutobiographicalStrategy {
     this.pushSummary(entry);
     return entry;
   }
+
+  seedL1Over(content: string, ids: string[]): SummaryEntry {
+    return this.seedOver(content, 1, ids, { first: ids[0]!, last: ids.at(-1)! });
+  }
+
+  seedL2Over(content: string, children: SummaryEntry[]): SummaryEntry {
+    const range = { first: children[0]!.sourceRange.first, last: children.at(-1)!.sourceRange.last };
+    const parent = this.seedOver(content, 2, children.map((child) => child.id), range);
+    for (const child of children) this.setMergedInto(child, parent.id);
+    return parent;
+  }
+
+  private seedOver(content: string, level: SummaryLevel, sourceIds: string[], sourceRange: SummaryEntry['sourceRange']): SummaryEntry {
+    const entry: SummaryEntry = {
+      id: `L${level}-${this.nextSummaryIdCounter()}`, level, content, tokens: 4,
+      sourceLevel: level - 1, sourceIds, sourceRange, created: Date.now(),
+    };
+    this.pushSummary(entry);
+    return entry;
+  }
 }
 
 function recallEntries(
@@ -183,6 +203,37 @@ describe('AutobiographicalStrategy — per-region recall pairs (gap #2)', () => 
 
     assert.equal(pairs[0].q, `memory ${seeded.id} (L1) covering ${m1}..${m2}`);
   });
+
+  for (const [what, removed, first, last] of [
+    ['the first', [0], 1, 3],
+    ['the last', [3], 0, 2],
+    ['all but one', [0, 1, 3], 2, 2],
+    ['a middle', [1], 0, 3],
+    // With none left, the header keeps the ids the summary was written with.
+    ['every', [0, 1, 2, 3], 0, 3],
+  ] as Array<[string, number[], number, number]>) {
+    it(`{first} and {last} name the messages left once ${what} message of a summary is removed (#368)`, async () => {
+      const strategy = new TestableStrategy({
+        headWindowTokens: 0,
+        recentWindowTokens: 8,
+        recallHeaderTemplate: '{id} covers {first}..{last}',
+      });
+      const manager = await ContextManager.open({ path: TEST_STORE_PATH, strategy });
+      const ids = ['a', 'b', 'c', 'd'].map((t) => manager.addMessage('user', textBlock(t)));
+      manager.addMessage('user', textBlock('latest ' + 'X'.repeat(50)));
+      const l1 = strategy.seedL1Over('an L1', ids.slice(0, 2));
+      const l1b = strategy.seedL1Over('another L1', ids.slice(2));
+      const l2 = strategy.seedL2Over('an L2', [l1, l1b]);
+
+      for (const i of removed) manager.removeMessage(ids[i]!);
+      const compiled = await manager.compile({ maxTokens: 100_000, reserveForResponse: 0 });
+      assert.deepEqual(
+        recallEntries(compiled.messages).map((pair) => pair.q),
+        [`${l2.id} covers ${ids[first]}..${ids[last]}`],
+      );
+      manager.close();
+    });
+  }
 
   it('reverts to combined single-pair shape when positionedRecallPairs is false', async () => {
     const strategy = new TestableStrategy({

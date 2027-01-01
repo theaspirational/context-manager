@@ -2956,8 +2956,10 @@ export interface AutobiographicalConfig {
    * Template for the per-pair recall question header. Substitutions:
    *   {id}    — summary id (e.g. "L1-3")
    *   {level} — summary level (1, 2, or 3)
-   *   {first} — first source message id
-   *   {last}  — last source message id
+   *   {first} — first source message id still in the store
+   *   {last}  — last source message id still in the store
+   *             (either way one the `viewFilter` shows; the recorded ids when
+   *             none is left)
    *   {tools} — the tools its summary's rounds called, as `summaryContextLabel` lists them
    * Default: '[Recall {id}]'.
    *

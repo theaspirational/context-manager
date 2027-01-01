@@ -5328,6 +5328,9 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    * Recursively resolve an authored node to its raw leaf message IDs. This is
    * deliberately asemantic: only persisted source edges are traversed, and no
    * content is inspected or rewritten beyond the nonempty-node validity check.
+   * Leaves a host has removed since stay in the list, as the entries record
+   * them; the order is read from those still in `position`. Null when an L1
+   * under it has none left: nothing says where that one belongs.
    */
   private recallCurveLeafIds(
     summary: SummaryEntry,
@@ -5345,9 +5348,9 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       summary.sourceIds.length === 0
     ) return null;
     if (summary.level === 1) {
-      const leafPositions = summary.sourceIds.map((id) => position.get(id));
-      if (leafPositions.some((index) => index === undefined)) return null;
-      if (leafPositions.some((index, i) => i > 0 && index! <= leafPositions[i - 1]!)) return null;
+      const leafPositions = summary.sourceIds.flatMap((id) => position.get(id) ?? []);
+      if (leafPositions.length === 0) return null;
+      if (leafPositions.some((index, i) => i > 0 && index <= leafPositions[i - 1]!)) return null;
       if (new Set(summary.sourceIds).size !== summary.sourceIds.length) return null;
       if (
         summary.sourceRange.first !== summary.sourceIds[0] ||
@@ -5367,8 +5370,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       children.push(child);
     }
     children.sort((a, b) => {
-      const first = (position.get(a.sourceRange.first) ?? Number.MAX_SAFE_INTEGER) -
-        (position.get(b.sourceRange.first) ?? Number.MAX_SAFE_INTEGER);
+      const first = (position.get(this.rangeInStore(a, position, byId).first) ?? Number.MAX_SAFE_INTEGER) -
+        (position.get(this.rangeInStore(b, position, byId).first) ?? Number.MAX_SAFE_INTEGER);
       return first || a.id.localeCompare(b.id);
     });
     const leaves: string[] = [];
@@ -5383,9 +5386,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     }
     visiting.delete(summary.id);
     if (new Set(leaves).size !== leaves.length) return null;
-    const leafPositions = leaves.map((id) => position.get(id));
-    if (leafPositions.some((index) => index === undefined)) return null;
-    if (leafPositions.some((index, i) => i > 0 && index! <= leafPositions[i - 1]!)) return null;
+    const leafPositions = leaves.flatMap((id) => position.get(id) ?? []);
+    if (leafPositions.some((index, i) => i > 0 && index <= leafPositions[i - 1]!)) return null;
     if (summary.sourceRange.first !== leaves[0] || summary.sourceRange.last !== leaves[leaves.length - 1]) {
       return null;
     }
@@ -5442,8 +5444,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       .filter((summary): summary is SummaryEntry => !!summary && summary.level > 1)
       .sort((a, b) => {
         if (a.id !== b.id && (a.id === lastExpanded || b.id === lastExpanded)) return a.id === lastExpanded ? -1 : 1;
-        const aNewest = position.get(a.sourceRange.last) ?? -1;
-        const bNewest = position.get(b.sourceRange.last) ?? -1;
+        const aNewest = position.get(this.rangeInStore(a, position, byId).last) ?? -1;
+        const bNewest = position.get(this.rangeInStore(b, position, byId).last) ?? -1;
         if (aNewest !== bNewest) return bNewest - aNewest;
         if (a.level !== b.level) return b.level - a.level;
         return a.id.localeCompare(b.id);
@@ -5457,11 +5459,13 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       if (directChildren.some((child) => !child || !child.content || !child.content.trim())) continue;
       if (directChildren.some((child) => child!.level !== written.sourceLevel)) continue;
       const children = (directChildren as SummaryEntry[]).sort((a, b) => {
-        const aFirst = position.get(a.sourceRange.first) ?? Number.MAX_SAFE_INTEGER;
-        const bFirst = position.get(b.sourceRange.first) ?? Number.MAX_SAFE_INTEGER;
+        const aRange = this.rangeInStore(a, position, byId);
+        const bRange = this.rangeInStore(b, position, byId);
+        const aFirst = position.get(aRange.first) ?? Number.MAX_SAFE_INTEGER;
+        const bFirst = position.get(bRange.first) ?? Number.MAX_SAFE_INTEGER;
         if (aFirst !== bFirst) return aFirst - bFirst;
-        const aLast = position.get(a.sourceRange.last) ?? Number.MAX_SAFE_INTEGER;
-        const bLast = position.get(b.sourceRange.last) ?? Number.MAX_SAFE_INTEGER;
+        const aLast = position.get(aRange.last) ?? Number.MAX_SAFE_INTEGER;
+        const bLast = position.get(bRange.last) ?? Number.MAX_SAFE_INTEGER;
         if (aLast !== bLast) return aLast - bLast;
         return a.id.localeCompare(b.id);
       });
@@ -5479,9 +5483,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
 
       // Exact leaf coverage is not enough: the replacement itself must be a
       // chronological rendering of that coverage at the same as-of boundary.
-      const leafPositions = childLeaves.map((id) => position.get(id));
-      if (leafPositions.some((index) => index === undefined)) continue;
-      if (leafPositions.some((index, i) => i > 0 && index! <= leafPositions[i - 1]!)) continue;
+      const leafPositions = childLeaves.flatMap((id) => position.get(id) ?? []);
+      if (leafPositions.some((index, i) => i > 0 && index <= leafPositions[i - 1]!)) continue;
       if (
         childLeaves[0] !== parent.sourceRange.first ||
         childLeaves[childLeaves.length - 1] !== parent.sourceRange.last
@@ -13823,9 +13826,12 @@ export class AutobiographicalStrategy implements ResettableStrategy {
 
       const summariesById = this.persistedCanonicalSummariesById();
       const messagePosition = new Map(allMessages.map((message, index) => [message.id, index]));
-      const canonicalLeafIds = keptSummaries.flatMap(
-        (summary) => this.recallCurveLeafIds(summary, summariesById, messagePosition) ?? [],
-      ).sort((a, b) => (messagePosition.get(a) ?? 0) - (messagePosition.get(b) ?? 0));
+      // A removed leaf keeps its place beside its summary's others.
+      const canonicalLeafIds = keptSummaries.flatMap((summary) => {
+        const leaves = this.recallCurveLeafIds(summary, summariesById, messagePosition) ?? [];
+        let at = this.startInStore(leaves, messagePosition);
+        return leaves.map((id) => ({ id, at: (at = messagePosition.get(id) ?? at) }));
+      }).sort((a, b) => a.at - b.at).map((leaf) => leaf.id);
       const canonicalCoverageHash = sha256Json(canonicalLeafIds);
       const canonicalRecallIds = keptSummaries.map((summary) => summary.id);
       const canonicalRecallLevels = keptSummaries.map((summary) => summary.level);
@@ -21731,7 +21737,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
             // empty assistant text block triggers a 400. (Production guards too,
             // but a legacy empty summary may already exist in the store.)
             if (!summary.content || !summary.content.trim()) continue;
-            const headerText = this.buildRecallHeader(summary);
+            const headerText = this.buildRecallHeader(summary, positionOf);
             const rendered = this.renderSummaryAnswer(summary, msgCap);
             const questionEntry: ContextEntry = {
               index: entries.length,
@@ -22243,15 +22249,17 @@ export class AutobiographicalStrategy implements ResettableStrategy {
 
   /**
    * Render the per-pair recall header from the configured template.
-   * Substitutions: {id} {level} {first} {last} {tools}.
+   * Substitutions: {id} {level} {first} {last} {tools}. With `position`, a
+   * removed end message gives way to the next one left (rangeInStore).
    */
-  protected buildRecallHeader(summary: SummaryEntry): string {
+  protected buildRecallHeader(summary: SummaryEntry, position?: ReadonlyMap<MessageId, number>): string {
     const template = this.config.recallHeaderTemplate ?? '[Recall {id}]';
+    const range = position ? this.rangeInStore(summary, position, this.summaryIndex()) : summary.sourceRange;
     const header = template
       .replace(/\{id\}/g, summary.id)
       .replace(/\{level\}/g, String(summary.level))
-      .replace(/\{first\}/g, summary.sourceRange.first)
-      .replace(/\{last\}/g, summary.sourceRange.last);
+      .replace(/\{first\}/g, range.first)
+      .replace(/\{last\}/g, range.last);
     return header.replace(/\{tools\}/g, () => this.recallToolsText([summary]));
   }
 
@@ -24055,6 +24063,28 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     const leaves = new Set<MessageId>();
     this.expandSummaryToLeafMessageIds(summary, summariesById, leaves);
     return this.startInStore(leaves, position);
+  }
+
+  /**
+   * A summary's `sourceRange`, where an end message a host has removed gives
+   * way to the first or last of its messages still there. The recorded range
+   * when both ends are there, and when no message is left.
+   */
+  private rangeInStore(
+    summary: SummaryEntry,
+    position: ReadonlyMap<MessageId, number>,
+    summariesById: ReadonlyMap<string, SummaryEntry>,
+  ): SummaryEntry['sourceRange'] {
+    const { first, last } = summary.sourceRange;
+    if (position.has(first) && position.has(last)) return summary.sourceRange;
+    const leaves = new Set<MessageId>();
+    this.expandSummaryToLeafMessageIds(summary, summariesById, leaves);
+    const left = [...leaves].filter((id) => position.has(id)).sort((a, b) => position.get(a)! - position.get(b)!);
+    if (left.length === 0) return summary.sourceRange;
+    return {
+      first: position.has(first) ? first : left[0]!,
+      last: position.has(last) ? last : left[left.length - 1]!,
+    };
   }
 
   /**
