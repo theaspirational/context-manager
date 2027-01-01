@@ -2407,7 +2407,11 @@ export interface AutobiographicalConfig {
 
   // --- Hierarchical compression (L1/L2/L3 pyramid) ---
 
-  /** Enable hierarchical 3-level compression. Set to false for single-level legacy compression. */
+  /**
+   * Enable hierarchical 3-level compression. Set to false for single-level
+   * legacy compression: `tick` runs no merge, and none counts as pending.
+   * Merges still queue, and run once this is on.
+   */
   hierarchical?: boolean;
   /**
    * How many summaries the newest run of a level holds before they merge

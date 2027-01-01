@@ -2050,7 +2050,8 @@ export interface AutobiographicalProgressSnapshot {
   /** Queued chunks that wait on the host's tool definitions: a tick takes
    *  them once it declares them. */
   l1WaitingOnTools: number;
-  /** Pending L1→L2 and L2→L3 merges, less those waiting on the host's tool definitions. */
+  /** Pending L1→L2 and L2→L3 merges, less those waiting on the host's tool definitions.
+   *  0 with `hierarchical` off, where tick runs no merge. */
   mergeQueueLength: number;
   /** Pending merges that wait on the host's tool definitions, as
    *  `l1WaitingOnTools`. */
@@ -7904,6 +7905,12 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     }
   }
 
+  /** The queued merges tick can run: none with `hierarchical` off. Merges
+   *  still queue then, and run once it is on. */
+  private get pendingMergeCount(): number {
+    return this.config.hierarchical ? this.mergeQueue.length : 0;
+  }
+
   private readableMergeQueue(entries: unknown[], summaryIds: { has(id: string): boolean }): typeof this.mergeQueue {
     return (entries as typeof this.mergeQueue).filter((entry) =>
       entry && Number.isInteger(entry.level) && entry.level >= 2 &&
@@ -10869,7 +10876,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       chunksCompressed,
       l1QueueLength: this.compressionQueue.length - waiting.chunks,
       l1WaitingOnTools: waiting.chunks,
-      mergeQueueLength: this.mergeQueue.length - waiting.merges,
+      mergeQueueLength: this.pendingMergeCount - waiting.merges,
       mergesWaitingOnTools: waiting.merges,
       summaryCounts: { l1, l2, l3 },
       pending: this.pendingCompression !== null,
@@ -11337,7 +11344,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       l1: this.summaries.filter(s => s.level === 1 && !s.mergedInto).length,
       l2: this.summaries.filter(s => s.level === 2 && !s.mergedInto).length,
       l3: this.summaries.filter(s => s.level === 3 && !s.mergedInto).length,
-      pendingMerges: this.mergeQueue.length,
+      pendingMerges: this.pendingMergeCount,
       acrossFallbacks: this._acrossFallbacks,
     };
   }
@@ -12201,7 +12208,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     if (!r) return null;
     r.pending = {
       chunks: this.chunks.filter(c => !c.compressed).length,
-      merges: this.mergeQueue.length,
+      merges: this.pendingMergeCount,
     };
     const s = r.summaries;
     const summaryMsgs = (s.l1.count + s.l2.count + s.l3.count) * 2; // Q/A pair each
