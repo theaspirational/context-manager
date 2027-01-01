@@ -46,12 +46,19 @@ import { earliestDivergenceIndex, type RenderLayout } from './render-offsets.js'
 /** Maximum cache breakpoints the Anthropic API honors. */
 export const MAX_CACHE_MARKERS = 4;
 
-/** A cache breakpoint: caches the first `unitIndex` rendered units (`offset` tokens). */
+/** A cache breakpoint: caches the first `unitIndex` rendered units (`offset`
+ * tokens), or fewer where `cachedUnitIndex` says so. */
 export interface CacheMarker {
-  /** Number of leading units cached by this breakpoint (0 … units.length). */
+  /** Number of leading units that have to match (0 … units.length). */
   unitIndex: number;
   /** Cumulative tokens of the cached prefix. */
   offset: number;
+  /** How many of those units count as cached, when the provider took the
+   * breakpoint at an earlier message (the wire receipt's `movedTo`). What it
+   * cached ends somewhere between the two, and serves no request that changes
+   * before its end, so all `unitIndex` still have to match. All of them count
+   * when absent. */
+  cachedUnitIndex?: number;
 }
 
 export interface CacheHit {
@@ -141,11 +148,15 @@ export function evaluateCacheHit(
 
   // Longest marker whose cached prefix is wholly inside the identical region.
   let best = -1;
+  let cachedUnits = 0;
   for (const m of prevMarkers) {
-    if (m.unitIndex <= identicalUnits && m.unitIndex > best) best = m.unitIndex;
+    if (m.unitIndex <= identicalUnits && m.unitIndex > best) {
+      best = m.unitIndex;
+      cachedUnits = m.cachedUnitIndex ?? best;
+    }
   }
 
-  const cachedTokens = best <= 0 ? 0 : prefixOffset(next, best);
+  const cachedTokens = prefixOffset(next, cachedUnits);
   const recomputedTokens = total - cachedTokens;
   return {
     cachedTokens,

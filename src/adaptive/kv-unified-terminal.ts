@@ -130,7 +130,10 @@ export class TerminalPolicyEvaluator {
   private readonly orderedEmissions: Uint32Array;
   private readonly emissionAtLeaf: Uint32Array;
   private readonly previousUnits: Uint32Array;
-  private readonly markerUnits: ReadonlySet<number>;
+  /** Per marker, the units that must match, and how many of them count as cached. */
+  private readonly markerUnits: ReadonlyMap<number, number>;
+  /** The candidate's offset after each matching unit. */
+  private readonly prefixOffsets: Float64Array;
   private readonly headCode: number;
   private readonly tailCode: number;
   private readonly tailCodes: readonly number[];
@@ -273,7 +276,8 @@ export class TerminalPolicyEvaluator {
         return at === undefined ? 0 : at + 1;
       });
     }
-    this.markerUnits = new Set(options.cache?.markers.map((marker) => marker.unitIndex));
+    this.markerUnits = new Map(options.cache?.markers.map((marker) => [marker.unitIndex, marker.cachedUnitIndex ?? marker.unitIndex]));
+    this.prefixOffsets = new Float64Array(this.previousUnits.length + 1);
     this.cacheRelevant = options.cache !== undefined && options.currentImmutablePrefixHash !== undefined &&
       options.cache.immutablePrefixHash === options.currentImmutablePrefixHash;
     const newest = this.chunks.at(-1)?.sequence ?? 0;
@@ -410,7 +414,9 @@ export class TerminalPolicyEvaluator {
         if (intact) {
           if (this.previousUnits[prefix] === code) {
             prefix++;
-            if (this.markerUnits.has(prefix)) cached = offset;
+            this.prefixOffsets[prefix] = offset;
+            const cachedUnits = this.markerUnits.get(prefix);
+            if (cachedUnits !== undefined) cached = this.prefixOffsets[cachedUnits];
           } else intact = false;
         }
       };
@@ -477,7 +483,9 @@ export class TerminalPolicyEvaluator {
       if (intact) {
         if (this.previousUnits[prefixUnits] === code) {
           prefixUnits++;
-          if (this.markerUnits.has(prefixUnits)) cachedTokens = offset;
+          this.prefixOffsets[prefixUnits] = offset;
+          const cachedUnits = this.markerUnits.get(prefixUnits);
+          if (cachedUnits !== undefined) cachedTokens = this.prefixOffsets[cachedUnits];
         } else intact = false;
       }
     };

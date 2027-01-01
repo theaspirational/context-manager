@@ -1020,6 +1020,18 @@ content, not a summary-node id; estimated offsets are reconciled later
 against provider usage. The immutable-prefix hash is computed from the same
 normalized blocks passed into the solver; parity is asserted, not assumed.
 
+On OpenAI Responses the adapter sends a marker on a reply or a tool call at an
+earlier message, and sends none on a subscription or before GPT-5.6. From the
+fix for antra-tess/membrane#315 on, the receipt says so: a moved marker's entry
+has `movedTo: {prefixHash, estimatedOffset}`, and a marker that isn't sent has
+no entry. CM keeps a moved marker where it placed it, so a layout has to match
+up to there, and counts fewer tokens as cached (`cachedUnitIndex`): up to a
+boundary at or before the message that took the marker. It finds one by going
+back until the text it sent after the boundary fills the distance between the
+entry's two offsets, or takes what the marker before counts if that is more. A
+receipt with fewer entries than CM placed markers sets no cache reference, and
+one with none is not logged as a mismatch.
+
 **Marker-budget tests** (per formatter × provider, on the captured raw
 request): `cm-owned` with four CM breakpoints → exactly four `cache_control`
 blocks; no automatic system/context-prefix marker; tools + system inside the

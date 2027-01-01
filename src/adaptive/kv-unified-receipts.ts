@@ -35,7 +35,16 @@ export interface ReceiptChainSnapshot {
 export interface ObservedCacheWireReceipt {
   requestHash: string;
   acceptedAt: number;
-  markers: Array<{ ordinal: number; prefixHash: string; estimatedOffset: number }>;
+  /** `estimatedOffset` is the characters of the request up to the marker / 4.
+   *  `movedTo` is the place the provider took a marker at when that isn't where
+   *  it stood, which membrane names on OpenAI Responses (antra-tess/membrane#315);
+   *  a membrane that doesn't name it leaves it out. */
+  markers: Array<{
+    ordinal: number;
+    prefixHash: string;
+    estimatedOffset: number;
+    movedTo?: { prefixHash: string; estimatedOffset: number };
+  }>;
 }
 
 /** A run of raw (unfolded) leaves. A raw leaf's `repHash` is exactly

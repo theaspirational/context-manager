@@ -87,7 +87,7 @@ import { SummaryTree } from '../adaptive/summary-tree.js';
 import { renderLayout, type RenderLayout } from '../adaptive/render-offsets.js';
 import { joinBodyParts } from '../adaptive/render.js';
 import { describeFoldDiff, formatFoldDiff, type FoldDiff, type RequestDivergence } from '../adaptive/fold-diff.js';
-import { KvUnifiedReceiptChain, LeafBaseMismatchError } from '../adaptive/kv-unified-receipts.js';
+import { KvUnifiedReceiptChain, LeafBaseMismatchError, type ObservedCacheWireReceipt } from '../adaptive/kv-unified-receipts.js';
 import type { CacheRenderRecord, PresentedLeaf, ProviderCacheReference } from '../adaptive/kv-unified-policy.js';
 import { OldestFirstStrategy } from '../adaptive/strategies/oldest-first.js';
 import type {
@@ -628,6 +628,58 @@ export const RECALL_RESUME_TEXT = '[CM] The conversation resumes.';
  *  For a body the head and the recent window share, that's a recent message. */
 function lastSourceOf(entry: ContextEntry): MessageId | undefined {
   return entry.sourceMessageIds?.at(-1) ?? entry.sourceMessageId;
+}
+
+/** Each layout unit's end, as the number of units up to it, by the unit's key. */
+function kvUnifiedBoundaries(layout: RenderLayout): Map<string, number> {
+  return new Map(layout.units.map((unit, i) => [unit.key, i + 1]));
+}
+
+/** The characters a block puts in any request that carries it, at the least:
+ *  its own strings, without the JSON around them. What a provider's formatter may
+ *  leave out or put in another form (thinking, images) counts as nothing. */
+function leastSentChars(block: ContentBlock): number {
+  const text = (values: readonly unknown[]): number =>
+    values.reduce<number>((sum, value) => sum + (typeof value === 'string' ? value.length : 0), 0);
+  if (block.type === 'text') return text([block.text]);
+  if (block.type === 'tool_use') return text([block.name, ...Object.values(block.input ?? {})]);
+  if (block.type !== 'tool_result') return 0;
+  return text([block.toolUseId]) + (Array.isArray(block.content)
+    ? block.content.reduce((sum, inner) => sum + leastSentChars(inner), 0)
+    : text([block.content]));
+}
+
+/** How many layout units count as cached for each cache marker, in order, from
+ *  a receipt that says the provider took some at an earlier message (`movedTo`).
+ *  An entry's two offsets give the distance a marker moved, in characters of
+ *  the request / 4, which the layout's token estimates don't follow: prose is
+ *  priced at 2.9 characters a token, times the calibration. So this compares
+ *  characters: a boundary after which the text alone fills the distance is at
+ *  or before the message that took the marker. The JSON around the text isn't
+ *  counted, nor are reasoning and images, so it counts less than is cached and
+ *  never more. */
+function kvUnifiedCachedUnits(
+  sentChars: readonly number[],
+  markedUnits: readonly number[],
+  wire: ObservedCacheWireReceipt['markers'],
+): number[] {
+  // The formatter puts the marker of a message that sends nothing on an
+  // earlier item, which can shift the receipt's entries against the markers
+  // where no text was sent between two of them. Nothing is counted then.
+  if (!markedUnits.every((unit, i) => sentChars[unit]! > (i === 0 ? -1 : sentChars[markedUnits[i - 1]!]!))) {
+    return markedUnits.map(() => 0);
+  }
+  let cached = 0;
+  return markedUnits.map((unit, i) => {
+    const { estimatedOffset, movedTo } = wire[i]!;
+    if (!movedTo) return (cached = unit);
+    // At the least, what the marker before this one counts.
+    const distance = (estimatedOffset - movedTo.estimatedOffset) * 4;
+    for (let at = unit - 1; at > cached && distance > 0; at--) {
+      if (sentChars[unit]! - sentChars[at]! >= distance) cached = at;
+    }
+    return cached;
+  });
 }
 
 /** The summary id a `[CM] Recall memory <id>.` header names, or undefined for
@@ -2712,10 +2764,11 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     immutablePrefixHash?: string;
     markerUnitIndices: number[];
     render?: CacheRenderRecord;
+    sentChars?: number[];
     begun?: number;
     accepted?: true;
   } | null = null;
-  private kvUnifiedPendingDraft: { begun?: number; accepted?: true } | null = null;
+  private kvUnifiedPendingDraft: { sentChars?: number[]; begun?: number; accepted?: true } | null = null;
   private kvUnifiedPendingLayout: RenderLayout | null = null;
   private kvUnifiedPendingMarkerUnitIndices: number[] = [];
   private kvUnifiedPendingImmutablePrefixHash: string | null = null;
@@ -18828,6 +18881,9 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     // re-mark.
     if (commits) this.onCommit(() => {
       if (this.config.foldingStrategy !== 'kv-unified' || !this.kvUnifiedDraft) return;
+      this.kvUnifiedDraft.sentChars = this.kvUnifiedSentChars(
+        merged, this.kvUnifiedDraft.layout, headMessageIds, tailMessageIds,
+      );
       this.kvUnifiedDraft.markerUnitIndices = this.reconcileKvUnifiedMarkerIndices(
         merged, this.kvUnifiedDraft.layout, headMessageIds, tailMessageIds,
       );
@@ -19161,7 +19217,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     acceptedAt?: number;
     wireReceipt?: {
       requestHash: string;
-      markers: Array<{ ordinal: number; prefixHash: string; estimatedOffset: number }>;
+      markers: ObservedCacheWireReceipt['markers'];
     };
   }): void {
     this.requireLoadedBranch('reportKvUnifiedAccepted');
@@ -19188,16 +19244,24 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       this.kvUnifiedPendingImmutablePrefixHash &&
       args.wireReceipt.markers.length === this.kvUnifiedPendingMarkerUnitIndices.length
     ) {
+      const wireMarkers = args.wireReceipt.markers;
+      const cachedUnits = wireMarkers.some((marker) => marker.movedTo)
+        ? kvUnifiedCachedUnits(draft?.sentChars ?? [], this.kvUnifiedPendingMarkerUnitIndices, wireMarkers)
+        : this.kvUnifiedPendingMarkerUnitIndices;
       cache = {
         immutablePrefixHash: this.kvUnifiedPendingImmutablePrefixHash,
         layout: this.kvUnifiedPendingLayout,
-        markers: this.kvUnifiedPendingMarkerUnitIndices.map((unitIndex) => ({
-          unitIndex,
-          offset:
-            unitIndex >= this.kvUnifiedPendingLayout!.units.length
-              ? this.kvUnifiedPendingLayout!.totalTokens
-              : this.kvUnifiedPendingLayout!.units[unitIndex].offset,
-        })),
+        markers: this.kvUnifiedPendingMarkerUnitIndices.map((unitIndex, i) => {
+          const cachedUnitIndex = cachedUnits[i]!;
+          return {
+            unitIndex,
+            offset:
+              cachedUnitIndex >= this.kvUnifiedPendingLayout!.units.length
+                ? this.kvUnifiedPendingLayout!.totalTokens
+                : this.kvUnifiedPendingLayout!.units[cachedUnitIndex].offset,
+            ...(cachedUnitIndex === unitIndex ? {} : { cachedUnitIndex }),
+          };
+        }),
         ...(this.kvUnifiedPendingRender ? { render: this.kvUnifiedPendingRender } : {}),
       };
     } else if (
@@ -19210,8 +19274,10 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     ) {
       // The request carried markers, but not one for each layout boundary its
       // compile reconciled them to, which reconcileKvUnifiedMarkerIndices'
-      // contract rules out. A request with none (prompt caching off) has
-      // nothing to match. Logged once the chain has taken the accept: one it
+      // contract rules out, except for a marker membrane couldn't send, such
+      // as one on an opening reply on OpenAI Responses. A request with none
+      // (prompt caching off, or a provider that takes none) has nothing to
+      // match. Logged once the chain has taken the accept: one it
       // refuses as a duplicate keeps the chain's reference as it was.
       mismatched = true;
     }
@@ -20179,30 +20245,58 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     tailMessageIds: ReadonlySet<MessageId>,
   ): number[] {
     const indices: number[] = [];
+    const boundaries = kvUnifiedBoundaries(layout);
     for (const entry of entries) {
       if (!entry.cacheMarker) continue;
-      const sourceId = lastSourceOf(entry);
-      const atomicKey = entry.cacheLayoutKey ?? sourceId;
-      // A tail message is its own raw unit (render-offsets `tailUnits`); the
-      // opaque 'tail' block only carries tail tokens no chunk accounts for.
-      const layoutKey = sourceId && headMessageIds.has(sourceId)
-        ? 'head'
-        : sourceId && tailMessageIds.has(sourceId)
-          ? (atomicKey && layout.units.some((unit) => unit.key === atomicKey) ? atomicKey : 'tail')
-          : atomicKey;
+      const layoutKey = this.kvUnifiedLayoutKey(entry, boundaries, headMessageIds, tailMessageIds);
       if (!layoutKey) {
         throw new Error('kv-unified cache marker has no atomic layout identity');
       }
-      let matched = -1;
-      for (let i = 0; i < layout.units.length; i++) {
-        if (layout.units[i].key === layoutKey) matched = i + 1;
-      }
-      if (matched <= 0) {
+      const matched = boundaries.get(layoutKey);
+      if (matched === undefined) {
         throw new Error(`kv-unified cache marker layout key ${layoutKey} is absent from the solved layout`);
       }
       if (!indices.includes(matched)) indices.push(matched);
     }
     return indices;
+  }
+
+  /** The key of the layout unit an entry ends; undefined for an entry with no
+   *  layout identity, such as a recall question. */
+  private kvUnifiedLayoutKey(
+    entry: ContextEntry,
+    boundaries: ReadonlyMap<string, number>,
+    headMessageIds: ReadonlySet<MessageId>,
+    tailMessageIds: ReadonlySet<MessageId>,
+  ): string | undefined {
+    const sourceId = lastSourceOf(entry);
+    const atomicKey = entry.cacheLayoutKey ?? sourceId;
+    if (sourceId && headMessageIds.has(sourceId)) return 'head';
+    // A tail message is its own raw unit (render-offsets `tailUnits`); the
+    // opaque 'tail' block only carries tail tokens no chunk accounts for.
+    if (sourceId && tailMessageIds.has(sourceId)) return atomicKey && boundaries.has(atomicKey) ? atomicKey : 'tail';
+    return atomicKey;
+  }
+
+  /** By layout boundary (the number of units before it), the characters of
+   *  text the emitted entries up to it send at the least. A boundary no entry
+   *  ends at, as between two shards of one merged body, has none. */
+  private kvUnifiedSentChars(
+    entries: readonly ContextEntry[],
+    layout: RenderLayout,
+    headMessageIds: ReadonlySet<MessageId>,
+    tailMessageIds: ReadonlySet<MessageId>,
+  ): number[] {
+    const boundaries = kvUnifiedBoundaries(layout);
+    const sent: number[] = [];
+    let chars = 0;
+    for (const entry of entries) {
+      for (const block of entry.content) chars += leastSentChars(block);
+      const layoutKey = this.kvUnifiedLayoutKey(entry, boundaries, headMessageIds, tailMessageIds);
+      const boundary = layoutKey === undefined ? undefined : boundaries.get(layoutKey);
+      if (boundary !== undefined) sent[boundary] = chars;
+    }
+    return sent;
   }
 
   /** The draft's render record (CacheRenderRecord), from the entries this

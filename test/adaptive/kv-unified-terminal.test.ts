@@ -50,7 +50,9 @@ test('prepared terminal metrics exactly match rendering and oracle sums across c
       presentation: previous,
       cache: { immutablePrefixHash: 'prefix', layout: oldLayout,
         markers: [{ unitIndex: 1, offset: oldLayout.units[1]?.offset ?? oldLayout.totalTokens },
-          { unitIndex: oldLayout.units.length, offset: oldLayout.totalTokens }] },
+          // On some runs the provider took this one at an earlier message.
+          ...(run % 2 === 0 ? [{ unitIndex: oldLayout.units.length, offset: oldLayout.totalTokens }]
+            : [{ unitIndex: oldLayout.units.length, offset: oldLayout.units.at(-1)!.offset, cachedUnitIndex: oldLayout.units.length - 1 }])] },
       currentImmutablePrefixHash: run % 10 === 0 ? 'different' : 'prefix',
       policy: { continuityLambda: 500, continuityScale: 50, cacheLambda: 100, cacheScale: 50 },
     };
@@ -64,6 +66,8 @@ test('prepared terminal metrics exactly match rendering and oracle sums across c
       assert.equal(prepared.fidelityLoss, exact.selected.fidelityLoss, `F at ${run}`);
       assert.equal(prepared.continuityLoss, exact.selected.continuityLoss, `K at ${run}`);
       assert.equal(prepared.cacheChurn, exact.selected.cacheChurn, `C at ${run}`);
+      assert.equal(evaluator.estimate(traceFor(candidate.frontier), candidate.renderedTokens).cacheChurn,
+        exact.selected.cacheChurn, `estimated C at ${run}`);
       assert.deepEqual(prepared.layout, exact.selected.layout);
       return prepared;
     });
