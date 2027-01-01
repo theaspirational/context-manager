@@ -5007,10 +5007,10 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    * `capped` requests get the head marker only: recall-budget front-eviction
    * shifts the pairs on every subsequent mint, and cache writes on a shifting
    * prefix are pure waste (measured up to +42% total cost at 1h TTL). The
-   * head boundary sits before the ladder, so eviction cannot move it, unless
-   * raw middle messages come before the first pair kept (the marker is then
-   * on the last of those); with
-   * no head window a capped request carries no marker at all.
+   * head marker goes on the message before the first pair kept, so eviction
+   * cannot move it, unless raw middle messages come before that pair: it is
+   * then on the last of those, even with no head window. A capped request
+   * with no message before its first pair carries no marker at all.
    * Effective ladder reuse also requires the append-stable source order
    * fix (2026-08-19); on stores minted under the older lexical order the
    * markers are merely harmless.
@@ -5022,8 +5022,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    *
    * Returns true iff at least one breakpoint was placed — callers attach
    * `cacheTtl` only then, so every marker-less request (kill switch, capped
-   * ladder with no head window, no ladder yet) keeps the exact pre-seam request shape and its
-   * canonical hash / quarantine identity.
+   * ladder with nothing before it, no ladder yet) keeps the exact pre-seam
+   * request shape and its canonical hash / quarantine identity.
    */
   protected applyMintCacheSeams(
     messages: NormalizedRequest['messages'],
@@ -16450,18 +16450,26 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     // request has it, so no older raw turn reads as coming after a later
     // memory. Only where a raw result follows its call directly, as the API
     // wants it, does no pair go between them: it goes after the result, or
-    // before the call when the result is in the target.
+    // before the call when the result is in the target. What the
+    // cleanup below drops as empty or joins to the call isn't between them.
     if (recallPairs.length > 0) {
       const end = llmMessages.length;
-      const raw = [...llmMessages];
+      const raw: Array<{ participant: string; content: ContentBlock[] }> = [...llmMessages];
       for (const src of refusalFallback ? [] : sources) {
         if (src.sourceLevel === 0) raw.push(...src.sourceIds.flatMap((id) => messageById.get(id) ?? []));
       }
       const starts = cleanStarts(raw);
       const has = (at: number, type: string): boolean => raw[at]!.content.some((block) => block.type === type);
-      // Several results of one call can each be a message of their own.
-      const splitsCycle = (at: number): boolean =>
-        !starts[at] && has(at, 'tool_result') && (has(at - 1, 'tool_use') || has(at - 1, 'tool_result'));
+      const splitsCycle = (at: number): boolean => {
+        if (starts[at]) return false; // else a call comes before `at` and a result from it on
+        let before = at - 1;
+        // Several results of one call can each be a message of their own.
+        while (!has(before, 'tool_use') && !has(before, 'tool_result')) before--;
+        let after = at;
+        while (!has(after, 'tool_result')) after++;
+        return raw.slice(before + 1, after).every(({ participant: by, content }) =>
+          by === raw[before]!.participant || stripEmptyTextBlocks(compressionInputContent(content)).length === 0);
+      };
       const places = recallPairs.map(({ position }) => {
         let at = headLength;
         while (at < end && rawPosition[at]! < position) at++;

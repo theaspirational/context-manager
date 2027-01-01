@@ -37,7 +37,10 @@ type Sent = Array<{ participant: string; content: ContentBlock[] }>;
 
 const body = (i: number): string => `M${i} ${'word '.repeat(18)}`.slice(0, 110);
 
-/** Ten messages M0 to M9, the first three the head window. `blocks` replaces the content of some. */
+/**
+ * Ten messages M0 to M9, the first three the head window. `blocks` replaces the content of some. The even ones are the
+ * user's and the odd ones the assistant's, but a tool call is always the assistant's.
+ */
 async function build(blocks: Record<number, ContentBlock[]> = {}) {
   const sent: Sent[] = [];
   const membrane = {
@@ -55,7 +58,8 @@ async function build(blocks: Record<number, ContentBlock[]> = {}) {
   const manager = await ContextManager.open({ path, strategy, membrane: membrane as never });
   const ids: string[] = [];
   for (let i = 0; i < 10; i++) {
-    ids.push(manager.addMessage(i % 2 ? 'assistant' : 'user', blocks[i] ?? [{ type: 'text', text: body(i) }]));
+    const calls = blocks[i]?.some((block) => block.type === 'tool_use');
+    ids.push(manager.addMessage(i % 2 || calls ? 'assistant' : 'user', blocks[i] ?? [{ type: 'text', text: body(i) }]));
   }
   const ctx = (manager as unknown as { createStrategyContext(): StrategyContext }).createStrategyContext();
   strategy.headOfMessages(ctx, 3);
@@ -111,6 +115,28 @@ describe('the order of a merge request (#320)', () => {
     assert.equal(await strategy.runMerge(2, ['L1-3', 'L1-4'], ctx), true);
     assert.deepEqual(order(sent[0]!), ['M0', 'M1', 'M2', 'L1-1', 'M4', 'L1-2', 'call c1', 'result c1', 'M8', 'M9']);
     await manager.close();
+  });
+
+  it('a memory stays out of a call and its result where only the rest of the call\'s turn or an emptied message is between them', async () => {
+    const call: ContentBlock[] = [{ type: 'tool_use', id: 'c1', name: 'read', input: {} }];
+    const result: ContentBlock[] = [{ type: 'tool_result', toolUseId: 'c1', content: 'found' }];
+    const thinking = [{ type: 'thinking', thinking: 'hm', signature: 's' }] as ContentBlock[];
+    const sends = async (blocks: Record<number, ContentBlock[]>, covered: number[]): Promise<string[]> => {
+      const { manager, strategy, ctx, sent, l1 } = await build(blocks);
+      for (const at of covered) strategy.seed(l1(`L1-${at}`, at));
+      for (const s of [l1('L1-8', 8), l1('L1-9', 9)]) strategy.seed(s);
+      assert.equal(await strategy.runMerge(2, ['L1-8', 'L1-9'], ctx), true);
+      await manager.close();
+      return order(sent[0]!).slice(3); // after the head window
+    };
+    // Text of the call's turn, with the memory after it and before it.
+    assert.deepEqual(await sends({ 3: call, 7: result }, [4, 6]), ['call c1', 'M5', 'result c1', 'L1-4', 'L1-6', 'M8', 'M9']);
+    // The same, with the result in the merged history.
+    assert.deepEqual(await sends({ 4: call, 8: result }, [3, 6, 7]), ['L1-3', 'L1-6', 'L1-7', 'call c1', 'M5', 'result c1', 'M9']);
+    // Messages the request drops: thinking alone, and blank text of the other participant.
+    for (const emptied of [thinking, [{ type: 'text', text: ' ' }] as ContentBlock[]]) {
+      assert.deepEqual(await sends({ 3: call, 4: emptied, 6: result }, [5, 7]), ['call c1', 'result c1', 'L1-5', 'L1-7', 'M8', 'M9']);
+    }
   });
 
   it('a retry that shows the merged summaries themselves has no result to keep with the call, so the memory stays in its place', async () => {
