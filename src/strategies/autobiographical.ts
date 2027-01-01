@@ -7905,8 +7905,9 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     }
   }
 
-  /** The queued merges tick can run: none with `hierarchical` off. Merges
-   *  still queue then, and run once it is on. */
+  /** The queued merges that count as pending, those waiting on the host's
+   *  tool definitions included: none with `hierarchical` off, where tick runs
+   *  none. Merges still queue then, and run once it is on. */
   private get pendingMergeCount(): number {
     return this.config.hierarchical ? this.mergeQueue.length : 0;
   }
