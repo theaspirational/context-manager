@@ -2784,7 +2784,10 @@ export interface AutobiographicalConfig {
    * the entry as `stitched`). Each piece's answer is read as a whole chunk's is, a leading
    * `<thinking>` block left out; one with nothing else is empty, and its piece is halved
    * again as a refused one is. Off by default. Runs only with compressionSourceOnlyFallback
-   * on and compressionSourceOnly off.
+   * on and compressionSourceOnly off, and only once source-only-final is refused: where that
+   * ends in a provider error, or in an answer cut off or empty, the chunk is quarantined as
+   * with this option off. A recall variant or tool-prose hoist that ended in one doesn't
+   * stop it.
    */
   compressionSplitFallback?: boolean;
   /**

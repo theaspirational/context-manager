@@ -295,7 +295,9 @@ ways:
   or tools-less retry leaves the stage incomplete, and the hoist doesn't
   run), the recall variants, source-only-final and its hoist (after a
   refusal), the fallback-model rung (where `compressionFallbackModel` is
-  set and every answer before it was a refusal), and split-stitch;
+  set and every answer before it was a refusal), and split-stitch (where
+  `compressionSplitFallback` is on and source-only-final was refused; after
+  any other ending of it, a provider error among them, no piece is sent);
 - the canonical stage (the canonical, or its no-tools or tools-less retry)
   throws a request-attributable provider error (`context_length`,
   `invalid_request`, `safety`, `unsupported`; a provider's policy block is

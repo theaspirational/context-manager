@@ -13992,7 +13992,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
             if (onFallback) {
               this.diag.warn(
                 `[autobiographical] fallback model ${model} is held ${heldUntilText(fallbackModelHeld)}: its ${curveLabel} rung is decided for ` +
-                  `chunk ${chunk.index}, which goes on as after its refusal (no pause)`,
+                  `chunk ${chunk.index}, which goes on as after a provider error (no pause)`,
               );
             }
             return { curveLabel, requestHash, outcome: 'provider_error', errorType: `persistent-${compressionFailureClass(error)}` };
@@ -14587,12 +14587,12 @@ export class AutobiographicalStrategy implements ResettableStrategy {
           break;
         }
 
-        // How the source-only final rung ended, for the hoist below: only a
-        // REFUSAL is a carrier problem the rewrite can address. A provider
-        // error, a truncated or empty generation is not, and a paid retry on
-        // top of one would contradict "provider errors never escalate"
-        // (Sol, #106 review: a thrown server_error on source-only-final still
-        // bought a fourth call).
+        // How the source-only final rung ended, now or as progress kept it, for
+        // the hoist and the split rung below: only a REFUSAL is a problem the
+        // rewrite or smaller pieces can address. A provider error, a truncated
+        // or empty generation is not, and a paid retry on top of one would
+        // contradict "provider errors never escalate" (Sol, #106 review: a
+        // thrown server_error on source-only-final still bought a fourth call).
         let sourceOnlyOutcome: CompressionAttemptOutcome | 'incomplete' | undefined;
         if (!fallbackResponse && sourceOnlyFallbackRequest) {
           const curveLabel = 'source-only-final';
@@ -14730,7 +14730,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
           }
         }
         // ---- split-stitch rung (compressionSplitFallback) ----
-        // Last rung before quarantine. Observed 2026-09-05 (princess, Bedrock/Sonnet-4.5):
+        // Last rung before quarantine, and refusal-gated like the hoist above: it runs
+        // only where source-only-final was refused. Observed 2026-09-05 (princess, Bedrock/Sonnet-4.5):
         // chunks refused whole in every presentation while sub-ranges folded cleanly; the
         // mechanism is not established and is not assumed here. The rung folds the chunk
         // in halves at message boundaries (a tool round — tool_use plus every following
@@ -14750,14 +14751,14 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         const knownSplit = knownOutcomes.get(`split-stitch\u0000${splitLeafHash}`);
         if (fallbackRungBlocked) {
           // Quarantined below, with category cyber.
-        } else if (!fallbackResponse && !canonicalRejection && this.config.compressionSplitFallback === true && sourceOnlyFallbackRequest && knownSplit) {
+        } else if (!fallbackResponse && !canonicalRejection && this.config.compressionSplitFallback === true && sourceOnlyOutcome === 'refusal' && knownSplit) {
           // The rung already ended deterministically for this family.
           logCompressionCall({
             event: 'compression:curve-attempt-reused',
             operation: 'compress_l1',
             metadata: { quarantine_key: quarantineRecord.key, curveLabel: 'split-stitch', requestHash: splitLeafHash, outcome: knownSplit.outcome },
           }, this.ns, quarantineRecord.chunkSourceHash);
-        } else if (!fallbackResponse && !canonicalRejection && this.config.compressionSplitFallback === true && sourceOnlyFallbackRequest) {
+        } else if (!fallbackResponse && !canonicalRejection && this.config.compressionSplitFallback === true && sourceOnlyOutcome === 'refusal') {
           const leafHash = splitLeafHash;
           const hasType = (m: { content: ContentBlock[] }, t: string): boolean => m.content.some((blk) => blk.type === t);
           const groupEnd = (i: number): number => {
@@ -14822,7 +14823,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
             return splitModel !== undefined && blockedModels.has(splitModel);
           };
           // `attempt=false` for the root range: the whole chunk in this shape is
-          // source-only-final's request, which gave no summary, so the rung starts by splitting
+          // source-only-final's request, which was refused, so the rung starts by splitting
           // rather than repeating it. Where the chunk is part of a read document their
           // instructions differ: source-only-final takes the reading instruction, and a piece
           // always the compression one.

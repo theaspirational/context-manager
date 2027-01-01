@@ -77,7 +77,7 @@ function managerContext(manager: ContextManager): StrategyContext {
   return (manager as unknown as { createStrategyContext(): StrategyContext }).createStrategyContext();
 }
 
-async function build(membrane: unknown, opts: { split?: boolean; placeholder?: boolean; n?: number; toolRound?: boolean; windowCap?: number; participant2?: string; spoof2?: string; preimages?: boolean; recover?: boolean; messages?: Array<[participant: string, content: ContentBlock[]]> } = {}) {
+async function build(membrane: unknown, opts: { split?: boolean; placeholder?: boolean; n?: number; toolRound?: boolean; windowCap?: number; participant2?: string; spoof2?: string; preimages?: boolean; recover?: boolean; hoist?: boolean; messages?: Array<[participant: string, content: ContentBlock[]]> } = {}) {
   const strategy = new ProbeStrategy({
     compressionModel: 'same-model', targetChunkTokens: 100, recentWindowTokens: 0, headWindowTokens: 0,
     autoTickOnNewMessage: false, minChunkCharsForLLM: 0, mergeThreshold: 99,
@@ -86,6 +86,7 @@ async function build(membrane: unknown, opts: { split?: boolean; placeholder?: b
     ...(opts.windowCap !== undefined ? { compressionSplitMaxCallsPer10Min: opts.windowCap } : {}),
     ...(opts.preimages ? { persistMintPreimages: true } : {}),
     ...(opts.recover ? { recoverLiteralThinkingWrappedCompression: true } : {}),
+    ...(opts.hoist ? { compressionToolProseFallback: { intoTool: 'journal', fromTools: ['skip_reply'] } } : {}),
   } as never);
   const manager = await ContextManager.open({ path: freshPath(), strategy, membrane: membrane as never });
   // A chunk with a tool round waits until the host has declared its tools.
@@ -794,4 +795,120 @@ describe('split-stitch L1 fallback: a piece that answers only a thinking preambl
     await fx.strategy.run(fx.target, managerContext(fx.manager));
     assert.equal(fx.strategy.entries()[0]?.content, 'first half\n\nsecond half');
   });
+});
+
+describe('split-stitch L1 fallback: only after source-only-final is refused', () => {
+  after(cleanup);
+
+  type Outcome = { curveLabel: string; outcome: string; errorType?: string };
+  const REFUSED = () => ({ content: [], stopReason: 'refusal', usage: { inputTokens: 100, outputTokens: 0 }, raw: { response: {} } });
+  const answer = (stopReason: string, content: ContentBlock[]) => ({ content, stopReason, usage: { inputTokens: 100, outputTokens: 20 }, details: {}, raw: { response: {} } });
+  const rejected = () => { throw Object.assign(new Error('zz request rejected'), { type: 'invalid_request', httpStatus: 400, retryable: false }); };
+
+  /** Refuses the canonical, the first request for the whole chunk; `sourceOnly` answers each later one. Every piece folds. */
+  function scripted(sourceOnly: () => unknown) {
+    const seen = { whole: 0, pieces: 0 };
+    const membrane = {
+      complete: async (request: NormalizedRequest) => {
+        if (texts(request).filter((t) => /^raw-\d+ /.test(t)).length === 4) return ++seen.whole === 1 ? REFUSED() : sourceOnly();
+        seen.pieces++;
+        return answer('end_turn', [text(`piece ${seen.pieces}`)]);
+      },
+    } as never;
+    return { seen, membrane };
+  }
+  const outcomesOf = (strategy: ProbeStrategy): Outcome[] =>
+    [...(strategy as unknown as { readCompressionQuarantineProjection(): Map<string, { outcomes: Outcome[] }> }).readCompressionQuarantineProjection().values()][0]?.outcomes ?? [];
+
+  const endings: Array<[ending: string, outcome: string, sourceOnly: () => unknown]> = [
+    ['a thrown rejection', 'provider_error', rejected],
+    ['an answer classified as a provider error', 'provider_error', () => answer('zz-unknown-stop', [text('half')])],
+    ['an answer cut off', 'incomplete', () => answer('max_tokens', [text('half of')])],
+    ['an empty answer', 'unusable_empty', () => answer('end_turn', [])],
+  ];
+  for (const [ending, outcome, sourceOnly] of endings) {
+    it(`sends no piece after ${ending}: the chunk is quarantined`, async () => {
+      const { seen, membrane } = scripted(sourceOnly);
+      const fx = await build(membrane, { split: true, placeholder: true });
+      await fx.strategy.run(fx.target, managerContext(fx.manager));
+      assert.deepEqual(seen, { whole: 2, pieces: 0 }, 'the canonical and source-only-final, and nothing after');
+      assert.equal(fx.strategy.entries().length, 0);
+      assert.deepEqual(outcomesOf(fx.strategy).map((o) => [o.curveLabel, o.outcome]), [['canonical', 'refusal'], ['source-only-final', outcome]]);
+      fx.manager.close();
+    });
+  }
+
+  it('sends no piece when an outage that persists on source-only-final decides it', async () => {
+    const { seen, membrane } = scripted(() => { throw new Error('transport-down'); });
+    const fx = await build(membrane, { split: true, placeholder: true });
+    const lane = fx.strategy as unknown as { noteCompressionLanded(membrane: object, model: string | undefined): void };
+    // The first failure opens the run; each later one counts after a landing.
+    for (let i = 0; i < 7; i++) {
+      await assert.rejects(fx.strategy.run(fx.target, managerContext(fx.manager)), /transport-down/);
+      lane.noteCompressionLanded(membrane, 'same-model');
+    }
+    assert.equal(fx.strategy.getCompressionQuarantineStatus().count, 0, 'premise: seven failures decide nothing');
+    await fx.strategy.run(fx.target, managerContext(fx.manager));
+    assert.deepEqual(seen, { whole: 9, pieces: 0 }, 'the canonical once, source-only-final eight times, no piece');
+    const last = outcomesOf(fx.strategy).at(-1);
+    assert.equal(last?.curveLabel, 'source-only-final');
+    assert.match(last?.errorType ?? '', /^persistent-/);
+    fx.manager.close();
+  });
+
+  it('still splits after the refusal where the tool-prose hoists were rejected', async () => {
+    const sent: string[] = [];
+    const membrane = {
+      complete: async (request: NormalizedRequest) => {
+        const whole = texts(request).filter((t) => /^raw-\d+ /.test(t)).length === 3;
+        const hoisted = request.messages.some((m) => m.content.some((b) => b.type === 'tool_use' && b.name === 'journal'));
+        sent.push(hoisted ? 'hoist' : whole ? 'whole' : 'piece');
+        return hoisted ? rejected() : whole ? REFUSED() : answer('end_turn', [text('a piece')]);
+      },
+    } as never;
+    const fx = await build(membrane, { split: true, hoist: true, messages: [
+      ['User', [text('raw-0 ' + 'substantive '.repeat(12))]],
+      ['Claude', [text('raw-1 quiet'), { type: 'tool_use', id: 'tu-1', name: 'skip_reply', input: { reason: 'note '.repeat(100) } } as ContentBlock]],
+      ['User', [{ type: 'tool_result', toolUseId: 'tu-1', content: 'skipped' } as ContentBlock]],
+      ['User', [text('raw-3 ' + 'substantive '.repeat(12))]],
+    ] });
+    fx.manager.setToolDefinitions(['journal', 'skip_reply'].map((name) => ({ name, description: name, inputSchema: { type: 'object', properties: {} } })));
+    await fx.strategy.run(fx.target, managerContext(fx.manager));
+    assert.deepEqual(sent, ['whole', 'hoist', 'whole', 'hoist', 'piece', 'piece']);
+    assert.equal(fx.strategy.entries().length, 1, 'one stitched L1');
+    fx.manager.close();
+  });
+
+  for (const [ending, sourceOnly, pieces] of [['rejected', rejected, 0], ['refused', REFUSED, 2]] as const) {
+    it(`after a restart, source-only-final's stored outcome decides: ${ending}, ${pieces} pieces`, async () => {
+      const { seen, membrane } = scripted(sourceOnly);
+      const path = `${BASE}-${sequence}`; // the path build() takes next
+      const fx = await build(membrane, { split: true });
+      // The process ends once source-only-final's outcome is in the progress slot, before anything after it.
+      const crash = new Error('zz process ended');
+      const probe = fx.strategy as unknown as { recordCompressionFamilyProgress(...args: unknown[]): unknown };
+      const record = probe.recordCompressionFamilyProgress;
+      probe.recordCompressionFamilyProgress = function (...args: unknown[]) {
+        const result = record.apply(this, args);
+        if ((args[2] as Outcome[]).some((o) => o.curveLabel === 'source-only-final')) throw crash;
+        return result;
+      };
+      await assert.rejects(fx.strategy.run(fx.target, managerContext(fx.manager)), (error) => error === crash);
+      assert.deepEqual(seen, { whole: 2, pieces: 0 }, 'premise: stopped right after source-only-final');
+      fx.manager.close();
+
+      const strategy = new ProbeStrategy({
+        compressionModel: 'same-model', targetChunkTokens: 100, recentWindowTokens: 0, headWindowTokens: 0,
+        autoTickOnNewMessage: false, minChunkCharsForLLM: 0, mergeThreshold: 99,
+        compressionRefusalCurveFallbacks: 0, compressionSourceOnlyFallback: true, compressionSplitFallback: true,
+      } as never);
+      const manager = await ContextManager.open({ path, strategy, membrane });
+      const messages = managerContext(manager).messageStore.getAll().filter((m) => fx.ids.includes(m.id));
+      await strategy.run({ ...fx.target, messages, compressed: false }, managerContext(manager));
+      assert.deepEqual(seen, { whole: 2, pieces }, 'the stored outcomes are reused, not asked for again');
+      assert.equal(strategy.entries().length, pieces ? 1 : 0);
+      assert.equal(strategy.getCompressionQuarantineStatus().count, pieces ? 0 : 1);
+      manager.close();
+    });
+  }
 });
