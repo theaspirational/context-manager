@@ -129,3 +129,75 @@ test('a from-scratch solve folds the lower-salience group first, then the oldest
     }
   }
 });
+
+// F_prev folds the first 60 chunks to L1, then the raw zone takes in six of
+// them (54–59), so every plan of this turn un-folds those six.
+function rawZoneOverFolded() {
+  const ch = buildChronicleWithChain({ chunkCount: 90, tokensPerChunk: 1000, mergeThreshold: 6, recallPairTokens: 200 });
+  const inputs = inputsOf(ch);
+  const six = ch.chunks.slice(54, 60).map((c) => c.id);
+  const previous = new Map<ChunkId, number>(ch.chunks.map((c, i) => [c.id, i < 60 ? 1 : 0]));
+  const params = {
+    previous, rawZone: new Set(six), attendedChunks: six.length, now: 89, mergeThreshold: 6,
+    foldAtTokens: 39_000, expandAtTokens: 37_000, targetTokens: 30_000, windowTokens: 100_000,
+  };
+  return { inputs, tree: new SummaryTree(inputs), six, previous, params };
+}
+
+test('a hold reports the un-fold of the chunks the raw zone took in', () => {
+  const { inputs, tree, six, params } = rawZoneOverFolded();
+  const plan = planControlledFrontier(inputs, tree, params);
+  assert.deepEqual([plan.tokens, plan.perturbation, plan.blocked], [37_800, 0, undefined], 'premise: held in the band');
+  assert.deepEqual(six.map((c) => plan.resolutions.get(c)), [0, 0, 0, 0, 0, 0]);
+  assert.deepEqual([plan.folded, plan.expanded], [false, true]);
+});
+
+test('a plan held at the reach floor reports that un-fold too', () => {
+  const { inputs, tree, params } = rawZoneOverFolded();
+  const plan = planControlledFrontier(inputs, tree, {
+    ...params, foldAtTokens: 20_000, expandAtTokens: 18_000, targetTokens: 18_000, reachTokens: 0, strictReach: true,
+  });
+  assert.equal(plan.blocked, 'reach-floor', 'premise');
+  assert.deepEqual([plan.folded, plan.expanded], [false, true]);
+});
+
+test('a suffix adoption that takes nothing of the ideal reports that un-fold, and no seeding release', () => {
+  const { inputs, tree, params } = rawZoneOverFolded();
+  const raise = { ...params, foldAtTokens: 45_000, expandAtTokens: 45_000, targetTokens: 45_000, strictReach: true };
+  const whole = planControlledFrontier(inputs, tree, raise);
+  assert.ok(whole.seedingReleased && whole.perturbation > 0, 'premise: within P the from-scratch cut is adopted');
+
+  const plan = planControlledFrontier(inputs, tree, { ...raise, reachTokens: 0 });
+  assert.deepEqual([plan.tokens, plan.perturbation, plan.blocked], [37_800, 0, undefined], 'premise: nothing of the cut fits P');
+  assert.deepEqual([plan.folded, plan.expanded], [false, true]);
+  assert.equal(plan.seedingReleased, undefined, 'the six un-folded chunks are not part of the cut');
+});
+
+test('an adopted ideal that changes nothing further reports that un-fold', () => {
+  const { inputs, tree, six, params } = rawZoneOverFolded();
+  const previous = new Map<ChunkId, number>(inputs.chunks.map((c) => [c.id, six.includes(c.id) ? 1 : 0]));
+  const plan = planControlledFrontier(inputs, tree, {
+    ...params, previous, foldAtTokens: 100_000, expandAtTokens: 99_000, targetTokens: 100_000,
+  });
+  assert.deepEqual([plan.tokens, plan.perturbation, plan.override], [90_000, 0, undefined], 'premise: all raw, adopted');
+  assert.deepEqual([plan.folded, plan.expanded], [false, true]);
+});
+
+test('an adopted ideal that folds other chunks reports both the fold and that un-fold', () => {
+  const { inputs, tree, params } = rawZoneOverFolded();
+  const plan = planControlledFrontier(inputs, tree, { ...params, foldAtTokens: 30_000, expandAtTokens: 28_000 });
+  assert.ok(plan.perturbation > 0 && plan.tokens < 37_800, `premise: the ideal folds more (${plan.tokens})`);
+  assert.deepEqual([plan.folded, plan.expanded], [true, true]);
+});
+
+test('a chunk F_prev doesn\'t name isn\'t counted as moved where the plan holds its carried level', () => {
+  const { inputs, tree, previous, params } = rawZoneOverFolded();
+  const pinned = id(60);
+  previous.delete(pinned);
+  const plan = planControlledFrontier(inputs, tree, {
+    ...params, rawZone: new Set(), attendedChunks: 0, fixedLevels: new Map([[pinned, 1]]),
+    foldAtTokens: 33_000, expandAtTokens: 29_000,
+  });
+  assert.deepEqual([plan.resolutions.get(pinned), plan.tokens, plan.perturbation], [1, 31_200, 0], 'premise: held in the band, with the chunk at its pin');
+  assert.deepEqual([plan.folded, plan.expanded], [false, false]);
+});

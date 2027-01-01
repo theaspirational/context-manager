@@ -1088,9 +1088,13 @@ export interface ControlPlanParams {
 export interface ControlPlan {
   resolutions: Map<ChunkId, number>;
   tokens: number;
-  /** A fold (deepen) happened this turn. */
+  /** A fold (deepen) happened this turn: some chunk is deeper than in
+   *  `ControlPlanParams.previous`. A chunk `previous` doesn't name is compared
+   *  with the carried frontier. */
   folded: boolean;
-  /** An un-fold (raise toward raw, to use budget headroom) happened this turn. */
+  /** An un-fold (raise toward raw) happened this turn, by the same comparison:
+   *  to use budget headroom, or as a change every plan must make, which
+   *  `perturbation` leaves out. */
   expanded: boolean;
   /** The adopted ideal cut exceeds windowTokens (kv-stable's pre-grace total budget). */
   escalated: boolean;
@@ -1454,11 +1458,17 @@ function planUnreported(
   const idealLoss = relevanceLoss(ideal.F, ordered, p.rawZone, caps);
   const gapCeiling = (strictReach ? Number.POSITIVE_INFINITY : gapRatio) * Math.max(1, idealLoss);
 
-  const flags = (F: ReadonlyMap<ChunkId, number>): { folded: boolean; expanded: boolean } => {
+  // What F changes from `from`. The plan reports it against F_prev as the turn
+  // received it, so a change every plan must make counts even where F keeps
+  // the carried frontier.
+  const flags = (
+    F: ReadonlyMap<ChunkId, number>,
+    from: ReadonlyMap<ChunkId, number> = p.previous,
+  ): { folded: boolean; expanded: boolean } => {
     let folded = false;
     let expanded = false;
     for (const c of ordered) {
-      const prev = carried.get(c.id) ?? 0;
+      const prev = from.get(c.id) ?? carried.get(c.id) ?? 0;
       const next = F.get(c.id) ?? 0;
       if (next > prev) folded = true;
       else if (next < prev) expanded = true;
@@ -1492,7 +1502,7 @@ function planUnreported(
     return {
       resolutions: carried,
       tokens: carriedTokens,
-      ...flags(carried), // vs itself → both false unless projection moved it
+      ...flags(carried),
       escalated: false,
       perturbation: 0,
     };
@@ -1518,14 +1528,15 @@ function planUnreported(
   if (partial.tokens <= p.windowTokens && partialLoss - idealLoss <= gapCeiling && madeProgress) {
     diagBranch(`suffix-adopt (pert=${partial.perturbation} tokens=${partial.tokens})`, log);
     diagHist('partial', partial.F, tree, log);
-    const moved = flags(partial.F);
+    // The release is reported only if the partial plan takes any of the cut.
+    const taken = flags(partial.F, carried);
     return {
       resolutions: partial.F,
       tokens: partial.tokens,
-      ...moved,
+      ...flags(partial.F),
       escalated: false,
       perturbation: partial.perturbation,
-      ...(seedingReleased && (moved.folded || moved.expanded) ? { seedingReleased: true } : {}),
+      ...(seedingReleased && (taken.folded || taken.expanded) ? { seedingReleased: true } : {}),
     };
   }
 
