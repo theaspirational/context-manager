@@ -178,10 +178,11 @@ dependency, optional and peer ones included, at the lowest release its range
 admits, since a host's own lockfile can hold that one. A range that joins lines
 with `||` gets one more run for each of its lines' lowest releases other than
 the range's own, with every other dependency at its lowest. One more run has
-every dependency at the highest release its range admits, unless one of those
-runs already does (`scripts/install-dependency-floors.mjs`). Apart from that
-run, the other lines of two such ranges aren't tested in crossed combinations.
-A new release of a dependency can turn that run red with no change here.
+every dependency at the highest release its range admits, unless one of these
+lowest-release runs already does (`scripts/install-dependency-floors.mjs`).
+Apart from that run, the other lines of two such ranges aren't tested in crossed
+combinations. A new release of a dependency can turn that run red with no change
+here.
 Every other leg, on ubuntu and macos, installs with `npm ci`, packs
 the package, installs the tarball into an empty project and imports it. The
 lockfile is committed and strict: `npm install` on npm >= 11 will quietly
