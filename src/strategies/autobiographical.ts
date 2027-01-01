@@ -17887,14 +17887,6 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       headTokens += tokens;
     }
     const effectiveRecentStart = Math.max(recentStart, headEnd);
-    // System changes stay raw wherever they are (resolvedPinBounds), and
-    // nothing a refusal can name shrinks them: the ones outside the head and
-    // the tail are sent raw in the middle, beside what compression folds.
-    let middleChangeTokens = 0;
-    for (const i of systemChangePositions(messages)) {
-      if (i >= effectiveRecentStart || headMessageIds.has(messages[i].id)) continue;
-      middleChangeTokens += pse[i] + this.cappedExtra(store, messages[i], msgCap);
-    }
     for (let i = effectiveRecentStart; i < messages.length; i++) {
       const msg = messages[i];
       const tokens = pse[i] + this.cappedExtra(store, msg, msgCap);
@@ -18431,11 +18423,14 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     // Taken at a refusal of this select (the plan check's, or a later
     // stage's), or for a dry run's preview of a plan over the budget, since a
     // plan that fits and renders needs no list.
-    // Compression shrinks neither the head and the tail nor a system change
-    // between them: when those alone exceed the budget, nothing the list
-    // names clears it.
+    // Compression shrinks neither the head and the tail nor, outside them, a
+    // system change or a message a pin keeps raw: when those alone exceed the
+    // budget, compression can't clear it. Each such message is one picker
+    // chunk marked `pinned`, so one that's several of these counts once.
     const planClearedBy = (): OverBudgetClearedBy[] => {
-      if (headTokens + tailTokens + middleChangeTokens > rejectionBudget || result.produced.length === 0) return [];
+      if (result.produced.length === 0) return [];
+      const keptRawTokens = pickerChunks.reduce((sum, chunk) => chunk.pinned ? sum + chunk.rawTokens : sum, 0);
+      if (keptRawTokens > rejectionBudget) return [];
       // An exact pressure request is only evidence of progress if that group
       // actually made it to the queue (or was there already).
       const merges = new Set(result.produced.flatMap((op) => op.sourceIds ? [JSON.stringify(op.sourceIds)] : []));

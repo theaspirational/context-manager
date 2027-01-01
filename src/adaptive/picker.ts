@@ -206,6 +206,10 @@ export interface OverBudgetRawPin {
  *   as before, since nothing says what it folds. Whether that work is
  *   enough to fit isn't checked, so a host can tell an agent that
  *   compression may make room, not that it will.
+ *   The adaptive picker's refusals don't name it when the head and recent
+ *   windows, and the system changes and messages pins keep raw outside them,
+ *   are over the hard budget by themselves. A message only `lockChunk` keeps
+ *   raw isn't counted there, and a hierarchical refusal doesn't check this.
  * - `'newer-message'`: the newest message, with the system changes sent
  *   beside it, is over the budget (for the passthrough strategies, the
  *   newest message with every message back to the latest start that keeps

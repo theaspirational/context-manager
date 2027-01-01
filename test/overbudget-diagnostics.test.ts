@@ -2846,14 +2846,19 @@ describe('OverBudgetError.clearedBy', () => {
         twelveEven(manager);
         const queued = await settledQueue(manager, strategy);
         assert.equal(queued.length, 3, 'three chunks of four are queued');
+        // One message more, in no chunk, is what's over where the budget, its grace (0.25) included, holds the pinned chunks.
+        const room = Math.ceil((await refusal(manager)).actual / 1.25);
+        manager.addMessage('user', [{ type: 'text', text: 'message 12 ' + 'word '.repeat(120) }]);
+        const budget = pinned ? { maxTokens: room, reserveForResponse: 0 } : undefined;
         if (pinned) pinChunks(manager, queued);
-        const error = await refusal(manager);
+        const error = await refusal(manager, undefined, budget);
         assert.match(error.message, /^Adaptive plan check \([^)]+\): /);
         assert.deepEqual(strategy.queuedChunkIds(), queued, 'the chunks stay queued, pinned or not');
+        if (pinned) assert.ok(error.diagnostics.rawPins!.tokens <= error.budget, 'the premise: the budget holds what the pins keep raw');
         assert.deepEqual(error.clearedBy, pinned ? [] : ['compression']);
         // The premise: their L1s, as compression writes them, make the plan smaller only where no pin keeps every message raw.
         queued.forEach((ids, i) => strategy.seedShortL1(`L1-folding-${i}`, ids));
-        const after = await refusal(manager);
+        const after = await refusal(manager, undefined, budget);
         if (pinned) assert.equal(after.actual, error.actual, 'the L1s folded nothing');
         else assert.ok(after.actual < error.actual, `the plan went from ${error.actual} to ${after.actual} tokens`);
       });
@@ -2867,14 +2872,88 @@ describe('OverBudgetError.clearedBy', () => {
       twelveEven(manager);
       const queued = await settledQueue(manager, strategy);
       pinChunks(manager, queued, 1);
-      const error = await refusal(manager);
+      // The budget, its grace (0.25) included, holds what the pins keep raw and next to nothing beside it.
+      const budget = { maxTokens: Math.ceil((await refusal(manager)).diagnostics.rawPins!.tokens / 1.25), reserveForResponse: 0 };
+      const error = await refusal(manager, undefined, budget);
       assert.match(error.message, /^Adaptive plan check \([^)]+\): /);
       assert.deepEqual(error.clearedBy, ['compression']);
       queued.forEach((ids, i) => strategy.seedShortL1(`L1-partly-${i}`, ids));
-      const after = await refusal(manager);
+      const after = await refusal(manager, undefined, budget);
       assert.ok(after.actual < error.actual, `the plan went from ${error.actual} to ${after.actual} tokens`);
     });
   });
+
+  for (const foldingStrategy of [undefined, 'kv-stable', 'kv-unified'] as const) {
+    it(`names compression under ${foldingStrategy ?? 'the default folding strategy'} only where the budget holds what pins keep raw, whatever is queued beside it (#401)`, async () => {
+      const strategy = new DiagnosticStrategy({
+        adaptiveResolution: true,
+        ...(foldingStrategy ? { foldingStrategy } : {}),
+        ...(foldingStrategy === 'kv-unified' ? {
+          kvUnified: {
+            policy: {
+              alpha: 0.7, budgetLowRatio: 0.5, budgetHighRatio: 0.9, budgetUnderLambda: 10, budgetOverLambda: 10,
+              cacheLambda: 1, cacheScale: 1000, cacheReadPrice: 0.1, cacheWritePrice: 1.25,
+              continuityLambda: 1, continuityScale: 1000, continuityRecencyHalfLifeTokens: 1000, continuityRecencyFloor: 0.2,
+              continuityStableHalfLife: 10, continuityStableFloor: 0.25,
+            },
+            tokenBucketSize: 100, continuityBucketSize: 100, fidelityBucketSize: 100, labelCeiling: 10_000, adoptEpsilon: 0,
+            treeifyNonContiguousSummaries: false, preserveGapBearingSummaries: false,
+          },
+        } : {}),
+        targetChunkTokens: 400,
+        headWindowTokens: 0,
+        recentWindowTokens: 0,
+        overBudgetGraceRatio: 0,
+        autoTickOnNewMessage: false,
+        speculativeProduction: false,
+      });
+      strategy.useRealPicker = true;
+      await withManager(strategy, async (manager) => {
+        const ids = twelveEven(manager);
+        // Two pins over one message: what they keep raw counts once.
+        manager.pinRange(ids[5]!, ids[5]!, { name: 'zz-pin' });
+        manager.pinRange(ids[5]!, ids[5]!, { name: 'zz-pin-again' });
+        const at = async (room: number): Promise<OverBudgetError> => {
+          const budget = { maxTokens: room, reserveForResponse: 0 };
+          const error = await refusal(manager, undefined, budget);
+          assert.match(error.message, /^Adaptive plan check \([^)]+\): /);
+          assert.ok(strategy.queuedChunkIds().length > 0, 'the premise: chunks wait for compression');
+          assert.deepEqual(manager.previewContext(budget)!.clearedBy, error.clearedBy, 'the preview says the same');
+          return error;
+        };
+        const raw = (await at(10)).diagnostics.rawPins!.tokens;
+        assert.ok(raw > 100, `the premise: the pins keep ${raw} tokens raw`);
+        assert.deepEqual((await at(raw - 1)).clearedBy, [], 'the pinned message alone is over the budget');
+        assert.deepEqual((await at(raw)).clearedBy, ['compression'], 'the pinned message alone fits');
+      });
+    });
+  }
+
+  for (const where of ['head', 'recent'] as const) {
+    it(`counts a pinned message in the ${where} window once toward what compression can't shrink, and one in the middle beside that window`, async () => {
+      const strategy = foldingChunks();
+      strategy.produce = true;
+      await withManager(strategy, async (manager) => {
+        const ids = twelveEven(manager);
+        await settledQueue(manager, strategy);
+        // One message and a half: the window holds one or two of the twelve.
+        const each = (await refusal(manager)).actual / 12;
+        if (where === 'head') strategy.setHeadWindowTokens(Math.round(1.5 * each));
+        else strategy.setRecentWindowTokens(Math.round(1.5 * each));
+        const windowTokens = (error: OverBudgetError): number => error.diagnostics.headTokens + error.diagnostics.tailTokens;
+        const at = (room: number): Promise<OverBudgetError> =>
+          refusal(manager, undefined, { maxTokens: Math.ceil(room / 1.25), reserveForResponse: 0 });
+        const inWindow = where === 'head' ? ids[0]! : ids[11]!;
+        manager.pinRange(inWindow, inWindow, { name: 'zz-pin-window' });
+        const window = windowTokens(await at(1));
+        assert.ok(window >= each && window < 3 * each, `the premise: the window holds ${window} tokens`);
+        assert.deepEqual((await at(window + each / 2)).clearedBy, ['compression'], 'the pinned message counts once, in the window');
+        manager.pinRange(ids[5]!, ids[5]!, { name: 'zz-pin-middle' });
+        assert.deepEqual((await at(window + each / 2)).clearedBy, [], 'the window and the message pinned in the middle are over together');
+        assert.deepEqual((await at(window + 1.5 * each)).clearedBy, ['compression'], 'and fit here');
+      });
+    });
+  }
 
   for (const where of ['head', 'recent'] as const) {
     for (const whole of [true, false]) {
