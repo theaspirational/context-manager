@@ -905,7 +905,9 @@ export interface SelectOptions {
    * that compares this request's prefix with an earlier one places them itself
    * (AutobiographicalStrategy, under `kv-unified`). ContextManager.compile
    * fills and clears it as it does `messageInjections`; a `previewContext` of
-   * a compile with injections takes both. */
+   * a compile with injections takes both. Under `kv-unified`, a preview given
+   * only `messageInjections` is compared as a request without injections, so
+   * it can count more or less on cache than the compile does. */
   placedInjections?: ReadonlyArray<ContextInjection>;
   /** The overhead of the request the compile is for: the system prompt, the
    * tool definitions and any other messages it sends besides the window and

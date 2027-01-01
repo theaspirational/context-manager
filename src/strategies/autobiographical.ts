@@ -20315,9 +20315,10 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    *  tool result into its call's stub slot. The rebuild keeps the reference's
    *  presentation, so it doesn't see that change, and credits the markers
    *  past the slot, which over-credits them (#295). A candidate that folds
-   *  the last user message moves the compile's injections back to an earlier
-   *  one or to the end, which the rebuild doesn't see either, and it credits
-   *  the markers past the new place. Images take no part: the strip gives
+   *  the last user message, or shows raw a later one the reference had
+   *  folded, moves the compile's injections to another user message or to the
+   *  end, which the rebuild doesn't see either, and it credits the markers
+   *  past the first place that changes. Images take no part: the strip gives
    *  each image the verdict postStripEstimates gave it, whether its message
    *  is folded or raw and wherever the repair moves it (applyImageStripping's
    *  asEstimated). A reference without a record that describes its markers,

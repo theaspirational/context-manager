@@ -13,12 +13,13 @@
  * wire allows, which is everything the reference carried less the prefix
  * through the last accepted breakpoint before the first message whose bytes
  * changed. The injection cases do the same for the `beforeUser` and
- * `afterUser` injections `compile` splices in. The tie cases accept, append without changing anything in place,
- * and compile again: every marker must still be credited, so a rebuild that
- * renders a message differently from the emission fails here instead of
- * quietly dropping markers. And wherever a compile here keeps the accepted
- * presentation, the strategy's self-check compares its rebuild with what it
- * sent: no test here may make it warn, unless it expects to.
+ * `afterUser` injections `compile` splices in. The tie cases accept, append
+ * without changing anything in place, and compile again: every marker must
+ * still be credited, so a rebuild that renders a message differently from the
+ * emission fails here instead of quietly dropping markers. And wherever a
+ * compile here keeps the accepted presentation, the strategy's self-check
+ * compares its rebuild with what it sent: no test here may make it warn,
+ * unless it expects to.
  */
 import { after, afterEach, before, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
@@ -521,6 +522,13 @@ describe('kv-unified places compile\'s message-position injections in the prefix
       second: () => [injection('beforeUser', 'remember: long answers')],
       changed: 11,
       marked: 8,
+    },
+    'an injection goes from before to after the user message inside a bundled tool cycle': {
+      history: [...FIRST, ...BUNDLE],
+      first: () => [injection('beforeUser')],
+      append: REPLY,
+      second: () => [injection('afterUser')],
+      changed: 11,
     },
     'a beforeUser injection stays where it was': stays(() => [injection('beforeUser')]),
     'an afterUser injection stays where it was': stays(() => [injection('afterUser')]),
