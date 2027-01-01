@@ -40,19 +40,40 @@ export function imagePrice(image: ContentBlock): number {
   return image.type === 'image' ? image.tokenEstimate ?? 1600 : 1600;
 }
 
+/** Whether the character at `at` is a hex digit; false past the end. */
+function isHexDigit(text: string, at: number): boolean {
+  const code = text.charCodeAt(at);
+  return (code >= 48 && code <= 57) || (code >= 65 && code <= 70) || (code >= 97 && code <= 102);
+}
+
+/**
+ * The length of the base64 that membrane's `dataUrlImage` gives for a `data:`
+ * URL, worked out without building it. membrane percent-decodes every payload,
+ * a base64 one too, and encodes one that isn't base64. A `%` that two hex
+ * digits don't follow stays as it is, and a URL without a comma has no data.
+ */
+function dataUrlBytes(url: string): number {
+  const comma = url.indexOf(',');
+  if (comma < 0) return 0;
+  let length = url.length - comma - 1;
+  for (let at = url.indexOf('%', comma); at >= 0; at = url.indexOf('%', at + 1)) {
+    if (isHexDigit(url, at + 1) && isHexDigit(url, at + 2)) length -= 2;
+  }
+  const base64 = url.slice(0, comma).split(';').slice(1).some((param) => param.trim().toLowerCase() === 'base64');
+  return base64 ? length : 4 * Math.ceil(length / 3);
+}
+
 /**
  * Inline payload characters of an image: a base64 source, a `data:` URL
- * source, a `data` field beside `mimeType`, as a generated image carries, or
- * an `image_generation_call`'s `result`. 0 for a remote URL.
+ * source as the base64 membrane makes of it, a `data` field beside
+ * `mimeType`, as a generated image carries, or an `image_generation_call`'s
+ * `result`. 0 for a remote URL.
  */
 export function inlineImageBytes(block: unknown): number {
   const image = block as { data?: unknown; source?: { data?: unknown; url?: unknown } };
   const src = image.source;
   if (typeof src?.data === 'string') return src.data.length;
-  if (typeof src?.url === 'string' && src.url.slice(0, 5).toLowerCase() === 'data:') {
-    const comma = src.url.indexOf(',');
-    return comma < 0 ? src.url.length : src.url.length - comma - 1;
-  }
+  if (typeof src?.url === 'string' && src.url.slice(0, 5).toLowerCase() === 'data:') return dataUrlBytes(src.url);
   if (typeof image.data === 'string') return image.data.length;
   return generationCallImage(block as { type?: unknown })?.length ?? 0;
 }

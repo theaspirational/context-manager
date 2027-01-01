@@ -2251,8 +2251,8 @@ export interface AutobiographicalConfig {
   /**
    * Byte wall for live images (2026-07-12): keep inline images newest-first
    * only while their cumulative inline size (a base64 source, a `data:` URL's
-   * payload, a generated image's `data`, an `image_generation_call`'s
-   * `result`; 0 for a remote URL) stays under
+   * payload as the base64 membrane makes of it, a generated image's `data`,
+   * an `image_generation_call`'s `result`; 0 for a remote URL) stays under
    * this budget — on top of `maxLiveImages` / `imageStripDepthTokens`.
    * Default 0: no byte wall of its own. The window keeps at most `imageByteCeiling`
    * whatever this says, and 0 here means up to that ceiling. It counts the
@@ -2347,8 +2347,8 @@ export interface AutobiographicalConfig {
    * keeps, whatever `maxLiveImageBytes` says, and the most of its images'
    * bytes a compression prompt carries (2026-10-19). A `maxLiveImageBytes`
    * of 0 means up to this many. It measures an image as `maxLiveImageBytes`
-   * does: a base64 source's length, a `data:` URL's payload, a generated
-   * image's `data`, and 0 for a remote URL.
+   * does: a base64 source's length, a `data:` URL's payload as base64, a
+   * generated image's `data`, and 0 for a remote URL.
    *
    * It doesn't bound a request's bytes: the messages' text and JSON,
    * documents, the images the window doesn't count, and anything a caller

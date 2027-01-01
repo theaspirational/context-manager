@@ -433,7 +433,7 @@ interface Columns {
 }
 
 /** Counts up whenever what a fact holds, or how one is measured, changes. */
-const VERSION = 7;
+const VERSION = 8;
 
 export function encode(messages: readonly LightMessage[]): string {
   const seen = new Map<string, number>();
