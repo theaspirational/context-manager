@@ -605,6 +605,54 @@ describe('Head Window Reset', () => {
         }
       });
     }
+
+    it('rejects the same way when AutobiographicalStrategy refuses the reset on a branch it has not loaded', async () => {
+      cleanup();
+      const store = JsStore.openOrCreate({ path: TEST_STORE_PATH });
+      const manager = await ContextManager.open({ store, strategy: new AutobiographicalStrategy() });
+      try {
+        store.createBranch('elsewhere');
+        store.switchBranch('elsewhere');
+        const error = await manager.resetHeadWindow('New topic').then(
+          () => assert.fail('expected a rejection'),
+          (e: unknown) => e as Error,
+        );
+        const transitions = manager.getAllMessages().filter((m) => m.participant === 'Context Manager');
+        assert.strictEqual(transitions.length, 1, 'the transition is stored');
+        assert.ok(error.message.includes(`message ${transitions[0]!.id} is stored, and the head window wasn't reset.`), error.message);
+        assert.match((error.cause as Error).message, /^AutobiographicalStrategy\.resetHeadWindow requires reinitialization/);
+      } finally {
+        manager.close();
+        store.close();
+      }
+    });
+
+    it('names the transition when that reset removes it and throws a value that has no string form', async () => {
+      cleanup();
+      const thrown: unknown = Object.create(null);
+      let removed: string | null = null;
+      class RemovesAndThrows extends PassthroughStrategy {
+        resetHeadWindow(newStartId: string | null): void {
+          removed = newStartId;
+          manager.removeMessage(newStartId!);
+          throw thrown;
+        }
+        async generateTransitionSummary(): Promise<string> { return 'summary'; }
+      }
+      const manager = await ContextManager.open({ path: TEST_STORE_PATH, strategy: new RemovesAndThrows() });
+      try {
+        await assert.rejects(manager.resetHeadWindow(), (error: Error) => {
+          assert.ok(
+            error.message.includes(`message ${removed} is no longer stored (a listener of its add, or the strategy, removed it)`),
+            error.message,
+          );
+          assert.strictEqual(error.cause, thrown);
+          return true;
+        });
+      } finally {
+        manager.close();
+      }
+    });
   });
 
   describe('isResettableStrategy type guard', () => {

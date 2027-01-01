@@ -1178,10 +1178,11 @@ export interface IngressChunkResult {
  */
 export interface ResettableStrategy extends ContextStrategy {
   /**
-   * Reset the head window to start from a new message ID. Throw only with
-   * the head window left as it was: ContextManager.resetHeadWindow() then
-   * rejects saying that it wasn't reset and that the transition message is
-   * stored, with what was thrown as the error's `cause`.
+   * Reset the head window to start from a new message ID. The manager
+   * doesn't await this. Throw only without having moved the head window to
+   * that message: ContextManager.resetHeadWindow() then rejects saying that
+   * it wasn't reset and where the transition message stands, with what was
+   * thrown as the error's `cause`.
    */
   resetHeadWindow(newStartId: string | null): void;
   /** Generate a transition summary from the current head window + summaries; throws, with no call made, where a refused merge's summaries are left out of it and nothing remains. */

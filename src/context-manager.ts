@@ -4407,8 +4407,8 @@ export class ContextManager {
    * resetHeadWindow where it throws (its error is the rejection's `cause`).
    * Each such refusal says where the transition stands as the store and
    * then the window tell it when the call refuses: no longer stored (a
-   * listener or a hook removed it, through this manager or another on the
-   * slot), presented, presented in
+   * listener or the strategy removed it, through this manager or another on
+   * the slot), presented, presented in
    * part (a listener of a sharded transition's first shard's add presented
    * the shards stored by then), stored and out of the window, or, in
    * legacy mode, where the window is the record, stored. Where they can't
@@ -4470,7 +4470,7 @@ export class ContextManager {
           'another transition message.',
         options,
       );
-    const reasonOf = (error: unknown) => (error instanceof Error ? error.message : String(error));
+    const reasonOf = describeThrown;
     // How much of the transition's body the window holds: every shard,
     // some, or none. A listener of a sharded transition's first shard can
     // present that shard before the rest is stored. One the record no
@@ -4486,8 +4486,8 @@ export class ContextManager {
       return held === 0 ? 'none' : held === to - from + 1 ? 'all' : 'some';
     };
     // Where the transition stands now, for a refusal, as the words after
-    // its id: a listener of its add, or a hook its presentation ran, can
-    // have presented it, taken it out of the window or removed it. The
+    // its id: a listener of its add, a hook its presentation ran, or the
+    // strategy's own reset can have presented it, taken it out of the window or removed it. The
     // store is asked first, since a removal through another manager on the
     // slot leaves the row's ordinal issued here (see ordinalOf), then the
     // window, which judges the body whole, each read guarded. `known` is
@@ -4510,7 +4510,7 @@ export class ContextManager {
         return lastKnown("the store can't say its branch now");
       }
       try {
-        if (this.messageStore.sequenceOf(msgId) === undefined) return 'is no longer stored (a listener of its add, or a hook its presentation ran, removed it)';
+        if (this.messageStore.sequenceOf(msgId) === undefined) return 'is no longer stored (a listener of its add, or the strategy, removed it)';
       } catch {
         // The store can't say whether a listener or a hook removed it, so
         // the window, which a removal through another manager doesn't
