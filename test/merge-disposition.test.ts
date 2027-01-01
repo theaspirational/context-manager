@@ -489,6 +489,34 @@ describe('Merge terminal-disposition gate', () => {
     await fx.manager.close();
   });
 
+  // compressionMergeSourceOnly drops the history around the sources, not the
+  // level they're expanded to, so its first attempt still shows raw messages.
+  for (const compressionMergeSourceOnly of [false, true]) {
+    it(`the compression log says which level a fallback merge showed (compressionMergeSourceOnly: ${compressionMergeSourceOnly})`, async () => {
+      const log = `${freshPath()}-shown-level.jsonl`;
+      const previous = process.env.CONTEXT_MANAGER_COMPRESSION_LOG;
+      process.env.CONTEXT_MANAGER_COMPRESSION_LOG = log;
+      try {
+        const mock = scripted([{ stop: 'refusal' }, { stop: 'end_turn', text: 'merged' }]);
+        const fx = await fixture(mock.membrane, { compressionMergeSourceOnly });
+        await fx.strategy.tick(ctx(fx.manager)); // refused
+        await fx.strategy.tick(ctx(fx.manager)); // source-level fallback
+        await fx.manager.close();
+        const rows = readFileSync(log, 'utf8').trim().split('\n')
+          .map((line) => JSON.parse(line) as { operation?: string; event?: string; metadata: Record<string, unknown> })
+          .filter((entry) => entry.operation === 'merge_l2' && entry.event === undefined);
+        assert.deepEqual(
+          rows.map(({ metadata }) => [metadata.source_level, metadata.source_level_shown]),
+          [[1, 0], [1, 1]],
+        );
+      } finally {
+        if (previous === undefined) delete process.env.CONTEXT_MANAGER_COMPRESSION_LOG;
+        else process.env.CONTEXT_MANAGER_COMPRESSION_LOG = previous;
+        rmSync(log, { force: true });
+      }
+    });
+  }
+
   it('refusal fallback is sticky and composes with the no-tools retry line', async () => {
     // refusal → tool_use → third attempt: hadRefusal keeps the source-level
     // payload (no raw→fallback oscillation) AND lastStopReason=tool_use adds

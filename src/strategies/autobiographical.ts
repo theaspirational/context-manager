@@ -16511,10 +16511,12 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     }
 
     // ---- 3. INSTRUCTION ----
-    // sourceLevelShown is the level of content the model actually sees
-    // (one level below the sources themselves).
-    const sourceLevelShown =
-      sources[0].sourceLevel === 0 ? 0 : sources[0].level - 1;
+    // sourceLevelShown is the level of content the model actually sees: the
+    // sources themselves on a source-level retry, one level below them
+    // otherwise.
+    const sourceLevelShown = refusalFallback
+      ? sources[0].level
+      : sources[0].sourceLevel === 0 ? 0 : sources[0].level - 1;
 
     // Reading-mode detection: when ALL the merge's leaf messages are
     // shards of the same bodyGroup, we know the agent was reading a

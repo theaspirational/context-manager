@@ -1016,7 +1016,12 @@ it('the log says what each refusal is followed by, and names the summary held in
       `L2 merge over 2 summaries refused: trying [${b}, ${c}] without history; ${a} stays quarantined if that lands`,
     ]);
     const events = readFileSync(log, 'utf8').trim().split('\n')
-      .map((line) => JSON.parse(line) as { event?: string; metadata?: { source_ids?: string[]; next?: string[][]; held?: string[] } });
+      .map((line) => JSON.parse(line) as { operation?: string; event?: string; metadata?: { source_ids?: string[]; next?: string[][]; held?: string[]; source_level_shown?: number } });
+    const shown = g.fx.sent.filter((request) => request.kind === 'merge')
+      .map((request) => g.sources.some((s) => g.fx.rawUnder(s).some((raw) => request.text.includes(raw))) ? 0 : 1);
+    assert.deepEqual([...new Set(shown)], [0, 1], 'premise: raw messages first, then the summaries themselves');
+    assert.deepEqual(events.filter((entry) => entry.operation === 'merge_l2' && entry.event === undefined)
+      .map((entry) => entry.metadata!.source_level_shown), shown, 'each merge logs the level its request showed');
     assert.deepEqual(events.filter((entry) => entry.event === 'merge:narrowed').map(({ metadata }) => ({
       refused: places(g.sources, metadata!.source_ids), next: metadata!.next!.map((ids) => places(g.sources, ids)), held: places(g.sources, metadata!.held),
     })), [
