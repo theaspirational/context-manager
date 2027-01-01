@@ -252,15 +252,11 @@ describe("pairing repair's look-ahead for a displaced result", () => {
     return entries;
   };
 
-  it('counts a message holding cycles as one entry, so a result seven entries after its call, the farthest it reaches, still reaches it', () => {
-    const entries = repaired(6);
-    assert.deepEqual(entries[1]!.content, [result('look-x')], 'the real result is moved next to its call');
-    assert.ok(!JSON.stringify(entries).includes(STUB), JSON.stringify(entries));
-  });
-
-  it('stubs a call whose result is eight entries after it, as before', () => {
-    const entries = repaired(7);
-    assert.ok(JSON.stringify(entries[1]!.content).includes(STUB), JSON.stringify(entries[1]));
-    assert.ok(!JSON.stringify(entries[1]!.content).includes(said('look-x')), JSON.stringify(entries[1]));
-  });
+  for (const between of [6, 7, 40]) {
+    it(`reaches a result with ${between} entries between it and its call, past a message holding cycles of its own`, () => {
+      const entries = repaired(between);
+      assert.deepEqual(entries[1]!.content, [result('look-x')], 'the real result is moved next to its call');
+      assert.ok(!JSON.stringify(entries).includes(STUB), JSON.stringify(entries));
+    });
+  }
 });

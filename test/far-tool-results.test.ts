@@ -1,0 +1,176 @@
+/**
+ * Tool results sent any number of messages after their calls (#319): pairing
+ * repair moves each one up to its call, where it used to look six messages
+ * ahead, answer the call with a stub and drop the result. Which call a moved
+ * result answers is read from the stored conversation, so where ids repeat,
+ * no result is moved to another turn's call.
+ */
+import { describe, it, after } from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import type { ContentBlock } from '@animalabs/membrane';
+import { AutobiographicalStrategy, ContextManager } from '../src/index.js';
+import type { ContextEntry } from '../src/types/index.js';
+
+const made: string[] = [];
+after(() => { for (const dir of made) rmSync(dir, { recursive: true, force: true }); });
+
+const STUB = "[this call's result isn't shown";
+const text = (t: string): ContentBlock => ({ type: 'text', text: t });
+const words = (label: string, n: number): string => `${label} ${Array.from({ length: n }, (_, i) => `word${i}`).join(' ')}`;
+const call = (id: string, q: string = id): ContentBlock => ({ type: 'tool_use', id, name: 'look', input: { q } });
+const result = (id: string, content: string): ContentBlock => ({ type: 'tool_result', toolUseId: id, content });
+
+type Sent = readonly { content: ContentBlock[] }[];
+
+/** What the message right after the call that asked `q` answers the call with `id` with, each text cut to `n` characters. */
+const answers = (sent: Sent, q: string, id: string, n = 200): string[] => {
+  const at = sent.findIndex((m) => m.content.some((b) => b.type === 'tool_use' && (b.input as { q: string }).q === q));
+  assert.notEqual(at, -1, `the call that asked ${q} is sent`);
+  return sent[at + 1]!.content.flatMap((b) => (b.type === 'tool_result' && b.toolUseId === id ? [String(b.content).slice(0, n)] : []));
+};
+const resultsSent = (sent: Sent): string[] => sent.flatMap((m) => m.content).flatMap((b) => (b.type === 'tool_result' ? [String(b.content)] : []));
+
+async function open(config: Record<string, unknown>): Promise<ContextManager> {
+  const dir = mkdtempSync(join(tmpdir(), 'far-tool-results-'));
+  made.push(dir);
+  let n = 0;
+  const membrane = { complete: async () => ({ stopReason: 'end_turn', content: [text(`[S${++n}] ${'recalled '.repeat(30)}`)], usage: { input_tokens: 100, output_tokens: 40 } }) };
+  const strategy = new AutobiographicalStrategy({ autoTickOnNewMessage: false, compressionModel: 'test-model', ...config } as never);
+  const manager = await ContextManager.open({ path: join(dir, 'store'), strategy, membrane: membrane as never });
+  manager.setToolDefinitions([{ name: 'look', description: 'Looks something up.', inputSchema: { type: 'object', properties: {} } }] as never);
+  return manager;
+}
+
+const BUDGET = { maxTokens: 1_000_000, reserveForResponse: 0 };
+const selects = { hierarchical: { adaptiveResolution: false }, adaptive: { adaptiveResolution: true } } as const;
+
+for (const [select, config] of Object.entries(selects)) {
+  describe(`a tool result sent far from its call, ${select} select`, () => {
+    for (const between of [false, true]) {
+      it(`twelve results stored one per message each answer their call${between ? ', with a message between them' : ''}`, async () => {
+        const manager = await open({ headWindowTokens: 0, recentWindowTokens: 1_000_000, ...config });
+        try {
+          const ids = Array.from({ length: 12 }, (_, i) => `q${i}`);
+          manager.addMessage('User', [text('Look them up.')]);
+          manager.addMessage('Claude', ids.map((id) => call(id)));
+          ids.forEach((id, i) => {
+            if (between && i === 6) manager.addMessage('User', [text('Are you there?')]);
+            manager.addMessage('User', [result(id, `FOUND ${id}`)]);
+          });
+          manager.addMessage('Claude', [text('All done.')]);
+          const { messages } = await manager.compile(BUDGET);
+          for (const id of ids) assert.deepEqual(answers(messages, id, id), [`FOUND ${id}`]);
+          assert.deepEqual(resultsSent(messages), ids.map((id) => `FOUND ${id}`), 'each result once, and no stub');
+          assert.equal(JSON.stringify(messages).includes('Are you there?'), between);
+        } finally {
+          await manager.close();
+        }
+      });
+    }
+
+    for (const history of [0, 6, 10, 40]) {
+      for (const reused of [false, true]) {
+        if (reused && history === 0) continue;
+        it(`after a head-window reset, a pinned call in the head keeps its result past ${history} messages of history${reused ? ' whose calls had its id' : ''}`, async () => {
+          const manager = await open({ headWindowTokens: 4000, recentWindowTokens: 30_000, hierarchical: false, targetChunkTokens: 1500, ...config });
+          try {
+            for (let i = 0; i < history; i++) manager.addMessage(i % 2 ? 'Claude' : 'User', [text(words(`hist${i}`, 200))]);
+            if (reused) {
+              const old = manager.addMessage('Claude', [call('call_0', 'old')]);
+              manager.pinRange(old, manager.addMessage('User', [result('call_0', 'FOUND old')]));
+            }
+            await manager.resetHeadWindow('A new topic.');
+            manager.addMessage('User', [text(words('after', 20))]);
+            const asked = manager.addMessage('Claude', [text('calling'), call('call_0', 'new')]);
+            manager.pinRange(asked, asked);
+            manager.addMessage('User', [result('call_0', words('FOUND new', 6000))]);
+            for (let i = 0; i < 120; i++) manager.addMessage(i % 2 ? 'Claude' : 'User', [text(words(`event${i}`, 200))]);
+            // Once compressed, the hierarchical select folds the result, and the stub then stands for what a summary covers.
+            for (let i = 0; config.adaptiveResolution && i < 500 && !manager.isReady(); i++) await manager.tick();
+            const { messages } = await manager.compile(BUDGET);
+            assert.deepEqual(answers(messages, 'new', 'call_0', 1_000_000), [words('FOUND new', 6000)]);
+            if (reused) assert.deepEqual(answers(messages, 'old', 'call_0'), ['FOUND old']);
+            assert.ok(!JSON.stringify(messages).includes(STUB));
+          } finally {
+            await manager.close();
+          }
+        });
+      }
+      it(`after a head-window reset, the second of two results stored apart goes with the first, pinned in the head with their calls, past ${history} messages of history`, async () => {
+        const manager = await open({ headWindowTokens: 4000, recentWindowTokens: 30_000, hierarchical: false, targetChunkTokens: 1500, ...config });
+        try {
+          for (let i = 0; i < history; i++) manager.addMessage(i % 2 ? 'Claude' : 'User', [text(words(`hist${i}`, 200))]);
+          await manager.resetHeadWindow('A new topic.');
+          manager.addMessage('User', [text(words('after', 20))]);
+          const asked = manager.addMessage('Claude', [call('q1'), call('q2')]);
+          manager.pinRange(asked, manager.addMessage('User', [result('q1', 'FOUND q1')]));
+          manager.addMessage('User', [result('q2', words('FOUND q2', 6000))]);
+          for (let i = 0; i < 20; i++) manager.addMessage(i % 2 ? 'Claude' : 'User', [text(words(`event${i}`, 200))]);
+          const { messages } = await manager.compile(BUDGET);
+          assert.deepEqual(resultsSent(messages), ['FOUND q1', words('FOUND q2', 6000)]);
+          assert.deepEqual(answers(messages, 'q2', 'q2', 1_000_000), [words('FOUND q2', 6000)]);
+        } finally {
+          await manager.close();
+        }
+      });
+    }
+  });
+}
+
+describe('which call a far result answers', () => {
+  const asides = (n: number): ContextEntry[] => Array.from({ length: n }, (_, k) => ({ index: 0, participant: k % 2 ? 'Claude' : 'User', content: [text(`aside ${k}`)] }));
+  const entry = (participant: string, ...content: ContentBlock[]): ContextEntry => ({ index: 0, participant, content });
+  const repair = (entries: ContextEntry[]): ContextEntry[] => {
+    (new AutobiographicalStrategy({}) as unknown as { enforceToolPairing: (e: ContextEntry[]) => void }).enforceToolPairing(entries);
+    return entries;
+  };
+
+  it('a reused id: an unanswered call takes no result past the next call with its id', () => {
+    const entries = repair([entry('Claude', call('x', 'first')), ...asides(10), entry('Claude', call('x', 'again')), ...asides(10), entry('User', result('x', 'FOUND again'))]);
+    assert.ok(answers(entries, 'first', 'x')[0]!.startsWith(STUB));
+    assert.deepEqual(answers(entries, 'again', 'x'), ['FOUND again']);
+  });
+
+  for (const apart of [3, 20]) {
+    it(`a reused id: a pinned call doesn't take a pinned result whose own call is folded, sent ${apart} messages or more later`, async () => {
+      const manager = await open({ headWindowTokens: 0, recentWindowTokens: 2000, hierarchical: false, targetChunkTokens: 1500, adaptiveResolution: true });
+      try {
+        const say = (n: number, label: string): void => { for (let i = 0; i < n; i++) manager.addMessage(i % 2 ? 'Claude' : 'User', [text(words(`${label}${i}`, 200))]); };
+        say(20, 'before');
+        const first = manager.addMessage('Claude', [call('x', 'first')]);
+        manager.addMessage('User', [result('x', `FOUND first ${words('', 100)}`)]);
+        say(apart, 'between');
+        manager.addMessage('Claude', [call('x', 'again')]);
+        const second = manager.addMessage('User', [result('x', 'FOUND again')]);
+        say(40, 'later');
+        // As pins made before a new pin covered both halves of a pair.
+        Object.defineProperty((manager as unknown as { strategy: object }).strategy, 'pinsWholeToolPairs', { value: false });
+        manager.pinRange(first, first);
+        manager.pinRange(second, second);
+        for (let i = 0; i < 500 && !manager.isReady(); i++) await manager.tick();
+        const { messages } = await manager.compile({ maxTokens: 9_000, reserveForResponse: 0 });
+        const calls = messages.flatMap((m) => m.content).filter((b) => b.type === 'tool_use');
+        assert.equal(calls.length, 1, 'premise: the second call is folded');
+        assert.ok(answers(messages, 'first', 'x')[0]!.startsWith(STUB), answers(messages, 'first', 'x')[0]);
+      } finally {
+        await manager.close();
+      }
+    });
+  }
+
+  it('a long context is read a fixed number of times, however many calls have no result', () => {
+    const readsPerEntry = (calls: number): number => {
+      let reads = 0;
+      const entries = Array.from({ length: calls }, (_, i) => [entry('Claude', call(`x${i}`)), entry('User', text('Never mind.'))]).flat().map((e) => {
+        let content = e.content;
+        return Object.defineProperty(e, 'content', { get: () => (reads++, content), set: (next) => { content = next; } });
+      });
+      repair(entries);
+      return reads / (2 * calls);
+    };
+    assert.equal(readsPerEntry(400), readsPerEntry(50));
+  });
+});

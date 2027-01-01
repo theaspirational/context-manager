@@ -2440,8 +2440,10 @@ function cycleParts(content: ContentBlock[]): ContentBlock[][] {
 }
 
 const TOP_LEVEL_IMAGES = Symbol('top-level images');
-/** How many sent messages after its call pairing repair still finds a result (`lookAheadEnd`), and so how far a new pin follows a pair. */
+/** How many messages a new pin over one half of a tool call and its result grows to cover the other half (`toolPairSpan`). */
 const PAIRING_REACH = 7;
+/** A tool result for the call `id` that `entry` holds, further down than its call (answersAhead). */
+type ResultAhead = { id: string; entry: ContextEntry };
 /** Which of its message's image groups a block's images belong to, for the
  *  verdicts postStripEstimates keeps: a tool result's are its call's, and a
  *  message's top-level images are one group. */
@@ -4455,8 +4457,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    * and the other halves of their calls and results in turn. Three things
    * keep that short:
    *  - a half more than PAIRING_REACH messages from its other half isn't
-   *    followed: with every message between them raw, pairing repair doesn't
-   *    reach that far;
+   *    followed, since the pin would keep every message between them raw;
    *  - the span grows by at most PAIRING_REACH messages at each end;
    *  - it doesn't grow over a message locked with `lockChunk`, whose lock a
    *    pin would override or, under kv-unified, contradict. Locks are read
@@ -18896,7 +18897,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       headEnd,
       recentStart: effectiveRecentStart,
     });
-    this.postProcessToolEntries(merged);
+    this.postProcessToolEntries(merged, messages);
     // Strip stale images BEFORE placing markers, so they describe the
     // post-strip context the agent actually receives. This selection budgets
     // by postStripEstimates, so the strip counts as they do (see
@@ -19872,10 +19873,9 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    * repair stubs `enforceToolPairing` generated, for a head that ends in a
    * tool_use whose result isn't next. Such an entry renders the same on every
    * compile while the head ends in that call and no genuine result for it is
-   * within `enforceToolPairing`'s look-ahead, so the band behind it stands as
-   * one right after the head would. Once a genuine result comes within
-   * reach, `enforceToolPairing` moves it into that place, so the entry after
-   * the head is no longer stubs alone. It is no recall pair either, so there
+   * sent after it, so the band behind it stands as one right after the head
+   * would. Once a genuine result is sent, `enforceToolPairing` moves it into
+   * that place, so the entry after the head is no longer stubs alone. It is no recall pair either, so there
    * is no band and the first slot falls back to the head. Only generated
    * stubs pass, by identity (`generatedToolResultStubs`), not an entry shaped
    * like one.
@@ -20609,7 +20609,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     }
     for (let i = Math.max(window.recentStart, window.headEnd); i < messages.length; i++) pushRaw(messages[i]!);
     const merged = this.mergeAdjacentBodyGroupRaw(entries, store, messages as StoredMessage[]);
-    this.postProcessToolEntries(merged);
+    this.postProcessToolEntries(merged, messages);
     // As selectAdaptive strips, whose emission this rebuilds.
     this.applyImageStripping(merged, store, { asEstimated: true });
     return merged;
@@ -22046,7 +22046,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
 
     this.assertFullCoverage(entries, messages, { headStart, headEnd, recentStart: effectiveRecentStart });
     this.assertMiddleCoverage();
-    this.postProcessToolEntries(entries);
+    this.postProcessToolEntries(entries, messages);
     this.keepStubsUnderRequestLimit(entries, budget, 'selection-items');
     // Strip stale images (this path places no cache markers). Its emission
     // priced every message at the store's full estimate of the form it sends,
@@ -24516,10 +24516,11 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    * entries as selected. What sending does to a raw message's tool blocks
    * (toolPruning) was already applied as each was emitted (cappedForSend),
    * since it's decided from the whole conversation, not from the selection.
+   * `messages` is the store's listing the entries were selected from.
    */
-  private postProcessToolEntries(entries: ContextEntry[]): void {
+  private postProcessToolEntries(entries: ContextEntry[], messages: readonly StoredMessage[]): void {
     this.trimOrphanedToolUse(entries);
-    this.enforceToolPairing(entries);
+    this.enforceToolPairing(entries, messages);
   }
 
   private keepStubsUnderRequestLimit(
@@ -24618,10 +24619,10 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    * Repair policy prefers preserving content over dropping:
    *
    *   - a tool_use whose result is missing from the next entry first triggers
-   *     a short look-ahead: if the genuine (displaced) result is a few entries
+   *     a look-ahead: if the genuine (displaced) result is anywhere further
    *     down it is MOVED up into position (see
-   *     {@link relocateOrDropMissingResults}); only when no real result exists
-   *     is a STUB tool_result emitted. Either way the result block is merged
+   *     {@link relocateOrDropMissingResults}); only when no real result is
+   *     there is a STUB tool_result emitted. Either way the result block is merged
    *     into the next entry when that entry already carries results for this
    *     cycle, or inserted as a new user entry;
    *   - a tool_result whose tool_use is not in the immediately-preceding
@@ -24638,8 +24639,10 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    * (cycleParts), and its parts fold back into the one entry, with any entry
    * the repair placed between two of them in its place; a part the repair
    * empties adds nothing. An entry a move leaves empty is dropped or gets a
-   * placeholder (dropMovedFrom). The look-ahead counts an entry's parts as
-   * one entry.
+   * placeholder (dropMovedFrom).
+   *
+   * `messages`, the store's listing, tells which call a result further down
+   * answers (answersAhead); without it, the entries' own order does.
    *
    * Runs as a structural pass over the rendered context in BOTH render
    * paths — `selectHierarchical` (downstream of `selectL1Summaries`, so
@@ -24647,7 +24650,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    * `selectAdaptive` (the path FKM defaults onto). It's a no-op on
    * already-valid output in which each call has one result.
    */
-  protected enforceToolPairing(entries: ContextEntry[]): void {
+  protected enforceToolPairing(entries: ContextEntry[], messages?: readonly StoredMessage[]): void {
     const originOf = new Map<ContextEntry, ContextEntry>();
     const parts = entries.flatMap((entry) => {
       const cut = cycleParts(entry.content);
@@ -24659,11 +24662,11 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       });
     });
     if (originOf.size === 0) {
-      this.repairToolPairing(entries);
+      this.repairToolPairing(entries, messages);
       this.dropMovedFrom(entries);
       return;
     }
-    this.repairToolPairing(parts, (entry) => originOf.get(entry) ?? entry);
+    this.repairToolPairing(parts, messages, (entry) => originOf.get(entry) ?? entry);
     const lastPart = new Map<ContextEntry, number>();
     parts.forEach((part, i) => {
       const origin = originOf.get(part);
@@ -24727,7 +24730,14 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     for (let i = 0; i < entries.length; i++) entries[i]!.index = i;
   }
 
-  private repairToolPairing(entries: ContextEntry[], unitOf: (entry: ContextEntry) => ContextEntry = (entry) => entry): void {
+  private repairToolPairing(
+    entries: ContextEntry[],
+    messages?: readonly StoredMessage[],
+    unitOf: (entry: ContextEntry) => ContextEntry = (entry) => entry,
+  ): void {
+    // One index for the whole pass, made at the first call that needs it.
+    let index: ReturnType<AutobiographicalStrategy['answersAhead']> | undefined;
+    const answersOf = (call: ContextEntry): readonly ResultAhead[] => (index ??= this.answersAhead(entries, messages)).get(call) ?? [];
     let prevUseIds = new Set<string>();
     let prevRunIds = new Set<string>();
     const stubbed = new Set<string>();
@@ -24762,13 +24772,14 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         }
         const missing = [...prevUseIds].filter(id => !answered.has(id));
         // Look-ahead relocation: the genuine result for a "missing" id is
-        // often sitting a few entries down, displaced by an interleaved
-        // recall pair / pin (it will otherwise be dropped as an orphan by
-        // Rule A when we reach it). Move the real block up into position and
+        // often sitting further down, displaced by an interleaved recall
+        // pair, pin or old history (it will otherwise be dropped as an orphan
+        // by Rule A when we reach it). Move the real block up into position and
         // only stub the ids for which no real result exists — so tool output
         // is preserved, not silently replaced by a placeholder.
-        const results = missing.length > 0 ? this.relocateOrDropMissingResults(entries, i, missing, unitOf, stubbed) : [];
-        const further = this.gatherRunResults(entries, i, [...prevRunIds].filter((id) => !entry.content.some((b) => b.type === 'tool_use' && b.id === id)), unitOf);
+        const results = missing.length > 0 ? this.relocateOrDropMissingResults(answersOf(entries[i - 1]!), missing, stubbed) : [];
+        const runIds = [...prevRunIds].filter((id) => !entry.content.some((b) => b.type === 'tool_use' && b.id === id));
+        const further = runIds.length > 0 ? this.gatherRunResults(answersOf(entries[i - 1]!), entry, runIds) : [];
         if (results.length > 0 || further.length > 0) {
           if (answered.size > 0) {
             // This entry already carries results for the cycle — prepend the
@@ -24880,77 +24891,81 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    * For each `missing` tool_use id (a use in the preceding entry with no
    * adjacent result), return the result block to place next to it:
    *
-   *   - if the genuine result exists within a short look-ahead window after
-   *     `afterIndex`, MOVE it up into position (removing it from its source
-   *     entry; dropMovedFrom finishes one that leaves empty) so the real tool
-   *     output survives the repair;
+   *   - if the genuine result is among `ahead`, the results further down
+   *     that answer the preceding entry's calls (answersAhead), MOVE it up
+   *     into position (removing it from its source entry; dropMovedFrom
+   *     finishes one that leaves empty) so the real tool output survives the
+   *     repair;
    *   - otherwise emit a stub.
    *
-   * The genuine result is the first one in the window that answers the call
-   * (resultsAnswering). A later call can reuse an id: a provider that leaves
-   * a streamed call's id out can get the same id in every response.
+   * The genuine result is the first one that answers the call.
    */
-  private relocateOrDropMissingResults(
-    entries: ContextEntry[],
-    afterIndex: number,
-    missing: string[],
-    unitOf: (entry: ContextEntry) => ContextEntry,
-    stubbed: Set<string>,
-  ): ContentBlock[] {
-    const end = this.lookAheadEnd(entries, afterIndex, unitOf);
+  private relocateOrDropMissingResults(ahead: readonly ResultAhead[], missing: string[], stubbed: Set<string>): ContentBlock[] {
     return missing.map(id => {
-      const [first] = this.resultsAnswering(entries, afterIndex - 1, afterIndex, end, [id]);
-      if (first) return this.moveResult(first.entry, first.entry.content.indexOf(first.block), unitOf);
+      for (const result of ahead) {
+        const moved = result.id === id ? this.moveResult(result) : undefined;
+        if (moved) return moved;
+      }
       stubbed.add(id);
       return this.createToolResultStub(id);
     });
   }
 
   /**
-   * The results in `entries[from, end)` that answer the last call with one of
-   * `ids` in `entries[callsAt]`, in send order, by the one pairing rule
-   * (answeredCallIndexes) over `entries[callsAt, end)`. Read again after each
-   * move, since a move can rewrite its entry's blocks (raw-forms.ts).
+   * For each entry with calls, the results in later entries that answer them,
+   * by the one pairing rule (answeredCallIndexes). Made once per repair, so
+   * that a long context isn't read again for each call without its result.
+   *
+   * With `messages` the rule reads the conversation as stored, with the calls
+   * and results that aren't sent. A later call can reuse an id: a provider
+   * that leaves a streamed call's id out can get the same id in every
+   * response. Read in send order, a result whose own call is folded would
+   * then answer an earlier turn's call, and after a head-window reset the
+   * head's call would lose its result to the history sent between them.
+   * Without `messages`, or where a block's message isn't among them, the rule
+   * reads the entries in send order.
    */
-  private resultsAnswering(
-    entries: ContextEntry[],
-    callsAt: number,
-    from: number,
-    end: number,
-    ids: readonly string[],
-  ): Array<{ entry: ContextEntry; block: ContentBlock }> {
-    const blocks: ContentBlock[] = [];
-    const owners: number[] = [];
-    for (let j = callsAt; j < end; j++) {
-      for (const block of entries[j]!.content) {
-        blocks.push(block);
-        owners.push(j);
+  private answersAhead(entries: readonly ContextEntry[], messages?: readonly StoredMessage[]): Map<ContextEntry, ResultAhead[]> {
+    type Placed = { block: ContentBlock; at?: number };
+    const sent: Placed[] = [];
+    const sentOf = new Map<MessageId | undefined, Placed[]>();
+    entries.forEach((entry, at) => {
+      for (const block of entry.content) {
+        if (block.type !== 'tool_use' && block.type !== 'tool_result') continue;
+        const placed = { block, at };
+        sent.push(placed);
+        const on = this._storedOn.get(block) ?? entry.sourceMessageId;
+        const others = sentOf.get(on);
+        if (others) others.push(placed);
+        else sentOf.set(on, [placed]);
       }
-    }
-    const calls = new Set<number>();
-    for (const id of ids) {
-      for (let k = entries[callsAt]!.content.length - 1; k >= 0; k--) {
-        const block = blocks[k]!;
-        if (block.type === 'tool_use' && block.id === id) {
-          calls.add(k);
-          break;
+    });
+    let order = sent;
+    if (messages) {
+      const stored: Placed[] = [];
+      let found = 0;
+      const { blocks, where } = toolBlocksIn(messages);
+      blocks.forEach((block, k) => {
+        const own = sentOf.get(messages[where[k]!.message]!.id);
+        if (!own) stored.push({ block });
+        else if (k === 0 || where[k - 1]!.message !== where[k]!.message) {
+          stored.push(...own);
+          found += own.length;
         }
-      }
+      });
+      if (found === sent.length) order = stored;
     }
-    return answeredCallIndexes(blocks).flatMap((call, k) =>
-      call !== undefined && calls.has(call) && owners[k]! >= from ? [{ entry: entries[owners[k]!]!, block: blocks[k]! }] : []);
-  }
-
-  private lookAheadEnd(entries: ContextEntry[], afterIndex: number, unitOf: (entry: ContextEntry) => ContextEntry): number {
-    const LOOKAHEAD = PAIRING_REACH - 1;
-    let end = afterIndex + 1;
-    for (let units = 0, unit = unitOf(entries[afterIndex]!); end < entries.length; end++) {
-      const next = unitOf(entries[end]!);
-      if (next === unit) continue;
-      if (++units > LOOKAHEAD) break;
-      unit = next;
-    }
-    return end;
+    const answers = new Map<ContextEntry, ResultAhead[]>();
+    answeredCallIndexes(order.map(({ block }) => block)).forEach((call, k) => {
+      const from = order[k]!.at;
+      const to = call === undefined ? undefined : order[call]!.at;
+      if (from === undefined || to === undefined || from <= to) return;
+      const result = { id: (order[k]!.block as { toolUseId: string }).toolUseId, entry: entries[from]! };
+      const others = answers.get(entries[to]!);
+      if (others) others.push(result);
+      else answers.set(entries[to]!, [result]);
+    });
+    return answers;
   }
 
   /** releaseEditedRawForms, with each copy it makes noted as stored on the
@@ -24964,8 +24979,13 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     return released;
   }
 
-  private moveResult(src: ContextEntry, bi: number, unitOf: (entry: ContextEntry) => ContextEntry): ContentBlock {
+  /** Take a result out of its entry, for its call's. Undefined where the entry no longer holds it. */
+  private moveResult({ id, entry: src }: ResultAhead): ContentBlock | undefined {
     const source = src.content;
+    // By id: a move can rewrite the blocks it leaves (raw-forms.ts), and an
+    // entry's results with one id answer one call (cycleParts).
+    const bi = source.findIndex((b) => b.type === 'tool_result' && b.toolUseId === id);
+    if (bi < 0) return undefined;
     const real = source[bi]!;
     const rest = source.filter((_, k) => k !== bi);
     // A raw replay form shared with the results left behind (one
@@ -24985,15 +25005,12 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     return moved;
   }
 
-  private gatherRunResults(entries: ContextEntry[], afterIndex: number, ids: string[], unitOf: (entry: ContextEntry) => ContextEntry): ContentBlock[] {
-    if (ids.length === 0) return [];
-    const end = this.lookAheadEnd(entries, afterIndex, unitOf);
-    const gathered: ContentBlock[] = [];
-    for (;;) {
-      const [next] = this.resultsAnswering(entries, afterIndex - 1, afterIndex + 1, end, ids);
-      if (!next) return gathered;
-      gathered.push(this.moveResult(next.entry, next.entry.content.indexOf(next.block), unitOf));
-    }
+  /** Every further result for `ids` among `ahead`, moved out of its entry, but for those already in place in `next`. */
+  private gatherRunResults(ahead: readonly ResultAhead[], next: ContextEntry, ids: readonly string[]): ContentBlock[] {
+    return ahead.flatMap((result) => {
+      const moved = result.entry !== next && ids.includes(result.id) ? this.moveResult(result) : undefined;
+      return moved ? [moved] : [];
+    });
   }
 
   /**
@@ -25004,9 +25021,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    *    its message's id and its place in that message's content, with the
    *    marker its content becomes. The count is of calls. A result answers
    *    the nearest call with its id before it, in its own message or an
-   *    earlier one (answeredToolCalls), the call pairing repair's look-ahead
-   *    pairs it with where it reaches: a result beyond its reach still
-   *    answers its call and keeps the slot, as a folded one does. A result
+   *    earlier one (answeredToolCalls), the call pairing repair moves it
+   *    to; a folded one still answers its call and keeps the slot. A result
    *    whose call a result has already answered goes with that call, as a
    *    further result, and takes no slot. A result with no call before it
    *    with its id answers none and is left as it is: pairing repair drops

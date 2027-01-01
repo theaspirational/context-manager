@@ -242,14 +242,14 @@ describe('tool pruning, priced as sent', () => {
 
   it('counts a result whose call is on the first shard of a sharded message', async () => {
     // Ingress chunking puts a message's non-text blocks on its first shard,
-    // so the call and its result aren't adjacent in the store: more shards
-    // come between them than pairing repair looks ahead over. The count
-    // follows calls, not adjacency, and the head and recent windows join a
-    // body's shards, so the result answers its call and takes a slot.
+    // so the call and its result aren't adjacent in the store: several
+    // shards come between them. The count follows calls, not adjacency, and
+    // the head and recent windows join a body's shards, so the result answers
+    // its call and takes a slot.
     const { cm } = await open({ adaptiveResolution: true, targetChunkTokens: 100, toolResultMaxLastN: 1 });
     cm.addMessage('u', text('look these up'));
     cm.addMessage('a', [{ type: 'text', text: `thinking aloud ${PROSE}` }, call('call-1')]);
-    assert.ok(cm.getAllMessages().filter((m) => m.bodyGroupId).length > 7, 'more shards than pairing repair looks ahead over');
+    assert.ok(cm.getAllMessages().filter((m) => m.bodyGroupId).length > 7, 'several shards come between the call and its result');
     cm.addMessage('u', [result('call-1', 'short one')]);
     cm.addMessage('a', [call('call-2')]);
     cm.addMessage('u', [result('call-2', 'short two')]);
@@ -278,11 +278,10 @@ describe('tool pruning, priced as sent', () => {
     cm.close();
   });
 
-  it('replaces a result far from its call where the render brings it back beside its call', async () => {
-    // Eight messages come between the first call and its result, more than
-    // pairing repair looks ahead over, so the repair drops the result while
-    // they render raw. Folded into a recall pair, they no longer keep the
-    // result from its call, and the repair moves it up beside the call.
+  it('replaces a result far from its call, moved up beside it, with the messages between them raw or folded', async () => {
+    // Eight messages come between the first call and its result, which
+    // pairing repair moves up beside the call, past the messages or past the
+    // recall pair they fold into.
     const { cm, strategy } = await open({
       adaptiveResolution: false, toolResultMaxLastN: 1, recentWindowTokens: 200, targetChunkTokens: 1_000_000,
     });
@@ -294,11 +293,11 @@ describe('tool pruning, priced as sent', () => {
     lookups(cm, 1, 2);
     for (let k = 0; k < 4; k++) cm.addMessage(k % 2 ? 'a' : 'u', text(`chat ${k}`));
     const before = await cm.compile(BUDGET);
-    assert.equal(resultOf(before, 'call-1')?.startsWith('1 lorem'), false, 'with the gap raw, the result is not sent whole');
+    assert.equal(resultOf(before, 'call-1'), MARKER, 'with the gap raw, the result is sent as its marker');
     strategy.seed({ id: 'L1-0', level: 1, content: 'meanwhile', tokens: 4, sourceLevel: 0,
       sourceIds: gap, sourceRange: { first: gap[0]!, last: gap.at(-1)! } });
     const after = await cm.compile(BUDGET);
-    assert.equal(resultOf(after, 'call-1'), MARKER, 'beside its call, the result is sent as its marker');
+    assert.equal(resultOf(after, 'call-1'), MARKER, 'with the gap folded too');
     cm.close();
   });
 

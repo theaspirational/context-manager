@@ -40,12 +40,9 @@ export function askedPart({ inputMessages }: CompressionCallRecord): unknown[] |
 
 const callText = ({ name, input }: Pick<Block, 'name' | 'input'>): string => JSON.stringify([name, input]);
 
-// STUB_TOOL_RESULT_TEXT in src/strategies/autobiographical.ts.
-const STUB = "[this call's result isn't shown in this context";
-
 export interface Reading {
   text: string; words: ReadonlySet<string>; called: ReadonlyMap<string, string>; answered: ReadonlyMap<string, string>;
-  memories: ReadonlySet<number>; twice: readonly number[]; stubbed: ReadonlySet<string>;
+  memories: ReadonlySet<number>; twice: readonly number[];
 }
 
 export function read(messages: readonly unknown[]): Reading {
@@ -63,10 +60,9 @@ export function read(messages: readonly unknown[]): Reading {
     open = new Set(blocks.flatMap((b) => (b.type === 'tool_use' ? [b.id!] : [])));
   }
   const text = texts.join('\n');
-  const stubbed = new Set([...answered].flatMap(([id, content]) => (content.startsWith(STUB) ? [id] : [])));
   const recalled = [...text.matchAll(MEMORY)].map((m) => Number(m[1]));
   const memories = new Set(recalled);
-  return { text, words: new Set(text.split(/\s+/)), called, answered, stubbed, memories, twice: recalled.filter((n, i) => recalled.indexOf(n) !== i) };
+  return { text, words: new Set(text.split(/\s+/)), called, answered, memories, twice: recalled.filter((n, i) => recalled.indexOf(n) !== i) };
 }
 
 export interface Part { key: string; type: 'text' | 'call' | 'result'; id: string; text: string }

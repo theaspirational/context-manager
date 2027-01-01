@@ -69,12 +69,6 @@ export const KNOWN_FAILURES: readonly KnownFailure[] = [
     shownBy: inStore('autobiographical/hierarchical', [say(38), apart(3, 27, 10), together(4, 74, 3)], { head: 150 }),
   },
   {
-    issue: '#319', kind: 'a result sent far from its call is replaced by a stub', modes: FOLDING,
-    shownBy: inStore('autobiographical/oldest-first', [
-      together(4, 20, 300), apart(3, 80, 11), reopen(300), newTopic, apart(4, 80, 13), say(66), apart(2, 27, 0),
-    ], { budget: 1_500 }),
-  },
-  {
     issue: '#457', kind: 'a compile is refused because its recent window starts among the results of a call', modes: FOLDING,
     shownBy: inStore('autobiographical/hierarchical', [apart(3, 88, 3)]),
   },

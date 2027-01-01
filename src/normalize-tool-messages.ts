@@ -81,8 +81,7 @@ export function splitMixedToolMessages<T extends { participant: string; content:
  *
  * Returns, for each block, the index of the call it answers, or undefined for
  * a call, a result that answers none, and any other block. The count of
- * answered calls, this module's strip and pairing repair's look-ahead all
- * pair by it.
+ * answered calls, this module's strip and pairing repair all pair by it.
  */
 export function answeredCallIndexes(blocks: readonly ContentBlock[]): Array<number | undefined> {
   const latest = new Map<string, number>();

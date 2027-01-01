@@ -243,7 +243,7 @@ describe('a pin on one half of a tool call and its result covers both', () => {
     });
   });
 
-  it('follows a result up to 7 messages from its call, as far as one range over both sends it, and logs one further away', async (t) => {
+  it('follows a result up to 7 messages from its call, and logs one further away, which one range over both still sends', async (t) => {
     const logged = warnings(t);
     for (const distance of [7, 8]) {
       for (const half of ['call', 'result']) {
@@ -253,11 +253,11 @@ describe('a pin on one half of a tool call and its result covers both', () => {
           f.pin(at);
           assert.deepEqual(f.spans(), distance === 7 ? [[1, 8]] : [[at, at]], `${half}, ${distance}`);
           assert.equal(logged.splice(0).filter((l) => HALF.test(l)).length, distance === 7 ? 0 : 1, `${half}, ${distance}`);
-          // One range over both, pinned by hand, doesn't send the result at 8 either.
+          // One range over both, pinned by hand, sends the result at 8 too.
           f.cm.unpin(f.cm.listPins()[0]!.id);
           f.pin(1, 1 + distance);
           await f.later();
-          assert.deepEqual(await f.answered(), { a: distance === 7 }, `both, ${distance}`);
+          assert.deepEqual(await f.answered(), { a: true }, `both, ${distance}`);
           logged.length = 0;
         });
       }
