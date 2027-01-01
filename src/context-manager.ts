@@ -892,9 +892,11 @@ export class ContextManager {
     // the caller didn't supply a namespace.
     const strategyNamespace = config.namespace ?? 'default';
     registerBindingState(store, strategyNamespace);
+    const plansFromFacts = config.strategy?.plansFromFacts;
     const messageStore = new MessageStore(store, {
       estimator: config.tokenEstimator,
       namespace: messageNamespace,
+      plansFromFacts,
     });
     const contextLog = new ContextLog(store, {
       estimator: config.tokenEstimator,
@@ -930,6 +932,7 @@ export class ContextManager {
       return [new MessageStore(store, {
         estimator: config.tokenEstimator,
         namespace: aux.namespace,
+        plansFromFacts,
       })];
     });
 
@@ -1830,6 +1833,14 @@ export class ContextManager {
    */
   getMessage(messageId: MessageId): StoredMessage | null {
     return this.messageStore.get(messageId);
+  }
+
+  /**
+   * Whether getMessage would find a message. While the slot's listing is
+   * current this reads nothing from the store.
+   */
+  hasMessage(messageId: MessageId): boolean {
+    return this.messageStore.sequenceOf(messageId) !== undefined;
   }
 
   /**
@@ -2990,12 +3001,12 @@ export class ContextManager {
       const view = source.view(branch);
 
       const coldStore = (namespace: string | undefined) =>
-        new MessageStore(view, { estimator: this.slots.tokenEstimator, namespace });
+        new MessageStore(view, { estimator: this.slots.tokenEstimator, namespace, plansFromFacts: options.strategy?.plansFromFacts });
       const messageStore = atHead
-        ? this.messageStore.deriveOnto(view)
+        ? this.messageStore.deriveOnto(view, options.strategy?.plansFromFacts ?? false)
         : coldStore(this.slots.messageNamespace);
       const auxiliaryStores = this.auxiliaryStores.map((aux, i) =>
-        atHead ? aux.deriveOnto(view) : coldStore(this.slots.auxiliaryNamespaces[i]),
+        atHead ? aux.deriveOnto(view, options.strategy?.plansFromFacts ?? false) : coldStore(this.slots.auxiliaryNamespaces[i]),
       );
       // ---- End of the synchronous section. ----
 
@@ -3823,6 +3834,7 @@ export class ContextManager {
     this.requireOpen('setStrategy');
     if (strategy !== this.strategy) this.detachStrategy(this.strategy);
     this.strategy = strategy;
+    for (const store of [this.messageStore, ...this.auxiliaryStores]) store.planFromFacts(strategy.plansFromFacts);
     await this.initializeStrategy();
   }
 

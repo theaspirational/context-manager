@@ -131,7 +131,7 @@ interface Resolved {
 
 /** The window as the next compile would send it, priced. */
 interface PricedWindow {
-  messages: StoredMessage[];
+  messages: readonly StoredMessage[];
   /** Position of the first message at or after the anchor. */
   start: number;
   /** Tokens by message position, for the messages the window sends. */
@@ -412,8 +412,7 @@ export class CompactingStrategy extends WindowedPassthroughStrategy {
     const entries = super.select(
       store, log, { ...budget, maxTokens: budget.maxTokens - (pair?.tokens ?? 0) }, opts,
     );
-    const messages = store.getAll();
-    const start = this.windowStart(messages);
+    const { messages, start } = this.windowView(store);
     if (!dry && this.anchorKey() !== before) {
       // Step 7 at the hard limit: the windowed strategy jumped the anchor.
       this.recordDropped(store, messages, start, entries);
@@ -464,7 +463,7 @@ export class CompactingStrategy extends WindowedPassthroughStrategy {
 
   /** The window from the anchor, shaped and priced as a compile would send it, plus the summary pair. */
   private priceWindow(store: MessageStoreView, log: ContextLogView): PricedWindow {
-    const messages = store.getAll();
+    const { messages, start } = this.windowView(store);
     const entries = super.select(store, log, HUGE_BUDGET, { dryRun: true });
     const price = new Map<number, number>();
     let total = this.summaryPair(store)?.tokens ?? 0;
@@ -474,7 +473,7 @@ export class CompactingStrategy extends WindowedPassthroughStrategy {
       price.set(entry.index, tokens);
       total += tokens;
     }
-    return { messages, start: this.windowStart(messages), price, total };
+    return { messages, start, price, total };
   }
 
   private estimate(store: MessageStoreView, content: ContentBlock[]): number {
