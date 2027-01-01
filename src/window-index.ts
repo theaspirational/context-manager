@@ -69,10 +69,10 @@
  * Each write to the index is one record, at one sequence: the write-down,
  * the rows one presentRows call presents, and the tombstones of one call,
  * appended in one by chronicle's appendManyToStateJsonWithIdentity (the
- * identity-stamped batched append, chronicle 0.6.0 on, which this package's
- * range requires: a store handle without it is refused when the index is
- * made, at the manager's open, derive or reopenDerived, before any record
- * changes, in either mode). The store keeps or loses such a record whole:
+ * identity-stamped batched append, which this package requires: a store
+ * handle without it is refused when the index is made, at the manager's
+ * open, derive or reopenDerived, before any record changes, in either
+ * mode). The store keeps or loses such a record whole:
  * a write the store refuses writes nothing, and after any throw the index
  * is read again from the store, so its reading is what the store holds,
  * whatever the failure left. Where that read throws too, whether the write
@@ -405,22 +405,19 @@ function foreignness(state: IndexState): string | null {
  * names it, or the error thrown on: a value that isn't JSON, where the
  * store reads the value's bytes and they don't parse, or records the store
  * can't read back as one value, where reading the bytes fails with
- * chronicle's deserialization error (`Deserialization error: …`, matched by
- * its prefix, as state-registration.ts matches a duplicate registration:
- * chronicle 0.6.0 gives it no distinct code, so the message, which 0.7.0
- * keeps, is matched, where reading `code` would miss it on 0.6.0), as an
- * item appended to a snapshot's value leaves. Both are what the state
- * holds, read after read. Any other failure, a store that can't be read
- * now, throws `error`, and so do bytes that parse: the read failed some
- * other way.
+ * chronicle's error of code `Deserialization`, as an item appended to a
+ * snapshot's value leaves. Both are what the state holds, read after read.
+ * Any other failure, a store that can't be read now, throws `error`, and so
+ * do bytes that parse: the read failed some other way.
  */
 function unreadableValue(store: JsStore, stateId: string, error: unknown): string {
   let raw: Buffer | null;
   try {
     raw = store.getState(stateId);
   } catch (rawError) {
-    const message = describeThrown(rawError);
-    if (message.startsWith('Deserialization error: ')) return `records the store can't read back as one value (${message})`;
+    if ((rawError as { code?: unknown } | null)?.code === 'Deserialization') {
+      return `records the store can't read back as one value (${describeThrown(rawError)})`;
+    }
     throw error;
   }
   if (raw === null) throw error;
@@ -1529,8 +1526,8 @@ export class WindowIndex {
 
 /**
  * Refuses a store handle without chronicle's appendManyToStateJsonWithIdentity,
- * the identity-stamped batched append (chronicle 0.6.0 on), with which the
- * index writes several items as one record. Such a handle comes from a
+ * the identity-stamped batched append, with which the index writes several
+ * items as one record. Such a handle comes from a
  * chronicle older than this package's range admits, or a copy of one a host
  * installed beside it. The index has no one-record-per-item path, which
  * would let a write stop partway: a write of several items there throws,
@@ -1540,9 +1537,9 @@ export class WindowIndex {
 export function requireBatchedIdentityAppend(store: JsStore): void {
   if (typeof (store as { appendManyToStateJsonWithIdentity?: unknown }).appendManyToStateJsonWithIdentity === 'function') return;
   throw new Error(
-    'ContextManager: the store handle has no appendManyToStateJsonWithIdentity, the identity-stamped batched append of ' +
-      '@animalabs/chronicle 0.6.0, with which the window index writes several rows as one record; ' +
-      "install a release of @animalabs/chronicle that context-manager's range admits (0.6.0 or newer within it), and open the store with it",
+    'ContextManager: the store handle has no appendManyToStateJsonWithIdentity, the identity-stamped batched append ' +
+      'with which the window index writes several rows as one record; ' +
+      "install a release of @animalabs/chronicle that context-manager's range admits (0.8.0 or newer within it), and open the store with it",
   );
 }
 

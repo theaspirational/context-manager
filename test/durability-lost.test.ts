@@ -5,9 +5,8 @@
  * leaves the outermost call, so nothing it runs can change the call's outcome.
  *
  * The failed fsync is simulated: a store handle throws what chronicle throws.
- * From 0.8 every write but a blob's tries the lost fsync again, and is refused
- * while that fails; on 0.6 and 0.7 only syncs and checkpoints throw, until the
- * store is reopened.
+ * Every write but a blob's tries the lost fsync again, and is refused while
+ * that fails. failed-fsync.test.ts makes a real fsync fail.
  */
 
 import { describe, it, beforeEach, afterEach, mock } from 'node:test';
@@ -24,9 +23,8 @@ import type { CompileProvenance, ContextStrategy } from '../src/index.js';
 const text = (t: string) => [{ type: 'text' as const, text: t }];
 const coded = (message: string, code?: string): Error => Object.assign(new Error(message), code === undefined ? {} : { code });
 
-const RETRIES = 'Durability lost: fsync of the record log failed (EIO); records written since the last good fsync may not have reached the disk';
-const STANDS = 'Durability lost: fsync of the record log failed (EIO); records written before it may not have reached the disk, and the store publishes no checkpoint until it is reopened';
-const lost = () => coded(RETRIES, 'DurabilityLost');
+const LOST = 'Durability lost: fsync of the record log failed (EIO); records written since the last good fsync may not have reached the disk';
+const lost = () => coded(LOST, 'DurabilityLost');
 
 const SYNCS = ['sync', 'registerState', 'updateStateStrategy', 'createBranchAt', 'switchBranch', 'registerStateFieldIndex'];
 const WRITES = [...SYNCS, 'appendJson', 'appendToStateJson', 'appendToStateJsonWithIdentity', 'appendManyToStateJsonWithIdentity', 'editStateItem', 'redactStateItems', 'setStateJson'];
@@ -117,19 +115,18 @@ describe('lost durability', () => {
       retractAbsentRows: () => second.retractAbsentRows(),
       acceptRound: () => cm.acceptRound({ provenance }),
     };
-    // Chronicle's message with a code of its own, its prefix without its
-    // text, and an error already named are passed as they are.
+    // Chronicle's message with another code or none, and an error already
+    // named, are passed as they are.
     for (const other of [
-      coded('disk full'), coded(RETRIES, 'ProviderError'), coded('Durability lost: another service'), { message: [RETRIES] }, NaN,
-      new DurabilityLostError(lost()),
+      coded('disk full'), coded(LOST, 'ProviderError'), coded(LOST), NaN, new DurabilityLostError(lost()),
     ]) {
       outage(other);
       for (const [name, call] of Object.entries(calls)) assert.ok(Object.is(thrownBy(call), other), name);
     }
     assert.equal(lines.length, 0);
 
-    // By its code from 0.7, by its message on 0.6.
-    for (const loss of [coded('fsync failed', 'DurabilityLost'), coded(STANDS, 'GenericFailure'), coded(RETRIES)]) {
+    // By its code, whatever its message.
+    for (const loss of [lost(), coded('fsync failed', 'DurabilityLost')]) {
       outage(loss);
       for (const [name, call] of Object.entries(calls)) {
         now += 5 * MINUTE;
@@ -137,7 +134,7 @@ describe('lost durability', () => {
         const named = loses(call, name);
         assert.deepEqual([named.cause, named.message, named.code], [loss, loss.message, 'DurabilityLost'], name);
         assert.equal(lines.length, 1, name);
-        assert.match(lines[0]!, /^\[context-manager\] .*0\.8 or later each sync, .* tries the fsync again.*0\.6 and 0\.7 only reopening .* ns=agents\/(a|second)$/, name);
+        assert.match(lines[0]!, /^\[context-manager\] .* ns=agents\/(a|second)$/, name);
         assert.ok(lines[0]!.includes(loss.message), name);
       }
     }
@@ -225,7 +222,7 @@ describe('lost durability', () => {
       lines = [];
       loses(() => cm.sync());
       assert.equal(lines.length, 1);
-      assert.ok(lines[0]!.endsWith(`resumes them. ns=${label}`), lines[0]);
+      assert.ok(lines[0]!.endsWith(`${LOST} ns=${label}`), lines[0]);
       assert.doesNotMatch(lines[0]!, /[\p{Cc}\u2028\u2029]/u);
     }
   });

@@ -53,7 +53,7 @@ import {
   isExternalMemoryStrategy,
 } from './types/index.js';
 import type { DerivationManifestOptions, ExternalMemoryProvenance, ExternalMemoryStrategy, MemoryWorkItem, MemoryWorkTarget, SummaryTextEdit } from './types/index.js';
-import { isStateExistsFor } from './state-registration.js';
+import { isStateExists } from './state-registration.js';
 import { NoFoldPlanToPreviewError } from './types/strategy.js';
 import type { RenderStats } from './types/index.js';
 import { overRequestLimit, refuseUnreadableRequestLimit, requestOverheadContent } from './request-limit.js';
@@ -838,8 +838,8 @@ export class ContextManager {
     ownsStore: boolean,
     config: ContextManagerConfig,
   ): Promise<ContextManager> {
-    // The index refuses a store without the batched append (chronicle 0.6.0
-    // on). Asked first, so a refused open registers no state (#350 review, 16).
+    // The index refuses a store without the batched append. Asked first, so a
+    // refused open registers no state (#350 review, 16).
     requireBatchedIdentityAppend(store);
     // Namespace for messages: only when `isolate` is true
     if (config.isolate && !config.namespace) {
@@ -854,11 +854,11 @@ export class ContextManager {
       : console;
 
     // Register states if needed. A slot that already exists is kept; any
-    // other registration failure propagates (see isStateExistsFor).
+    // other registration failure propagates (see isStateExists).
     try {
       MessageStore.register(store, messageNamespace);
     } catch (error) {
-      if (!isStateExistsFor(error, messageSlot)) throw error;
+      if (!isStateExists(error)) throw error;
       // State already registered. Registrations persist in the store, so
       // on existing stores the snapshot cadence stays pinned to whatever
       // the FIRST registration said — retune it to the current constants
@@ -891,7 +891,7 @@ export class ContextManager {
     try {
       ContextLog.register(store, config.namespace);
     } catch (error) {
-      if (!isStateExistsFor(error, ContextLog.stateIdFor(config.namespace))) throw error;
+      if (!isStateExists(error)) throw error;
     }
 
     // Namespace passed to strategies. Falls back to a stable per-store value
@@ -934,7 +934,7 @@ export class ContextManager {
       try {
         MessageStore.register(store, aux.namespace);
       } catch (error) {
-        if (!isStateExistsFor(error, slotId)) throw error;
+        if (!isStateExists(error)) throw error;
       }
       return [new MessageStore(store, {
         estimator: config.tokenEstimator,
@@ -2021,17 +2021,16 @@ export class ContextManager {
    * the window holds every shard before it (below).
    *
    * A call's rows go in as one record, at one sequence (chronicle's
-   * appendManyToStateJsonWithIdentity, the identity-stamped batched append
-   * of chronicle 0.6.0, which this package requires): the store keeps or
-   * loses the call whole, and a call the store refuses has presented
-   * nothing (after any throw the window is read again from the store). A
-   * store handle without the batched append is refused when the manager is
-   * made over it (open, derive, reopenDerived), before any record changes,
-   * so no call meets one. The call is then
-   * one presentation point: branchAt of any row it presented cuts after all
-   * of them (see branchAt), so a host that wants a cut at one row, such as
-   * an agent's own row, presents it in a call of its own, which is one
-   * record as a single row always was.
+   * appendManyToStateJsonWithIdentity, the identity-stamped batched append,
+   * which this package requires): the store keeps or loses the call whole,
+   * and a call the store refuses has presented nothing (after any throw the
+   * window is read again from the store). A store handle without the batched
+   * append is refused when the manager is made over it (open, derive,
+   * reopenDerived), before any record changes, so no call meets one. The
+   * call is then one presentation point: branchAt of any row it presented
+   * cuts after all of them (see branchAt), so a host that wants a cut at one
+   * row, such as an agent's own row, presents it in a call of its own, which
+   * is one record as a single row always was.
    *
    * Pre-release builds of the window index, before batched writes, wrote
    * each row presented as one record (no release did), so in an index they
@@ -2818,10 +2817,9 @@ export class ContextManager {
   }
 
   private async selectBranch(name: string, created: boolean): Promise<void> {
-    // On chronicle 0.8.0, a rejected native selection leaves the loaded
-    // branch usable. An earlier chronicle can keep the switch when only its
-    // checkpoint failed. Once the switch succeeds, invalidate BEFORE
-    // fallible/reentrant bookkeeping.
+    // A rejected native selection leaves the store on the branch it was on.
+    // Once the switch succeeds, invalidate BEFORE fallible/reentrant
+    // bookkeeping.
     this.store.switchBranch(name);
     const attempt = ++this.initializationAttempt;
     this.initializedAttempt = null;
@@ -5835,9 +5833,7 @@ export class ContextManager {
     this.lossLoggedAt = now; // before the line, in case the logger itself meets the loss
     try {
       console.error(withNamespace(
-        `[context-manager] a call failed with chronicle's lost-durability error: ${describeThrown(loss).replace(/\s+/g, ' ')}. ` +
-          `On chronicle 0.8 or later each sync, and each write but a blob's, tries the fsync again, and durable writes ` +
-          `resume when one succeeds; on 0.6 and 0.7 only reopening the store resumes them.`,
+        `[context-manager] a call failed with chronicle's lost-durability error: ${describeThrown(loss).replace(/\s+/g, ' ')}`,
         namespaceOnOneLine(this.strategyNamespace),
       ));
     } catch {

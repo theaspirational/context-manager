@@ -3975,7 +3975,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
 
   /**
    * Register the Chronicle state slots this strategy uses. A slot that
-   * already exists is kept as it is (see isStateExistsFor). Any other
+   * already exists is kept as it is (see isStateExists). Any other
    * registration failure propagates and stops initialization. Registrations
    * are separate and durable, so the slots registered before the failing one
    * stay registered, and the next start registers the rest.

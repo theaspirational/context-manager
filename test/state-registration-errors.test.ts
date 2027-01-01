@@ -73,6 +73,7 @@ describe('AutobiographicalStrategy state registration', () => {
     new Error('State already exists: a-different-slot'),
     new Error('IO failure: directory already exists'),
     new Error('State already exists: registration-test/autobio:summaries; header corrupt'),
+    Object.assign(new Error('State already exists: registration-test/autobio:summaries'), { code: 'GenericFailure' }),
   ]) {
     it(`does not treat ${String(failure)} as a duplicate for this slot`, async (t) => {
       await withStore(async (store) => {

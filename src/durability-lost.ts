@@ -2,8 +2,8 @@ import { describeThrown } from './describe-thrown.js';
 
 /**
  * A call met chronicle's lost durability: an fsync of its log failed, and the
- * failure stands. `cause` is chronicle's error, whose message this one has;
- * `code` is the one chronicle gives it from 0.7.
+ * failure stands. `cause` is chronicle's error, whose message and code this
+ * one has.
  *
  * Thrown by ContextManager's addMessage, editMessage, removeMessage(s),
  * presentRows, the retractions, acceptRound and sync, which also log a line,
@@ -30,9 +30,8 @@ import { describeThrown } from './describe-thrown.js';
  * the call's earlier ones stand. An edit or a removal can have changed the
  * message before the context entries that copy it.
  *
- * On chronicle 0.8 or later each sync, and each write but a blob's, tries the
- * fsync again, and durable writes resume when one succeeds; on 0.6 and 0.7
- * only reopening the store resumes them. Reopening is the host's to do.
+ * Each sync, and each write but a blob's, tries the fsync again, and durable
+ * writes resume when one succeeds, so the store needn't be reopened.
  *
  * From acceptRound, the round's record may be in the log already, its receipt
  * not announced. If the open store recovers, retry on the same manager with
@@ -51,16 +50,11 @@ export class DurabilityLostError extends Error {
 
 /**
  * Whether this is chronicle's error for a failed fsync of its log, not yet
- * named: by its code, or by its message for 0.6, which gives napi's
- * GenericFailure. The same message with another code is another error.
+ * named.
  */
 export function isDurabilityLost(err: unknown): boolean {
   try {
-    const { code } = err as { code?: unknown };
-    if (code === 'DurabilityLost') return !(err instanceof DurabilityLostError);
-    if (code !== undefined && code !== 'GenericFailure') return false;
-    const { message } = err as { message?: unknown };
-    return typeof message === 'string' && message.startsWith('Durability lost: fsync of the record log failed');
+    return (err as { code?: unknown }).code === 'DurabilityLost' && !(err instanceof DurabilityLostError);
   } catch {
     return false; // a thrown value that can't be read isn't chronicle's
   }

@@ -7,8 +7,11 @@
  * (src/window-index.ts, WindowIndex.write). Chronicle's batched calls
  * (appendManyToStateJson, appendManyToStateJsonWithIdentity,
  * getStateItemsJson, getRecords) are in no published release before 0.6.0:
- * 0.5.0 has none of them. So the range takes nothing below 0.6.0, and the
- * chronicle this suite runs on has all four.
+ * 0.5.0 has none of them. 0.6 and 0.7 have them, but after one failed fsync
+ * of the log they fail every sync until the store is reopened, where 0.8
+ * and later recover on the same handle (#384, failed-fsync.test.ts). So the
+ * range takes nothing below 0.8.0, and the chronicle this suite runs on has
+ * all four calls.
  */
 
 import { describe, it } from 'node:test';
@@ -56,15 +59,13 @@ describe("context-manager's chronicle range", () => {
     assert.equal(admits('^0.6.0 || ^0.7.0', '0.8.0'), false);
   });
 
-  it('takes chronicle only at a release with the batched calls: not 0.5.0 or earlier, which have none', () => {
+  it('takes chronicle only at a release that recovers from a failed fsync: 0.8.0 or later', () => {
     const range = ours.dependencies?.['@animalabs/chronicle'];
     assert.ok(range, 'context-manager depends on chronicle');
-    for (const published of ['0.4.0', '0.5.0']) {
+    for (const published of ['0.5.0', '0.5.1', '0.6.0', '0.7.0', '0.7.1']) {
       assert.equal(admits(range, published), false,
-        `${range} admits chronicle ${published}, published without ${BATCHED_CALLS.join(', ')}`);
+        `${range} admits chronicle ${published}, which fails every sync after one failed fsync until a reopen`);
     }
-    assert.equal(admits(range, '0.6.0'), true, `${range} admits chronicle 0.6.0, the release with the batched calls`);
-    assert.equal(admits(range, '0.7.0'), true, `${range} admits chronicle 0.7.0, so a host on it shares its copy`);
     assert.equal(admits(range, '0.8.0'), true, `${range} admits chronicle 0.8.0, so a host on it shares its copy`);
     assert.equal(admits(range, '0.9.0'), true, `${range} admits chronicle 0.9.0, so a host on it shares its copy`);
   });
