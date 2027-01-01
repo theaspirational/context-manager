@@ -1,5 +1,6 @@
 import type { StoredMessage } from '../../src/index.js';
 import type { WatchedTurn } from './strategy-runner.js';
+import { CanonicalForestError } from '../../src/adaptive/index.js';
 import {
   has, idsOf, inHead, isFullChunk, isRefusable, leavesUnder, memoryIn, ownersIn, partsOf, RECENT_TOKENS, shownRaw, sizeOf, SUMMARIZER_LIMIT, wasInHead, wasReady,
   type Alarm, type Call, type Invariant, type Step, type StoreView, type Violation,
@@ -135,6 +136,9 @@ function heldMerges(view: StoreView): Violation[] {
 }
 
 function unmerged(view: StoreView): Violation[] {
+  // #96: once kv-unified refuses the summaries at a compile, no merge runs until a compile's solver takes them.
+  const judged = view.steps.slice(0, -1).filter(({ turn }) => turn.compiled || turn.compileThrew instanceof CanonicalForestError).at(-1);
+  if (judged && !judged.turn.compiled) return [];
   const { stored, idleBeforeCompile } = view.now.turn;
   const { summaries, heldMerges: held } = idleBeforeCompile!;
   const at = new Map(stored.map((r, i) => [r.id, i]));

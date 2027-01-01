@@ -174,6 +174,15 @@ sequence until every earlier interleaved branch is decided, then prices the
 true chronological stream. Destructive treeification and preservation are
 mutually exclusive.
 
+A rejected store fails every compile, so there is no frontier a deeper pyramid
+could serve. Once a live compile is rejected, the strategy logs the offending
+summary ids once and `tick()` runs no merge, while L1 compression goes on, past
+`maxSpeculativeL1s` too. The merges resume when a live compile's solver accepts
+the forest, also where that compile then refuses for its budget, and when a
+branch is loaded. A compile that first plans without the summaries across its
+windows' edges holds nothing if the solver accepts that plan, though it doesn't
+fit and the plan with every summary is then rejected: merges make it fit. Dry compiles and previews neither start nor end the hold.
+
 ### 2.2 Feasible set — a cut
 
 Binary x_v per node. Constraints:

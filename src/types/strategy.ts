@@ -223,8 +223,9 @@ export interface StrategyContext {
 export interface ReadinessState {
   /** Whether the strategy has no background work pending, other than work
    *  that waits on something only the host can give, such as its tool
-   *  definitions: `waitingOn` names that. compile() doesn't wait for either:
-   *  it compiles from what's there. */
+   *  definitions: `waitingOn` names that. Merges held while kv-unified
+   *  refuses the stored summaries (`kvUnified`) don't count as pending.
+   *  compile() doesn't wait for any of it: it compiles from what's there. */
   ready: boolean;
   /** Promise that resolves when ready (if not ready) */
   pendingWork?: Promise<void>;
@@ -3021,7 +3022,8 @@ export interface AutobiographicalConfig {
    * With no L1 merge queued, the cap holds nothing. The newest run of L1s
    * merges only once it holds `mergeThreshold`, so under a cap below
    * `mergeThreshold - 1` it still rises to the threshold. Unmerged L1s that can never merge count
-   * toward the cap without holding production. Under `hierarchical: false`
+   * toward the cap without holding production. Under `hierarchical: false`,
+   * or while `kv-unified` refuses the stored summaries (see `kvUnified`),
    * tick runs no merge, so the cap holds nothing.
    *
    * Default: undefined (no cap; compression fires eagerly whenever rows
@@ -3076,7 +3078,15 @@ export interface AutobiographicalConfig {
   foldingStrategy?: 'flat-profile' | 'oldest-first' | 'kv-stable' | 'kv-unified';
 
   /** Explicit, fail-closed kv-unified policy. Every field is required when
-   * foldingStrategy is `kv-unified`; there are no live defaults. */
+   * foldingStrategy is `kv-unified`; there are no live defaults.
+   *
+   * While live compiles throw `CanonicalForestError`, because the solver
+   * can't use the stored summaries as they are, tick runs no merge: it would
+   * pay for summaries no compile can show. Chunks are still compressed. The
+   * merges go on once a live compile's solver accepts the summaries, or when
+   * a branch is loaded. They aren't held where the solver accepts the rest
+   * without a summary that crosses a window's edge, and only the budget
+   * refuses that plan: there merges make room. */
   kvUnified?: KvUnifiedConfig;
 
   /**

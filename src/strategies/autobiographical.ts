@@ -82,7 +82,7 @@ import { FlatProfileStrategy } from '../adaptive/strategies/flat-profile.js';
 import { KvStableStrategy } from '../adaptive/strategies/kv-stable.js';
 import { reportOverlap } from '../adaptive/kv-control.js';
 import { KvUnifiedStrategy, ceilingMark, type KvUnifiedReuse } from '../adaptive/strategies/kv-unified.js';
-import { heldLevelPin, CanonicalSummaryForest } from '../adaptive/kv-unified.js';
+import { heldLevelPin, CanonicalForestError, CanonicalSummaryForest } from '../adaptive/kv-unified.js';
 import { SummaryTree } from '../adaptive/summary-tree.js';
 import { renderLayout, type RenderLayout } from '../adaptive/render-offsets.js';
 import { joinBodyParts } from '../adaptive/render.js';
@@ -552,6 +552,9 @@ const COMPRESSION_FAILURE_LOG_MAX_CHARS = 2_000;
 
 /** Bound each floor warning lane to 64 SHA-256 hex digests (4 KiB of ASCII key content). */
 const FLOOR_FAILURE_KEY_LIMIT = 64;
+
+/** Most summary ids the line about a refused summary forest names. */
+const FOREST_REJECTION_ID_LIMIT = 50;
 
 /**
  * `text` when it fits; otherwise its head and tail around a marker stating
@@ -2680,6 +2683,16 @@ export class AutobiographicalStrategy implements ResettableStrategy {
   protected mergeQuarantine = new Map<string, MergeQuarantineRecord>();
   private mergeQuarantineAlarmLastAt = 0;
   private mergeQuarantineAlarmActive = false;
+  /**
+   * Set while kv-unified refuses the loaded summaries (CanonicalForestError):
+   * compiles throw before any plan, and no merge mends that, so none runs
+   * (mergesRun) and nothing is paid for them (#96). A live compile sets it
+   * when its solver took the summaries in none of its plans, and clears it
+   * when it took them in one, as loading a branch does. Dry selects do neither.
+   */
+  private forestRejected = false;
+  /** Whether the solver took the summaries in a plan of the live select running. */
+  private forestTaken = false;
   protected nativeFormatter = new NativeFormatter();
 
   /** Message ID from which the head window starts. null = start from message 0. */
@@ -3860,6 +3873,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     this.sentPrices = null;
     this.mergePicksDeferred = false;
     this.mergeQuarantine.clear();
+    this.forestRejected = false;
     this.headWindowStartId = null;
     this._cachedHeadStartIndex = null;
     this.compressionRefusalQuarantine.clear();
@@ -7438,7 +7452,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    * running and landing, which is the evidence that decides it.
    */
   private mergeTakesTurnBefore(failedAt: number, store: MessageStoreView): boolean {
-    if (!this.config.hierarchical || this.mergeQueue.length === 0) return false;
+    if (!this.mergesRun() || this.mergeQueue.length === 0) return false;
     const head = this.mergeQueue[0]!;
     if (this.mergeBlockedByHold(head.sourceIds, store)) return false;
     const mergeFailedAt = this.mergeFailureOrder.get(mergeFailureKey(head));
@@ -7469,7 +7483,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    * speculative cap, checked before this, runs the merge whatever its failures.
    */
   private mergeTakesTurnByRelief(chunk: Chunk | undefined, store: MessageStoreView, tools: readonly unknown[] | undefined): boolean {
-    if (!chunk || !this.config.adaptiveResolution || !this.config.hierarchical || this.landsAsPlanned()) return false;
+    if (!chunk || !this.config.adaptiveResolution || !this.mergesRun() || this.landsAsPlanned()) return false;
     const head = this.mergeQueue[0];
     if (!head) return false;
     const key = mergeFailureKey(head);
@@ -9554,7 +9568,9 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     );
     const runnableChunks = this.compressionQueue.length - waiting.chunks;
     const runnableMerges = this.mergeQueue.length - waiting.merges;
-    const needsMerge = this.config.hierarchical && runnableMerges > 0;
+    // Merges held while kv-unified refuses the summaries aren't pending: a
+    // host that ticks until ready would never get there.
+    const needsMerge = this.mergesRun() && runnableMerges > 0;
 
     if ((needsCompression && runnableChunks > 0) || needsMerge) {
       const parts: string[] = [];
@@ -10149,13 +10165,14 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     // gate merges, otherwise exceeding the cap (e.g. after a manual backfill)
     // permanently deadlocks the drain: too many unmerged L1s trips the cap,
     // which blocks the very merges that would bring the count back down.
-    const hasMerges = this.config.hierarchical === true && this.mergeQueue.length > 0;
+    // Merges held while no compile can succeed (forestRejected) are no work.
+    const hasMerges = this.mergesRun() && this.mergeQueue.length > 0;
     const hasCompression = this.compressionQueue.length > 0;
     if (!hasCompression && !hasMerges) return;
     // Only bail when the *sole* available work is L1 compression that the
-    // preflight currently forbids. Merge work always proceeds. Here no merge
-    // is queued, or `hierarchical` is off, and the cap holds nothing either
-    // way (speculativeCapHolds), so it can't be what stops the drain. With a
+    // preflight currently forbids. Merge work that runs (mergesRun) always
+    // proceeds. Here no merge is queued, or none runs, and the cap holds
+    // nothing either way (speculativeCapHolds), so it can't be what stops the drain. With a
     // merge queued and `hierarchical` on, tick's L1 step comes first and takes
     // a chunk unless the queue is empty or the cap holds, and the merge runs
     // otherwise.
@@ -10251,13 +10268,49 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    * operator hold, or a group a merge-quarantine record holds out of merges).
    * One that `carryStrandedSummaries` carried no longer counts, as one a
    * merge took doesn't: it has a parent, and waits for no L1 merge.
-   * And under `hierarchical: false` tick runs no merge, though
+   * And under `hierarchical: false`, or while kv-unified refuses the
+   * summaries (forestRejected), tick runs no merge, though
    * checkMergeThreshold can still queue one.
    */
   protected speculativeCapHolds(): boolean {
     if (!this.isAtSpeculativeCap()) return false;
-    // Read `hierarchical` as tick's merge step reads it: this predicts that step.
-    return Boolean(this.config.hierarchical) && this.mergeQueue.some((m) => m.level === 2);
+    // Read mergesRun as tick's merge step reads it: this predicts that step.
+    return this.mergesRun() && this.mergeQueue.some((m) => m.level === 2);
+  }
+
+  /** Whether tick runs the merges queued at all: not under `hierarchical:
+   *  false`, nor while kv-unified refuses the summaries (forestRejected). */
+  private mergesRun(): boolean {
+    return Boolean(this.config.hierarchical) && !this.forestRejected;
+  }
+
+  /** A live compile's solver refused the summaries: hold the merges, and name
+   *  the summaries once, not again at each compile until one is accepted. */
+  private noteForestRejected(error: CanonicalForestError): void {
+    // A compile plans first without the summaries across its windows
+    // (selectByWindowRule). If the solver took the rest and that plan only
+    // didn't fit, merges are what it waits for, whatever the plan with all
+    // of them was refused for.
+    if (this.forestRejected || this.forestTaken) return;
+    this.forestRejected = true;
+    const ids = [...new Set(error.issues.flatMap((issue) => issue.summaryIds))];
+    const named = ids.slice(0, FOREST_REJECTION_ID_LIMIT).join(', ');
+    const more = ids.length > FOREST_REJECTION_ID_LIMIT ? ` and ${ids.length - FOREST_REJECTION_ID_LIMIT} more` : '';
+    const gaps = error.issues.some((issue) => issue.code === 'non-contiguous-ownership');
+    this.diag.error(
+      `[kv-unified] no compile can succeed on the stored summaries: ${error.message}. ` +
+        `${ids.length > 0 ? `Summaries: ${named}${more}. ` : ''}` +
+        `Merges are held until a compile succeeds; chunks are still compressed.` +
+        `${gaps ? ' kvUnified.preserveGapBearingSummaries: true compiles with summaries that have gaps.' : ''}`,
+    );
+  }
+
+  /** A live compile's solver took the summaries: the merges go on. */
+  private noteForestAccepted(): void {
+    this.forestTaken = true;
+    if (!this.forestRejected) return;
+    this.forestRejected = false;
+    this.diag.warn('[kv-unified] compiles accept the stored summaries again; merges resume');
   }
 
   /**
@@ -10533,7 +10586,9 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     // level N-1 with no mergedInto pointers forever. Commit the removal
     // only after the merge succeeds; on failure, the queue keeps its entry
     // and the next tick() retries it.
-    if (this.config.hierarchical && this.mergeQueue.length > 0) {
+    // None runs while kv-unified refuses the summaries (forestRejected): the
+    // queue stands as it is until a compile succeeds.
+    if (this.mergesRun() && this.mergeQueue.length > 0) {
       this.refreshHeadMergeRetry();
       const merge = this.mergeQueue[0];
       if (!merge || this.dropRetryNotDue(merge, ctx)) return;
@@ -10943,10 +10998,12 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       let entries: ContextEntry[];
       this.thinkingBound = opts?.thinkingBinding?.binds === true;
       this.selectPricing = pricing;
+      this.forestTaken = false;
       try {
         entries = this.withToolPruning(store, () => this.selectPath(store, budget, opts));
       } catch (err) {
         this._prevCacheKeys = prevCacheKeys;
+        if (err instanceof CanonicalForestError) this.noteForestRejected(err);
         throw err;
       } finally {
         this.thinkingBound = false;
@@ -18222,6 +18279,9 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     // also restore it here, or the two owners will disagree.
     if (_diag) { this.diag.error(`[cm-cache] selectAdaptive: inputs-built ${Date.now() - _t}ms`); _t = Date.now(); }
     const result = picker.run(pickerInputs, foldingBudget);
+    // Here, not once the plan commits or the compile returns: one over the
+    // budget past this point needs the merges to make room.
+    if (commits) this.noteForestAccepted();
     // A picker result answers by position; a stubbed result (tests, hosts
     // that wrap the picker) may only carry the map.
     const levelAt: PickerResult['levelAt'] = typeof result.levelAt === 'function'
