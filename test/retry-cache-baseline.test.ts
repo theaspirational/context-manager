@@ -29,6 +29,8 @@ const summarizer = {
  *  after it placed its markers. */
 class Watched extends AutobiographicalStrategy {
   changes: Array<number | null> = [];
+  /** Tokens of each entry at the last marker placement. */
+  prices: number[] = [];
   refuseAfterMarkers = false;
 
   protected placeCacheMarkers(
@@ -39,6 +41,7 @@ class Watched extends AutobiographicalStrategy {
   ): number | null {
     const firstChanged = super.placeCacheMarkers(entries, head, tail, immutablePrefixHash);
     this.changes.push(firstChanged);
+    this.prices = entries.map((e) => this.estimateTokens(e.content));
     return firstChanged;
   }
 
@@ -97,6 +100,7 @@ function assertComparedWith(strategy: Watched, previous: CompileResult, next: Co
   assert.equal(strategy.changes.length, 2, 'premise: the select placed markers, was refused and ran again');
   assert.equal(strategy.changes[1], kept, 'the retry compares with the last request returned, not the refused attempt');
   assert.equal(next.messages[kept - 1]!.cacheBreakpoint, true, 'and marks where the unchanged part ends');
+  return kept;
 }
 
 describe('a select that runs again compares its cache markers with the last request returned', () => {
@@ -124,7 +128,12 @@ describe('a select that runs again compares its cache markers with the last requ
       const requestLimitTokens = uncapped.total.tokens + BUDGET.reserveForResponse - 600;
       strategy.changes = [];
       const next = await cm.compile(BUDGET, undefined, { requestOverhead: {}, requestLimitTokens, dryRun });
-      assertComparedWith(strategy, previous, next);
+      const kept = assertComparedWith(strategy, previous, next);
+      // A dry run saves no levels, so it has no fold diff.
+      if (!dryRun) {
+        assert.equal(next.renderStats!.planVsActual!.foldDiff!.divergenceOffset,
+          strategy.prices.slice(0, kept).reduce((sum, t) => sum + t, 0), 'and the fold diff diverges there');
+      }
       cm.close();
     });
   }

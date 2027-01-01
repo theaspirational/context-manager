@@ -11051,8 +11051,9 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         // recorded mustn't stand in for a retry that refuses before recording
         // its own (previewContext reads _lastPreview).
         this._lastPreview = undefined;
-        // Nor may its markers: the retry's compare with the last request
-        // returned.
+        // Nor may its cache keys: the retry compares with the last request
+        // returned. No refusal this retry accepts comes after marker
+        // placement today, so this is a safeguard.
         this._prevCacheKeys = prevCacheKeys;
         return this.withRoomForStubs(() => this.selectByWindowRule(store, adaptive, dryRun));
       } finally {
