@@ -495,7 +495,9 @@ test("with no hold open, this repository's prepublishOnly lets npm publish go ah
 test("publish.yml checks the holds in its build job and in each job that releases", () => {
   // No YAML parser among the dependencies, so this reads the text: a job's
   // key is indented two spaces, a step's dash six.
-  const workflow = readFileSync(new URL("../../.github/workflows/publish.yml", import.meta.url), "utf8");
+  const workflow = readFileSync(new URL("../../.github/workflows/publish.yml", import.meta.url), "utf8").replace(/\r\n/g, "\n");
+  // Either would let a release go on past a failed or skipped check.
+  assert.doesNotMatch(workflow, /continue-on-error|npm_config_ignore_scripts/i);
   const jobs = new Map(
     workflow.slice(workflow.indexOf("\njobs:\n")).split(/\n(?=  [\w-]+:\n)/).slice(1)
       .map((job) => [job.slice(2, job.indexOf(":")), job] as const),
@@ -503,8 +505,9 @@ test("publish.yml checks the holds in its build job and in each job that release
   // The step that checks, and the one it has to come before.
   const checks: Array<[job: string, check: RegExp, before: RegExp]> = [
     ["build-and-test", /^        run: node scripts\/release-holds\.mjs$/m, /^        run: npm install$/m],
-    // prepublishOnly checks here, so the publish has to run npm's scripts.
-    ["publish", /^        run: npm publish (?!.*--ignore-scripts)/m, /^        run: npm publish /m],
+    // prepublishOnly checks here. npm skips it with --ignore-scripts and for
+    // a tarball, so only these arguments pass.
+    ["publish", /^        run: npm publish(?: --access public| --provenance)*$/m, /^        run: npm publish /m],
     ["github-release", /^        run: node scripts\/release-holds\.mjs$/m, /gh release create/],
   ];
   for (const [name, check, before] of checks) {
@@ -514,7 +517,7 @@ test("publish.yml checks the holds in its build job and in each job that release
     const at = steps.findIndex((step) => check.test(step));
     assert.ok(at > 0, `${name} checks the holds`);
     assert.match(steps[at]!, /^          GH_TOKEN: \$\{\{ github\.token \}\}$/m, `${name} checks with its token`);
-    assert.doesNotMatch(steps[at]!, /^        if: (?!startsWith\(github\.ref, 'refs\/tags\/v'\)$)/m, `${name} checks for every tag`);
+    assert.doesNotMatch(steps[at]!, /^(?:      - |        )if: (?!startsWith\(github\.ref, 'refs\/tags\/v'\)$)/m, `${name} checks for every tag`);
     assert.ok(at <= steps.findIndex((step) => before.test(step)), `${name} checks first`);
   }
 });
