@@ -593,7 +593,8 @@ These were debated during the rev-2 revision and are now locked unless implement
 
 3. **`lockedByAgent` programmatic API in V1: set-only.**
    `AutobiographicalStrategy` exposes `lockChunk(id)` / `unlockChunk(id)`
-   methods that persist via the `autobio:locks` state slot. The picker
+   methods that persist via the `autobio:locks` state slot. Both do nothing
+   when `adaptiveResolution` is off. The picker
    honors `PickerChunk.lockedByAgent`. No agent-facing tool until V2, but
    the lock is settable by module code so content-aware strategies can
    experiment now. (An earlier draft proposed a separate `lock-api.ts`

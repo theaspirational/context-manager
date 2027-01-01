@@ -171,6 +171,67 @@ describe('AutobiographicalStrategy — adaptive state persistence', () => {
     manager2.close();
   });
 
+  describe('lockChunk and unlockChunk with adaptiveResolution off', () => {
+    const open = async (adaptiveResolution: boolean) => {
+      const strategy = new AutobiographicalStrategy({ compressionModel: 'mock', adaptiveResolution });
+      const manager = await ContextManager.open({
+        path: TEST_STORE_PATH,
+        strategy,
+        membrane: makeMockMembrane() as any,
+      });
+      const locked = () => [...((strategy as any).locked as Set<string>)];
+      const stored = () => manager.getStore().getStateJson((strategy as any).locksStateId);
+      return { strategy, manager, locked, stored };
+    };
+
+    it('keep and store nothing, so a later open with it on finds no lock', async () => {
+      const off = await open(false);
+      const id = off.manager.addMessage('User', [{ type: 'text', text: 'msg' }]);
+      const before = off.stored();
+      off.strategy.lockChunk(id);
+      assert.deepEqual(off.locked(), []);
+      assert.deepEqual(off.stored(), before, 'lockChunk writes nothing');
+      off.manager.close();
+
+      const on = await open(true);
+      assert.deepEqual(on.locked(), []);
+      on.manager.close();
+    });
+
+    it('leave the locks stored while it was on as they are', async () => {
+      const first = await open(true);
+      const ids = [0, 1].map((i) =>
+        first.manager.addMessage('User', [{ type: 'text', text: `Turn ${i}` }]));
+      first.strategy.lockChunk(ids[0]);
+      first.manager.close();
+
+      const off = await open(false);
+      off.strategy.lockChunk(ids[1]);
+      assert.deepEqual(off.stored(), [ids[0]], 'lockChunk leaves the stored locks');
+      off.strategy.unlockChunk(ids[1]);
+      off.strategy.unlockChunk(ids[0]);
+      assert.deepEqual(off.stored(), [ids[0]], 'unlockChunk leaves the stored locks');
+      off.manager.close();
+
+      const again = await open(true);
+      assert.deepEqual(again.locked(), [ids[0]]);
+      again.manager.close();
+    });
+
+    it('unlockChunk changes nothing where the strategy holds a lock', async () => {
+      // A strategy that holds a lock while the setting is off, as a subclass
+      // that fills the set itself does.
+      const off = await open(false);
+      const id = off.manager.addMessage('User', [{ type: 'text', text: 'msg' }]);
+      const before = off.stored();
+      (off.strategy as any).locked.add(id);
+      off.strategy.unlockChunk(id);
+      assert.deepEqual(off.locked(), [id]);
+      assert.deepEqual(off.stored(), before);
+      off.manager.close();
+    });
+  });
+
   it('compile after reopen produces same fold pattern (no thrashing)', async () => {
     // Phase 1: drive compression and folding
     const mock1 = makeMockMembrane();

@@ -3536,10 +3536,12 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    * reports a conflict when they are incompatible. A pin on another part
    * of a message stored in parts doesn't cover a locked part outside the span
    * its ids name (`pinPositions`): there the lock holds, under every solver.
-   * No-op when adaptiveResolution is false. Set-only programmatic API per
+   * No-op when adaptiveResolution is false: locks already stored stay as they
+   * are, for a later open with it on. Set-only programmatic API per
    * the design (no agent-facing tool in V1). Persisted to chronicle.
    */
   lockChunk(id: MessageId): void {
+    if (!this.config.adaptiveResolution) return;
     this.requireLoadedBranch('lockChunk');
     if (this.locked.has(id)) return;
     this.locked.add(id);
@@ -3548,9 +3550,11 @@ export class AutobiographicalStrategy implements ResettableStrategy {
 
   /**
    * Unlock a message so the adaptive picker may again change its resolution.
-   * No-op when adaptiveResolution is false. Persisted to chronicle.
+   * No-op when adaptiveResolution is false, as `lockChunk` is. Persisted to
+   * chronicle.
    */
   unlockChunk(id: MessageId): void {
+    if (!this.config.adaptiveResolution) return;
     this.requireLoadedBranch('unlockChunk');
     if (!this.locked.has(id)) return;
     this.locked.delete(id);
