@@ -148,8 +148,8 @@ never do.
   when npm publish fails. Version bumps are a maintainer release-time
   action, not part of feature PRs.
 - **Breaking changes at a release.** A dependent's caret range takes the
-  later versions of its line (0.30.x before 1.0, 1.x from 1.0, and 0.0.z
-  alone), so a breaking change goes out in a new minor version before 1.0
+  later versions of its line (0.30.x before 1.0, 1.x from 1.0), so a breaking
+  change goes out in a new minor version before 1.0
   and in a new major from 1.0. File it as breaking, as a `breaking` fragment
   or under a `### Breaking` subsection of `Unreleased`: that is what the
   `preversion` hook (`scripts/release-bump.mjs`) reads. While such an entry
@@ -157,8 +157,8 @@ never do.
   it, before it writes anything, and says where each entry is filed and the
   bump to run instead. It refuses a prerelease in the current line too. A
   prerelease that opens the next line (a preminor before 1.0, a premajor
-  from 1.0) goes ahead, and so does any later version of that line until its
-  first full release. `yarn version` and `pnpm version` don't tell the hook
+  from 1.0) passes this check, and so does any version of that line cut from
+  it. `yarn version` and `pnpm version` don't tell the hook
   the versions, so they are refused whatever the bump: use `npm version`.
   npm's `--ignore-scripts` skips this check, but it also skips the fold, and
   CI refuses a tag with no changelog section.
