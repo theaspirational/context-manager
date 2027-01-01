@@ -8,11 +8,14 @@ import { after, test } from "node:test";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const SCRIPT = fileURLToPath(new URL("../../scripts/release-bump.mjs", import.meta.url));
+const HOLDS = fileURLToPath(new URL("../../scripts/release-holds.mjs", import.meta.url));
 const FOLD = fileURLToPath(new URL("../../scripts/release-changelog.mjs", import.meta.url));
 const FOLD_RUN = fileURLToPath(new URL("../../scripts/release-changelog-run.mjs", import.meta.url));
 const PACKAGE_JSON = fileURLToPath(new URL("../../package.json", import.meta.url));
@@ -29,7 +32,10 @@ const UNRELEASED = "# Changelog\n\n## Unreleased\n\n## 0.22.1 — 2026-10-14\n\n
 function project(version: string, fragments: Record<string, string> = {}, changelog = UNRELEASED): string {
   const dir = mkdtempSync(join(tmpdir(), "release-bump-"));
   made.push(dir);
-  writeFileSync(join(dir, "package.json"), JSON.stringify({ name: "fixture", version }));
+  writeFileSync(
+    join(dir, "package.json"),
+    JSON.stringify({ name: "fixture", version, repository: "github:owner/repo" }),
+  );
   writeFileSync(join(dir, "CHANGELOG.md"), changelog);
   mkdirSync(join(dir, "changelog.d"));
   writeFileSync(join(dir, "changelog.d", "README.md"), "Fragments go here.\n");
@@ -213,6 +219,18 @@ test("run outside npm version, it goes ahead with nothing pending, and refuses, 
   assert.match(half.stderr, /\(npm_old_version=0\.22\.1, npm_new_version=unset\)/);
 });
 
+/** A local stand-in for GitHub's issues endpoint with no hold open, for the
+ *  hold check that preversion also runs. */
+async function noHolds(): Promise<{ url: string; close: () => Promise<void> }> {
+  const server = createServer((_req, res) => {
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end("[]");
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address() as AddressInfo;
+  return { url: `http://127.0.0.1:${port}`, close: () => new Promise<void>((resolve) => server.close(() => resolve())) };
+}
+
 /** A throwaway project whose preversion is this repository's own, and whose
  *  version hook is its changelog fold, with the scripts beside them. (The
  *  repository's version hook also stages the fold with git, which this
@@ -227,14 +245,15 @@ function wiredProject(fragments: Record<string, string>): string {
   );
   mkdirSync(join(dir, "scripts"));
   copyFileSync(SCRIPT, join(dir, "scripts", "release-bump.mjs"));
+  copyFileSync(HOLDS, join(dir, "scripts", "release-holds.mjs"));
   copyFileSync(FOLD, join(dir, "scripts", "release-changelog.mjs"));
   copyFileSync(FOLD_RUN, join(dir, "scripts", "release-changelog-run.mjs"));
   writeFileSync(join(dir, ".npmrc"), "");
   return dir;
 }
 
-/** npm, kept to the throwaway directory. */
-function npm(dir: string, args: string[]) {
+/** npm, kept to the throwaway directory and the stand-in for GitHub. */
+function npm(dir: string, args: string[], api: string) {
   return exec("npm", args, dir, {
     HOME: dir,
     npm_config_cache: join(dir, ".npm-cache"),
@@ -242,6 +261,7 @@ function npm(dir: string, args: string[]) {
     npm_config_update_notifier: "false",
     npm_config_fund: "false",
     npm_config_audit: "false",
+    GITHUB_API_URL: api,
   });
 }
 
@@ -249,25 +269,35 @@ const versionOf = (dir: string) => (JSON.parse(readFileSync(join(dir, "package.j
 const fragmentPending = (dir: string) => existsSync(join(dir, "changelog.d", "300-retry-hint.breaking.md"));
 
 test("this repository's preversion stops npm version patch, prepatch and prerelease before anything is written", async () => {
-  for (const level of ["patch", "prepatch", "prerelease"]) {
-    const dir = wiredProject(BREAKING);
-    const changelog = readFileSync(join(dir, "CHANGELOG.md"), "utf8");
-    const result = await npm(dir, ["version", level, "--no-git-tag-version"]);
-    assert.notEqual(result.code, 0, level);
-    assert.match(result.stderr, /Release refused: a breaking change is pending, and 0\.22\.1 to 0\.22\.2(-0)? stays in 0\.22\.x/);
-    assert.equal(versionOf(dir), "0.22.1", `${level}: package.json unchanged`);
-    assert.ok(fragmentPending(dir), `${level}: the fragment is still pending, not folded`);
-    assert.equal(readFileSync(join(dir, "CHANGELOG.md"), "utf8"), changelog, `${level}: CHANGELOG.md unchanged`);
+  const gh = await noHolds();
+  try {
+    for (const level of ["patch", "prepatch", "prerelease"]) {
+      const dir = wiredProject(BREAKING);
+      const changelog = readFileSync(join(dir, "CHANGELOG.md"), "utf8");
+      const result = await npm(dir, ["version", level, "--no-git-tag-version"], gh.url);
+      assert.notEqual(result.code, 0, level);
+      assert.match(result.stderr, /Release refused: a breaking change is pending, and 0\.22\.1 to 0\.22\.2(-0)? stays in 0\.22\.x/);
+      assert.equal(versionOf(dir), "0.22.1", `${level}: package.json unchanged`);
+      assert.ok(fragmentPending(dir), `${level}: the fragment is still pending, not folded`);
+      assert.equal(readFileSync(join(dir, "CHANGELOG.md"), "utf8"), changelog, `${level}: CHANGELOG.md unchanged`);
+    }
+  } finally {
+    await gh.close();
   }
 });
 
 test("this repository's preversion lets npm version minor, and preminor, take a breaking change", async () => {
-  for (const [level, version] of [["minor", "0.23.0"], ["preminor", "0.23.0-0"]]) {
-    const dir = wiredProject(BREAKING);
-    const result = await npm(dir, ["version", level!, "--no-git-tag-version"]);
-    assert.equal(result.code, 0, result.stderr);
-    assert.equal(versionOf(dir), version);
-    assert.ok(!fragmentPending(dir), `${level}: the version hook folded the fragment`);
-    assert.match(readFileSync(join(dir, "CHANGELOG.md"), "utf8"), new RegExp(`## ${version.replace(/[.]/g, "\\.")} — [^\\n]*\\n\\n### Breaking\\n\\n- \\*\\*Hosts:\\*\\* a breaking change\\.`));
+  const gh = await noHolds();
+  try {
+    for (const [level, version] of [["minor", "0.23.0"], ["preminor", "0.23.0-0"]]) {
+      const dir = wiredProject(BREAKING);
+      const result = await npm(dir, ["version", level!, "--no-git-tag-version"], gh.url);
+      assert.equal(result.code, 0, result.stderr);
+      assert.equal(versionOf(dir), version);
+      assert.ok(!fragmentPending(dir), `${level}: the version hook folded the fragment`);
+      assert.match(readFileSync(join(dir, "CHANGELOG.md"), "utf8"), new RegExp(`## ${version.replace(/[.]/g, "\\.")} — [^\\n]*\\n\\n### Breaking\\n\\n- \\*\\*Hosts:\\*\\* a breaking change\\.`));
+    }
+  } finally {
+    await gh.close();
   }
 });

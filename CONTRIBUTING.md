@@ -162,6 +162,20 @@ never do.
   the versions, so they are refused whatever the bump: use `npm version`.
   npm's `--ignore-scripts` skips this check, but it also skips the fold, and
   CI refuses a tag with no changelog section.
+- **Release holds.** When releasing `main` as it stands would harm someone
+  running it, open an issue that says what has to happen first and label it
+  `release-hold`, or ask a maintainer to label it. Close it once that has
+  happened, or if it no longer applies; the release can then go ahead. When
+  what has to happen is a fix that this package itself must release, close
+  the hold once the fix is merged, then release. While a hold is open,
+  `npm version` stops before it bumps anything, `npm publish` refuses, and
+  the publish workflow refuses both its npm publish and its GitHub release
+  notes, each checking when it runs (`scripts/release-holds.mjs`). The check
+  also stops a release when it can't read the holds from GitHub, and says
+  why. `--ignore-scripts` skips it, on `npm version` as it skips the bump
+  check above, and on `npm publish`. Publishing a tarball made earlier with
+  `npm pack` skips it too. A hold stops releases, not merges, so when the
+  hazard is in an open pull request, say so in that pull request's comments.
 
 ## Building and testing
 
