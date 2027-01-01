@@ -61,7 +61,7 @@ function setup(f: Fixture): string {
 
 // A version command's `version` hook; a case overrides it, and an undefined
 // value leaves the variable unset. npm version also gives the old and new
-// versions (see npmBump), which are unset here, as under pnpm.
+// versions (see npmBump), which are unset here, as under pnpm 11.
 const VERSION_HOOK = {
   npm_command: "version",
   npm_lifecycle_event: "version",
@@ -340,8 +340,7 @@ for (const [name, fixture, message] of refusals) {
   });
 }
 
-
-// pnpm and yarn give the hook neither version.
+// pnpm 11+ and yarn 1 give the hook neither version.
 test("a refused release says a bump stays when the version command names no versions", () => {
   const r = run(setup({ fragments: { "e.fixed.md": "\n" } }), { env: { npm_command: undefined } });
   assert.equal(r.status, 1, r.stdout);

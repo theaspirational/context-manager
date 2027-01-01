@@ -243,8 +243,9 @@ function checkInvocation(args, env) {
 // A version command writes the new version, into npm's lock file too, before
 // its `version` hook, and a refusal leaves it there: npm version then refuses
 // the changed working tree, and once it's committed the next bump skips a
-// version. npm version gives the hook both versions. pnpm and yarn don't, and
-// `npm run version` bumps nothing, so without them the note claims no bump.
+// version. npm version gives the hook both versions, and so does pnpm 10's,
+// which runs npm's. pnpm 11+ and yarn 1 don't, and `npm run version` bumps
+// nothing, so without them the note claims no bump.
 function bumpNote({ npm_lifecycle_event: event, npm_old_version: from, npm_new_version: to }) {
   // --allow-same-version gives the same version twice: nothing to put back.
   if (event !== "version" || (from !== undefined && from === to)) return "";
