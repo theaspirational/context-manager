@@ -13,7 +13,8 @@
   - A result that used to be dropped was already counted in the window's
     estimate, so the request grows by it and the plan doesn't. Where this
     changes the request, cached prefixes past the first change can't be reused
-    until the new form is cached.
+    until the new form is cached. That happens once more when the result is
+    folded into a summary and the stub takes its place.
   - The estimator's calibration starts pricing epoch 8. A multiplier learned
     while results were dropped is too low for the requests now sent, and a
     store doesn't tell whether any were. So any store where a result answers a

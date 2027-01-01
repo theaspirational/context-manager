@@ -1,10 +1,10 @@
 /**
  * Tool results sent any number of messages after their calls (#319): pairing
- * repair moves each one up to its call, where it used to look six messages
- * ahead, answer the call with a stub and drop the result. Which call a moved
- * result answers is read from the stored conversation, so where ids repeat,
- * no result is moved to another turn's call. A calibration multiplier learned
- * while such results were dropped is discarded.
+ * repair moves each one up to its call, where past seven messages it used to
+ * answer the call with a stub and drop the result. Which call a moved result
+ * answers is read from the stored conversation, so where ids repeat, no result
+ * is moved to another turn's call. A calibration multiplier learned while such
+ * results were dropped is discarded.
  */
 import { describe, it, after } from 'node:test';
 import assert from 'node:assert/strict';
@@ -139,12 +139,19 @@ describe('which call a far result answers', () => {
     assert.deepEqual(answers(entries, 'again', 'x'), ['FOUND again']);
   });
 
-  for (const apart of [3, 20]) {
-    it(`a reused id: a pinned call doesn't take a pinned result whose own call is folded, sent ${apart} messages or more later`, async () => {
+  for (const [apart, inParts] of [[3, false], [20, false], [20, true]] as const) {
+    it(`a reused id: a pinned call doesn't take a pinned result whose own call is folded, sent ${apart} messages or more later${inParts ? ', beside a pinned reply stored in parts with a call of its own' : ''}`, async () => {
       const manager = await open({ headWindowTokens: 0, recentWindowTokens: 2000, hierarchical: false, targetChunkTokens: 1500, adaptiveResolution: true });
       try {
         const say = (n: number, label: string): void => { for (let i = 0; i < n; i++) manager.addMessage(i % 2 ? 'Claude' : 'User', [text(words(`${label}${i}`, 200))]); };
         say(20, 'before');
+        if (inParts) {
+          const at = manager.getAllMessages().length;
+          manager.addMessage('Claude', [text('A long reply goes on. '.repeat(1500)), call('y')]);
+          const parts = manager.getAllMessages().slice(at);
+          assert.ok(parts.length > 1 && parts.every((m) => m.bodyGroupId), 'premise: the reply is stored in parts');
+          manager.pinRange(parts[0]!.id, manager.addMessage('User', [result('y', 'FOUND y')]));
+        }
         const first = manager.addMessage('Claude', [call('x', 'first')]);
         manager.addMessage('User', [result('x', `FOUND first ${words('', 100)}`)]);
         say(apart, 'between');
@@ -156,10 +163,11 @@ describe('which call a far result answers', () => {
         manager.pinRange(first, first);
         manager.pinRange(second, second);
         for (let i = 0; i < 500 && !manager.isReady(); i++) await manager.tick();
-        const { messages } = await manager.compile({ maxTokens: 9_000, reserveForResponse: 0 });
-        const calls = messages.flatMap((m) => m.content).filter((b) => b.type === 'tool_use');
+        const { messages } = await manager.compile({ maxTokens: inParts ? 20_000 : 9_000, reserveForResponse: 0 });
+        const calls = messages.flatMap((m) => m.content).filter((b) => b.type === 'tool_use' && b.id === 'x');
         assert.equal(calls.length, 1, 'premise: the second call is folded');
         assert.ok(answers(messages, 'first', 'x')[0]!.startsWith(STUB), answers(messages, 'first', 'x')[0]);
+        if (inParts) assert.deepEqual(answers(messages, 'y', 'y'), ['FOUND y']);
       } finally {
         await manager.close();
       }
