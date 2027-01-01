@@ -16,7 +16,7 @@ const strategy = new AutobiographicalStrategy(configured.config);
 const manager = await ContextManager.open({ path: storePath, strategy, namespace: 'agents/Sill' });
 try {
   const view = manager.strategyMessageView();
-  // A dry load: applies the stored multiplier and writes no calibration record.
+  // A dry load: applies the calibration decision without writing a calibration record.
   strategy.loadCalibration(view, { dryRun: true });
   const messages = view.getAll();
   const estimates = strategy.postStripEstimates(view);

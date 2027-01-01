@@ -1,8 +1,8 @@
 /**
  * Issue #388: scripts/export-kv-replay-metadata.mjs threw at its first strategy
  * call, loadCalibration without options, and wrote nothing. Run as an operator
- * runs it, it writes every message's metadata, priced by the multiplier the
- * store records, and leaves that record as it was.
+ * runs it, it writes every message's metadata, priced by a still-valid
+ * multiplier the store records, and leaves that record as it was.
  */
 
 import { after, describe, it } from 'node:test';
