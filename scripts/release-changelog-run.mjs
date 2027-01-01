@@ -155,8 +155,8 @@ function releaseIn(dir) {
   if (new RegExp(`^## ${escaped}([^0-9]|$)`, "m").test(text)) {
     fail(
       `refused, and this script changed nothing: a '## ${version}' section already exists, so the pending ` +
-        `entries can't be released as ${version}. A version bump made before it ran stays in package.json. ` +
-        "Release them under a new version: npm version <patch|minor|major>.",
+        `entries can't be released as ${version}. Release them under a version that has no section yet: ` +
+        "npm version <X.Y.Z>.",
     );
   }
 
@@ -224,7 +224,7 @@ function checkInvocation(args, env) {
   if (args.includes("--help") || args.includes("-h")) return "help";
   if (args.length > 0) {
     fail(
-      `refused, and nothing was changed: unknown argument '${args[0]}', and it takes none but --help or -h. ` +
+      `refused, and this script changed nothing: unknown argument '${args[0]}', and it takes none but --help or -h. ` +
         "`node scripts/release-changelog.mjs --help` says what it does.",
     );
   }
@@ -233,13 +233,34 @@ function checkInvocation(args, env) {
     fail(
       "refused, and this script changed nothing: it runs only as the version hook of a version " +
         "command such as `npm version <patch|minor|major>`, after the new version is in package.json " +
-        `(here ${seen("npm_command")} and ${seen("npm_lifecycle_event")}). A version bump made ` +
-        "before it ran stays in package.json. `node scripts/release-changelog.mjs --help` says what it does.",
+        `(here ${seen("npm_command")} and ${seen("npm_lifecycle_event")}). ` +
+        "`node scripts/release-changelog.mjs --help` says what it does.",
     );
   }
   return "release";
 }
 
+// A version command writes the new version, into npm's lock file too, before
+// its `version` hook, and a refusal leaves it there: npm version then refuses
+// the changed working tree, and once it's committed the next bump skips a
+// version. npm version gives the hook both versions. pnpm and yarn don't, and
+// `npm run version` bumps nothing, so without them the note claims no bump.
+function bumpNote({ npm_lifecycle_event: event, npm_old_version: from, npm_new_version: to }) {
+  // --allow-same-version gives the same version twice: nothing to put back.
+  if (event !== "version" || (from !== undefined && from === to)) return "";
+  const putBack = (old) => `\`npm version ${old} --no-git-tag-version --ignore-scripts\``;
+  const where = "in package.json (and package-lock.json, if there is one)";
+  return from && to
+    ? ` The version bump to ${to} stays ${where}. Before bumping again, put ${from} back: ${putBack(from)}.`
+    : ` A version bump made before this script ran stays ${where}. If there was one, put the old version ` +
+        `back before bumping again (\`git diff package.json\` shows it): ${putBack("<old version>")}.`;
+}
+
 export function run(dir, args, env) {
-  return checkInvocation(args, env) === "help" ? USAGE : releaseIn(dir);
+  try {
+    return checkInvocation(args, env) === "help" ? USAGE : releaseIn(dir);
+  } catch (e) {
+    if (e instanceof ReleaseError) e.message += bumpNote(env);
+    throw e;
+  }
 }

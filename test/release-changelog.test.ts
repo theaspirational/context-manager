@@ -59,9 +59,23 @@ function setup(f: Fixture): string {
   return dir;
 }
 
-// The environment `npm version` gives its version hook; a case overrides it,
-// and an undefined value leaves the variable unset.
-const VERSION_HOOK = { npm_command: "version", npm_lifecycle_event: "version" };
+// A version command's `version` hook; a case overrides it, and an undefined
+// value leaves the variable unset. npm version also gives the old and new
+// versions (see npmBump), which are unset here, as under pnpm.
+const VERSION_HOOK = {
+  npm_command: "version",
+  npm_lifecycle_event: "version",
+  npm_old_version: undefined,
+  npm_new_version: undefined,
+};
+
+const npmBump = (from: string, to: string) => ({ npm_old_version: from, npm_new_version: to });
+
+// What a refusal adds when it can't tell which version was there before.
+const UNKNOWN_BUMP =
+  " A version bump made before this script ran stays in package.json (and package-lock.json, if there is one)." +
+  " If there was one, put the old version back before bumping again (`git diff package.json` shows it):" +
+  " `npm version <old version> --no-git-tag-version --ignore-scripts`.\n";
 
 function run(
   dir: string,
@@ -194,7 +208,7 @@ test("accepts bullet content that merely resembles headings or rules", () => {
 
 const refusals: Array<[string, Fixture, RegExp]> = [
   ["nothing to release", {}, /nothing to release as 1\.1\.0/],
-  ["duplicate version section", { version: "1.0.0", fragments: { "a.fixed.md": "- x\n" } }, /'## 1\.0\.0' section already exists/],
+  ["duplicate version section", { version: "1.0.0", fragments: { "a.fixed.md": "- x\n" } }, /'## 1\.0\.0' section already exists.*Release them under a version that has no section yet: npm version <X\.Y\.Z>\./],
   ["unrecognized category suffix", { fragments: { "oops.md": "- x\n" } }, /changelog\.d\/oops\.md: unrecognized file/],
   ["stray non-markdown file", { fragments: { "notes.txt": "hi\n", "a.fixed.md": "- x\n" } }, /changelog\.d\/notes\.txt: unrecognized file/],
   ["empty fragment", { fragments: { "e.fixed.md": "\n" } }, /changelog\.d\/e\.fixed\.md: empty fragment/],
@@ -217,28 +231,34 @@ const refusals: Array<[string, Fixture, RegExp]> = [
 // #198: run any other way than as a version command's hook, the script
 // released into the version package.json already held and deleted the
 // fragments.
-const invocations: Array<[string, { args?: string[]; env?: Record<string, string | undefined> }, RegExp]> = [
+// The last column is whether the run looks like a `version` hook, where a
+// version command may have bumped before the refusal.
+const invocations: Array<[string, { args?: string[]; env?: Record<string, string | undefined> }, RegExp, boolean]> = [
   ["to run directly, outside npm", { env: { npm_command: undefined, npm_lifecycle_event: undefined } },
-    /^release-changelog: refused, and this script changed nothing: it runs only as the version hook of a version command such as `npm version <patch\|minor\|major>`.*npm_command is unset and npm_lifecycle_event is unset/],
+    /^release-changelog: refused, and this script changed nothing: it runs only as the version hook of a version command such as `npm version <patch\|minor\|major>`.*npm_command is unset and npm_lifecycle_event is unset/, false],
   ["to run through `npm run version`, which bumps nothing", { env: { npm_command: "run" } },
-    /npm_command is 'run' and npm_lifecycle_event is 'version'/],
+    /npm_command is 'run' and npm_lifecycle_event is 'version'/, true],
   ["to run through `bun run version`, which bumps nothing", { env: { npm_command: "run-script" } },
-    /npm_command is 'run-script' and npm_lifecycle_event is 'version'/],
+    /npm_command is 'run-script' and npm_lifecycle_event is 'version'/, true],
   ["to run with an npm command other than version, as npx gives a command it starts", { env: { npm_command: "exec" } },
-    /npm_command is 'exec' and npm_lifecycle_event is 'version'\)\. A version bump made before it ran stays in package\.json\./],
+    /npm_command is 'exec' and npm_lifecycle_event is 'version'/, true],
   ["to run as npm version's preversion hook, before the bump", { env: { npm_lifecycle_event: "preversion" } },
-    /npm_command is 'version' and npm_lifecycle_event is 'preversion'/],
+    /npm_command is 'version' and npm_lifecycle_event is 'preversion'/, false],
   ["an argument it doesn't take", { args: ["--dry-run"] },
-    /^release-changelog: refused, and nothing was changed: unknown argument '--dry-run', and it takes none but --help or -h\./],
+    /^release-changelog: refused, and this script changed nothing: unknown argument '--dry-run', and it takes none but --help or -h\./, true],
+  ["an argument it doesn't take, outside npm", { args: ["--dry-run"], env: { npm_command: undefined, npm_lifecycle_event: undefined } },
+    /unknown argument '--dry-run'/, false],
 ];
 
-for (const [name, invocation, message] of invocations) {
+for (const [name, invocation, message, inHook] of invocations) {
   test(`refuses ${name}, without touching anything`, () => {
     const dir = setup({ fragments: { "a.fixed.md": "- x\n" } });
     const before = { changelog: changelog(dir), pending: pending(dir) };
     const r = run(dir, invocation);
     assert.equal(r.status, 1, `expected refusal, got exit ${r.status}:\n${r.stdout}${r.stderr}`);
     assert.match(r.stderr, message);
+    if (inHook) assert.ok(r.stderr.endsWith(UNKNOWN_BUMP), r.stderr);
+    else assert.doesNotMatch(r.stderr, /version bump|put .* back/);
     assert.equal(changelog(dir), before.changelog, "CHANGELOG.md must be untouched");
     assert.deepEqual(pending(dir), before.pending, "no fragment may be deleted on refusal");
   });
@@ -307,11 +327,29 @@ for (const [name, fixture, message] of refusals) {
   test(`refuses ${name} without touching anything`, () => {
     const dir = setup(fixture);
     const before = { changelog: changelog(dir), pending: pending(dir) };
-    const r = run(dir);
+    const to = fixture.version ?? "1.1.0";
+    const r = run(dir, { env: npmBump("0.9.0", to) });
     assert.equal(r.status, 1, `expected refusal, got exit ${r.status}:\n${r.stdout}${r.stderr}`);
     assert.match(r.stderr, message);
+    const note =
+      ` The version bump to ${to} stays in package.json (and package-lock.json, if there is one).` +
+      " Before bumping again, put 0.9.0 back: `npm version 0.9.0 --no-git-tag-version --ignore-scripts`.\n";
+    assert.ok(r.stderr.endsWith(note), r.stderr);
     assert.equal(changelog(dir), before.changelog, "CHANGELOG.md must be untouched");
     assert.deepEqual(pending(dir), before.pending, "no fragment may be deleted on refusal");
   });
 }
 
+
+// pnpm and yarn give the hook neither version.
+test("a refused release says a bump stays when the version command names no versions", () => {
+  const r = run(setup({ fragments: { "e.fixed.md": "\n" } }), { env: { npm_command: undefined } });
+  assert.equal(r.status, 1, r.stdout);
+  assert.ok(r.stderr.endsWith(`e.fixed.md: empty fragment.${UNKNOWN_BUMP}`), r.stderr);
+});
+
+test("a refused release claims no bump under npm version --allow-same-version", () => {
+  const r = run(setup({ fragments: { "e.fixed.md": "\n" } }), { env: npmBump("1.1.0", "1.1.0") });
+  assert.equal(r.status, 1, r.stdout);
+  assert.ok(r.stderr.endsWith("e.fixed.md: empty fragment.\n"), r.stderr);
+});

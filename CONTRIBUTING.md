@@ -140,7 +140,9 @@ never do.
   (subsections emitted in `### Breaking` / `### Added` / `### Changed` /
   `### Fixed` order), deletes the consumed fragments, keeps a fresh empty
   `Unreleased` above, and refuses to release when there is nothing to
-  release; npm then commits and tags. `git push --follow-tags` triggers CI,
+  release; npm then commits and tags. A refusal leaves the bumped version in
+  `package.json` and `package-lock.json`, and says how to put the old one
+  back. `git push --follow-tags` triggers CI,
   which refuses a tag with no matching changelog section, publishes
   `@animalabs/context-manager` to npm, and creates the GitHub release with
   that section as its notes. The two release jobs are independent: some
