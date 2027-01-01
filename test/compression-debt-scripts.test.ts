@@ -86,10 +86,31 @@ AutobiographicalStrategy.prototype.callProvider = async function () {
 };
 `)}`;
 
-const REJECTS = `data:text/javascript,${encodeURIComponent(`
+const TICK_THROWS = `data:text/javascript,${encodeURIComponent(`
 import { AutobiographicalStrategy } from ${JSON.stringify(pathToFileURL(join(process.cwd(), 'dist/src/index.js')).href)};
+AutobiographicalStrategy.prototype.tick = async function () {
+  throw new Error('the tick broke (test)');
+};
+`)}`;
+
+/** A provider that fails as `failure(n)` gives for its n-th call, and answers where it gives nothing. Each call is
+ *  printed with its time, and the drain's own waits end at once with the clock moved on by as much. */
+const failing = (failure: (n: number) => Record<string, unknown> | undefined) => `data:text/javascript,${encodeURIComponent(`
+import { syncBuiltinESMExports } from 'node:module';
+import timers from 'node:timers/promises';
+import { AutobiographicalStrategy } from ${JSON.stringify(pathToFileURL(join(process.cwd(), 'dist/src/index.js')).href)};
+const now = Date.now;
+let skipped = 0;
+Date.now = () => now() + skipped;
+timers.setTimeout = async (ms) => { skipped += ms; };
+syncBuiltinESMExports();
+const failure = ${failure.toString()};
+let calls = 0;
 AutobiographicalStrategy.prototype.callProvider = async function () {
-  throw new Error('the provider is down (test)');
+  const fails = failure(++calls);
+  console.log(JSON.stringify({ event: 'call', at: Date.now() }));
+  if (fails) throw Object.assign(new Error('zz failed (test)'), fails);
+  return { stopReason: 'end_turn', content: [{ type: 'text', text: 'what happened here, in a few words' }] };
 };
 `)}`;
 
@@ -197,19 +218,103 @@ describe('the scripts on a store whose compression quarantine ledger can\'t be r
     assert.deepEqual([seen.at(-1)?.completed, seen.at(-1)?.stopped], [true, 'drained'], again.stdout);
   });
 
-  it('the drain ends at a tick that fails, with its merges reported unpicked, when its chunks can\'t compress', async () => {
+  it('the drain waits out a pause of compression, the provider\'s stated wait included, and goes on', async () => {
+    const limited = join(dir, 'limited');
+    await storeWithPendingChunks(limited);
+    const r = run(DRAIN, [...drainArgs(limited).filter((a) => !a.startsWith('--max-steps')), '--max-steps=200'],
+      failing((n) => (n === 1 ? { type: 'rate_limit', httpStatus: 429, retryable: true, retryAfterMs: 120_000 } : n === 2 ? { type: 'timeout', retryable: false } : undefined)));
+    assert.equal(r.status, 0, r.stdout + r.stderr);
+    const seen = events(r.stdout);
+    const finish = seen.at(-1)!;
+    assert.deepEqual([finish.event, finish.completed, finish.stopped, finish.tickError], ['finish', true, 'drained', undefined], r.stdout);
+    const calls = seen.filter((e) => e.event === 'call').map((e) => Number(e.at));
+    assert.ok(calls[1]! - calls[0]! >= 120_000, `no call inside the stated wait: ${calls[1]! - calls[0]!} ms`);
+    assert.ok(calls[2]! - calls[1]! >= 10_000, `nor inside the backoff, which goes on doubling: ${calls[2]! - calls[1]!} ms`);
+    const waits = seen.filter((e) => e.event === 'wait');
+    assert.deepEqual(waits.map((e) => e.tickError), ['Error: zz failed (test)', 'Error: zz failed (test)']);
+    assert.ok(Date.parse(String(waits[0]!.until)) >= calls[0]! + 120_000, 'it says until when it waits');
+  });
+
+  it('the drain stops rather than wait past --max-wait-minutes, and says until when compression is paused', async () => {
+    const held = join(dir, 'held');
+    await storeWithPendingChunks(held);
+    const args = [...drainArgs(held).filter((a) => !a.startsWith('--max-steps')), '--max-steps=200'];
+    const hours = run(DRAIN, args, failing(() => ({ type: 'rate_limit', httpStatus: 429, retryable: true, retryAfterMs: 3 * 3_600_000 })));
+    assert.equal(hours.status, 1, hours.stdout + hours.stderr);
+    const seen = events(hours.stdout);
+    const calls = seen.filter((e) => e.event === 'call').map((e) => Number(e.at));
+    assert.deepEqual([calls.length, seen.filter((e) => e.event === 'wait').length], [1, 0], 'it stops at once rather than wait an hour for nothing');
+    const finish = seen.at(-1)!;
+    assert.deepEqual([finish.completed, finish.stopped, finish.tickError], [false, 'paused', 'Error: zz failed (test)'], hours.stdout);
+    assert.ok(Date.parse(String(finish.pausedUntil)) >= calls[0]! + 3 * 3_600_000, hours.stdout);
+    assert.match(hours.stderr, /not drained \(paused\): run the drain again [^\n]+\ncompression is paused until \d{4}-[^ ]+Z, and a new run doesn't know of the pause: run it after that, or with a larger --max-wait-minutes or --max-steps to wait longer\n/);
+
+    const endless = run(DRAIN, args, failing(() => ({ type: 'rate_limit', httpStatus: 429, retryable: true, retryAfterMs: Infinity })));
+    assert.equal(endless.status, 1, endless.stdout + endless.stderr);
+    assert.deepEqual([events(endless.stdout).at(-1)?.stopped, events(endless.stdout).at(-1)?.pausedUntil], ['paused', null], endless.stdout);
+    assert.match(endless.stderr, /compression is paused with no end stated, /);
+
+    const longer = run(DRAIN, [...args, '--max-wait-minutes=200'], failing((n) => (n === 1 ? { type: 'rate_limit', httpStatus: 429, retryable: true, retryAfterMs: 3 * 3_600_000 } : undefined)));
+    assert.equal(longer.status, 0, longer.stdout + longer.stderr);
+    for (const bad of ['-1', '1.5', 'x', '10081']) {
+      const refused = run(DRAIN, [...args, `--max-wait-minutes=${bad}`]);
+      assert.equal(refused.status, 2, bad);
+      assert.match(refused.stderr, new RegExp(`invalid --max-wait-minutes=${bad.replace('.', '\\.')}`));
+    }
+  });
+
+  it('the limit counts waits in a row: an outage ends the drain, failures between landings don\'t', async () => {
+    const outage = join(dir, 'outage');
+    await storeWithPendingChunks(outage);
+    const r = run(DRAIN, [...drainArgs(outage).filter((a) => !a.startsWith('--max-steps')), '--max-steps=200'], failing(() => ({ type: 'network', retryable: true })));
+    assert.equal(r.status, 1, r.stdout + r.stderr);
+    const seen = events(r.stdout);
+    assert.equal(seen.at(-1)?.stopped, 'paused', r.stdout);
+    const calls = seen.filter((e) => e.event === 'call').map((e) => Number(e.at));
+    assert.ok(calls.length > 5 && calls.length < 20, `${calls.length} calls`);
+    assert.ok(calls.at(-1)! - calls[0]! <= 61 * 60_000, 'within the hour');
+
+    const flaky = join(dir, 'flaky');
+    await storeWithPendingChunks(flaky);
+    const between = run(DRAIN, [...drainArgs(flaky).filter((a) => !a.startsWith('--max-steps')), '--max-steps=200'],
+      failing((n) => (n % 2 ? { type: 'rate_limit', httpStatus: 429, retryable: true, retryAfterMs: 50 * 60_000 } : undefined)));
+    assert.equal(between.status, 0, between.stdout + between.stderr);
+    assert.ok(events(between.stdout).filter((e) => e.event === 'wait').length > 1, 'premise: it waited more than an hour in all');
+  });
+
+  it('the drain ends with its merges reported unpicked when its chunks can\'t compress before its steps run out', async () => {
     const stalled = join(dir, 'stalled');
     await storeWithPendingChunks(stalled);
-    const r = run(DRAIN, [...drainArgs(stalled).filter((a) => !a.startsWith('--max-steps')), '--max-steps=3'], REJECTS);
+    const r = run(DRAIN, [...drainArgs(stalled).filter((a) => !a.startsWith('--max-steps')), '--max-steps=3'], failing(() => ({})));
     assert.equal(r.status, 1, r.stderr);
     const finish = events(r.stdout).at(-1)!;
     assert.equal(finish.event, 'finish', r.stdout + r.stderr);
     assert.equal(finish.completed, false);
     assert.ok(Number(finish.pendingChunks) > 0, 'premise: chunks still wait for compression');
     assert.equal(finish.mergesUnpicked, true);
-    assert.match(String(finish.tickError), /the provider is down \(test\)/);
-    assert.equal(finish.stopped, 'tick-error');
-    assert.match(r.stderr, /not drained \(tick-error\): run the drain again with the same flags, leaving out --clear-merge-quarantine, which goes on from the store as it stands\n/);
+    assert.match(String(finish.tickError), /zz failed \(test\)/);
+    assert.equal(finish.stopped, 'paused');
+    assert.deepEqual([events(r.stdout).filter((e) => e.event === 'call').length, events(r.stdout).filter((e) => e.event === 'wait').length], [3, 2],
+      'a failed call is a step, and it doesn\'t wait once no step is left');
+  });
+
+  it('the drain ends at a tick whose failure waiting can\'t mend: one that pauses nothing, a rejected key, a spent quota or an unknown model', async () => {
+    const broken = join(dir, 'broken');
+    await storeWithPendingChunks(broken);
+    for (const [loaded, said] of [
+      [TICK_THROWS, /the tick broke \(test\)/],
+      [failing(() => ({ type: 'auth', httpStatus: 401, retryable: false })), /zz failed \(test\)/],
+      [failing(() => ({ type: 'rate_limit', httpStatus: 429, retryable: false, providerErrorCode: 'insufficient_quota' })), /zz failed \(test\)/],
+      [failing(() => ({ type: 'invalid_request', httpStatus: 404, retryable: false, providerErrorCode: 'model_not_found' })), /zz failed \(test\)/],
+    ] as const) {
+      const r = run(DRAIN, [...drainArgs(broken).filter((a) => !a.startsWith('--max-steps')), '--max-steps=3'], loaded);
+      assert.equal(r.status, 1, r.stderr);
+      const seen = events(r.stdout);
+      assert.match(String(seen.at(-1)?.tickError), said);
+      assert.equal(seen.at(-1)?.stopped, 'tick-error');
+      assert.equal(seen.filter((e) => e.event === 'wait').length, 0, r.stdout);
+      assert.match(r.stderr, /not drained \(tick-error\): run the drain again with the same flags, leaving out --clear-merge-quarantine, which goes on from the store as it stands\n/);
+    }
   });
 
   it('the drain stops once only work waiting on the resident\'s tools is left, and says so', async () => {

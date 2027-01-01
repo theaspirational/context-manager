@@ -1202,6 +1202,8 @@ interface CompressionLanePause {
 
 /** The last instant a JavaScript Date can represent (ECMA-262 time value range). */
 const MAX_DATE_MS = 8.64e15;
+/** The longest delay setTimeout takes; a longer one fires at once. */
+const MAX_TIMER_MS = 2 ** 31 - 1;
 /** When the lane may call again: the later of its two constraints. */
 const pauseUntil = (pause: CompressionLanePause): number => Math.max(pause.backoffUntil, pause.statedUntil ?? 0);
 /** Which constraint binds: the provider's stated wait only when it outlasts the backoff. */
@@ -2772,6 +2774,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
   }
   /** In-process pacing after a transient compression failure (see CompressionLanePause). */
   private compressionPause: CompressionLanePause | null = null;
+  /** The background drain's next tick, waiting for the lane's pause to end (resumeDrainAt). */
+  private drainAfterPause: { timer: ReturnType<typeof setTimeout>; resume: () => void } | null = null;
   /**
    * Counts every wholesale re-decision of the compression queue (each
    * rebuild, and each branch-mirror reset). An attempt that fails while the
@@ -3798,6 +3802,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    */
   private endGeneration(): void {
     this.compressionBranchGeneration++;
+    this.forgetDrainAfterPause();
     for (const call of this.callsOut) call.abort();
   }
 
@@ -7136,12 +7141,28 @@ export class AutobiographicalStrategy implements ResettableStrategy {
   }
 
   /**
+   * When the lane's pause ends, in epoch milliseconds, or null when none
+   * stands: `tick()` makes no compression call before then. Infinity for a
+   * hold with no end of its own (see releaseCompressionPause). For a caller
+   * that runs `tick()` in a loop, to wait as the lane does. As in
+   * checkReadiness, a pause bound to an earlier membrane instance shows
+   * until the next tick drops it.
+   */
+  compressionPausedUntil(): number | null {
+    const pause = this.compressionPause;
+    if (!pause || !this.pauseOnLaneModel(pause)) return null;
+    const until = pauseUntil(pause);
+    return Date.now() < until ? until : null;
+  }
+
+  /**
    * Release the provider's stated wait from the lane's pause: the caller's
    * explicit word that the wait no longer holds (agent-framework calls this
    * when an operator releases a provider wait; the release is recorded
    * there). Only the provider-derived constraint goes: the lane's own
    * backoff still paces it, and with it gone too the lane resumes at once.
-   * The failure count is kept (a release is not an answer).
+   * The failure count is kept (a release is not an answer). A background
+   * drain waiting for the pause to end goes on at its new end.
    * `model` limits the release to a pause on that model. True when a stated
    * wait was released.
    */
@@ -7162,6 +7183,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     } else {
       this.diag.warn(`[autobiographical] ${released} was released; compression stays paused by its backoff ${pauseUntilText(pause)}`);
     }
+    if (this.drainAfterPause) this.resumeDrainAt(this.compressionPausedUntil() ?? Date.now(), this.drainAfterPause.resume);
     return true;
   }
 
@@ -10138,7 +10160,9 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    * Stops if a tick fails to make progress (no queue item consumed, by
    * `_drainProgress`) — guards against runaway recursion when tick is a
    * no-op (e.g. no membrane configured, or a subclass override that doesn't
-   * process the queue).
+   * process the queue). Where the lane's pause is what stopped it, one tick
+   * is scheduled for the pause's end and the drain goes on from there
+   * (resumeDrainAt), so the backlog doesn't wait for the next row.
    */
   protected driveSpeculativeDrain(ctx: StrategyContext): void {
     this.requireLoadedBranch('driveSpeculativeDrain');
@@ -10163,6 +10187,32 @@ export class AutobiographicalStrategy implements ResettableStrategy {
 
     const progressBefore = this._drainProgress;
     const drainIdentity = this.loadedBranchIdentity;
+    // The next tick runs only under the loaded identity this drain
+    // started with: once the strategy is detached or reinitialized, or
+    // the store's branch moved, the drain stops here quietly, rather than
+    // run a tick that requireLoadedBranch() refuses and the catch below
+    // logs. A strategy set again starts its own drain from the next
+    // rows that enter its window.
+    const next = (): void => {
+      // No caller awaits this tick, so nothing it throws may leave the
+      // timer: an uncaught exception ends the host's process. A tick that
+      // comes due on a store the host has closed, as its stop() closes
+      // one, doesn't run, and the drain ends quietly, as on a withdrawal.
+      // What the tick throws is logged, as below, unless it is a host's
+      // withdrawal or cancellation.
+      try {
+        if (this.store?.isClosed()) return;
+        if (this.loadedBranchIdentity !== drainIdentity || !this.isLoadedBranchCurrent()) return;
+        this.driveSpeculativeDrain(ctx);
+      } catch (err) {
+        this.diag.error(`AutobiographicalStrategy: speculative-drain error: ${describeCompressionFailure(err)}`);
+      }
+    };
+    const resumeAfterPause = (): void => {
+      const until = this.compressionPausedUntil();
+      if (until === null || this.compressionBranchGeneration !== drainIdentity?.strategyGeneration) return;
+      this.resumeDrainAt(until, next);
+    };
 
     this.tick(ctx)
       .then(() => {
@@ -10173,8 +10223,12 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         // "no progress" and halted the drain mid-backlog. A genuine no-op tick
         // (empty queues, the cap holding production while a hold blocks the
         // head merge, no membrane) doesn't advance the counter, so this still
-        // stops cleanly (no runaway recursion).
-        if (this._drainProgress === progressBefore) return;
+        // stops cleanly (no runaway recursion), until the lane's pause ends
+        // where one stands.
+        if (this._drainProgress === progressBefore) {
+          resumeAfterPause();
+          return;
+        }
         // Recurse to drain more — via the MACROTASK queue (setTimeout 0),
         // never queueMicrotask. Microtasks run before the event loop returns
         // to I/O, so a microtask-chained drain strings its ticks' synchronous
@@ -10184,34 +10238,40 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         // turn start while a post-restart drain ground ~10 compiles). A
         // macrotask hop lets pending sockets/timers run between ticks,
         // capping the added wake latency at ~one tick's compile.
-        // The next tick runs only under the loaded identity this drain
-        // started with: once the strategy is detached or reinitialized, or
-        // the store's branch moved, the drain stops here quietly, rather than
-        // run a tick that requireLoadedBranch() refuses and the catch below
-        // logs. A strategy set again starts its own drain from the next
-        // rows that enter its window.
-        setTimeout(() => {
-          // No caller awaits this tick, so nothing it throws may leave the
-          // timer: an uncaught exception ends the host's process. A tick that
-          // comes due on a store the host has closed, as its stop() closes
-          // one, doesn't run, and the drain ends quietly, as on a withdrawal.
-          // What the tick throws is logged, as below, unless it is a host's
-          // withdrawal or cancellation.
-          try {
-            if (this.store?.isClosed()) return;
-            if (this.loadedBranchIdentity !== drainIdentity || !this.isLoadedBranchCurrent()) return;
-            this.driveSpeculativeDrain(ctx);
-          } catch (err) {
-            this.diag.error(`AutobiographicalStrategy: speculative-drain error: ${describeCompressionFailure(err)}`);
-          }
-        }, 0);
+        setTimeout(next, 0);
       })
       .catch((err) => {
         // A host's withdrawal, or its cancellation of a call, stops the drain
         // quietly: the host asked for it.
         if (compressionFailureKind(err) === 'abort') return;
         this.diag.error(`AutobiographicalStrategy: speculative-drain error: ${describeCompressionFailure(err)}`);
+        resumeAfterPause();
       });
+  }
+
+  /**
+   * Run `resume`, the background drain's next tick, at `until`, the end of
+   * the lane's pause. One timer at a time: a later pause, or a release of
+   * this one, sets it anew. It doesn't keep the process alive, and it goes
+   * with the generation (endGeneration). Where the pause still stands when
+   * it fires (one longer than a timer can hold, or with no end, or a timer
+   * that came a moment early), it waits again.
+   */
+  private resumeDrainAt(until: number, resume: () => void): void {
+    this.forgetDrainAfterPause();
+    const timer = setTimeout(() => {
+      this.drainAfterPause = null;
+      const still = this.compressionPausedUntil();
+      if (still === null) resume();
+      else this.resumeDrainAt(still, resume);
+    }, Math.min(Math.max(0, until - Date.now()), MAX_TIMER_MS));
+    timer.unref();
+    this.drainAfterPause = { timer, resume };
+  }
+
+  private forgetDrainAfterPause(): void {
+    if (this.drainAfterPause) clearTimeout(this.drainAfterPause.timer);
+    this.drainAfterPause = null;
   }
 
   /**

@@ -180,11 +180,9 @@ describe('compression lifecycle: the tick, the drain and holds', () => {
     manager.close();
   });
 
-  it('the drain starts nothing after a tick that threw, until the next message', async (t) => {
+  it('the drain starts nothing after a tick that threw, until the pause it set ends', async (t) => {
     const path = await closedChunksStore(t);
-    // The deferral asks for a recheck after 100 ms, so a drain that re-armed at its retry would come due inside
-    // the hour this test lets pass.
-    const { membrane, calls } = scripted([{ throw: admissionDeferral(100) }, OK]);
+    const { membrane, calls } = scripted([{ throw: admissionDeferral(20_000) }, OK]);
     const errors = mock.method(console, 'error', () => {});
     t.after(() => errors.mock.restore());
     const manager = await ContextManager.open({
@@ -199,10 +197,9 @@ describe('compression lifecycle: the tick, the drain and holds', () => {
       await advance(5_000, () => errors.mock.calls.some((call) => /speculative-drain error: .*zz held by provider admission/.test(String(call.arguments[0])))),
       'the drain logs what the tick threw',
     );
-    await advance(60 * 60_000, () => calls.length > 1, 1_000);
-    assert.equal(calls.length, 1, 'nothing resumed the drain in the hour after');
-    manager.addMessage('Claude', [text(say(101))]);
-    assert.ok(await advance(5_000, () => calls.length > 1), 'the next message resumes the drain');
+    await advance(10_000, () => calls.length > 1, 1_000);
+    assert.equal(calls.length, 1, 'nothing resumes the drain inside the pause');
+    assert.ok(await advance(15_000, () => calls.length > 1, 1_000), 'the end of the pause resumes the drain, with no new message');
     manager.close();
   });
 

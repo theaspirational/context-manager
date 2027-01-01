@@ -1942,7 +1942,9 @@ export interface AutobiographicalConfig {
   /** When true, rows entering the window (onPresented: each add in legacy
    *  mode, each presentRows once a host presents rows) fire tick() as a
    *  background promise so compression runs automatically without the
-   *  framework calling tick() explicitly. The name is the hook's older one. */
+   *  framework calling tick() explicitly. When a failed call pauses
+   *  compression, it goes on by itself once the pause ends. The name is the
+   *  hook's older one. */
   autoTickOnNewMessage: boolean;
   /** Base instruction-hook customization; see docs/compression-instructions.md. */
   compressionInstructions?: CompressionInstructions;
