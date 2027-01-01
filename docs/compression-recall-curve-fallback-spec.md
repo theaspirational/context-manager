@@ -619,7 +619,8 @@ alert accounting, and periodic checkpoints append events. Same-process strategy
 instances use a module-level `JsStore + branch name + family key` in-flight
 registry to coalesce provider work, and serialize short durable mutations per
 store/branch/state. The operation also captures per-store and per-strategy
-branch generations (including same-name switch round trips); after every
+branch generations (including same-name switch round trips, and a branch deleted
+and made again under its name directly in Chronicle); after every
 provider await and before summary/quarantine/alert mutation, a branch-name/
 generation mismatch discards the result without writing either branch.
 Different keys cannot overwrite one another, and a stale
