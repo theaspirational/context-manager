@@ -103,8 +103,8 @@ jobs:
       - name: Publish
         run: npm publish --access public --provenance
         env:
-          # prepublishOnly checks the release holds again, as the build job
-          # did, with the same token.
+          # For prepublishOnly, which checks the release holds again, as the
+          # build job did.
           GH_TOKEN: ${{ github.token }}
 
   github-release:
@@ -134,7 +134,7 @@ jobs:
 
       # Checked again here, as prepublishOnly checks it again in the
       # publish job: a hold filed after the build job's check still stops
-      # whichever of the two checks comes after it.
+      # each of the two jobs that hasn't checked again yet.
       - name: Release holds
         run: node scripts/release-holds.mjs
         env:

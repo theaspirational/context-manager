@@ -167,13 +167,21 @@ never do.
   `release-hold`, or ask a maintainer to label it. Close it once that has
   happened, or if it no longer applies; the release can then go ahead. When
   what has to happen is a fix that this package itself must release, close
-  the hold once the fix is merged, then release. While a hold is open,
-  `npm version` stops before it bumps anything, `npm publish` refuses, and
-  the publish workflow refuses both its npm publish and its GitHub release
-  notes, each checking when it runs (`scripts/release-holds.mjs`). The check
-  also stops a release when it can't read the holds from GitHub, and says
-  why. `--ignore-scripts` skips it, on `npm version` as it skips the bump
-  check above, and on `npm publish`. Publishing a tarball made earlier with
+  the hold once the fix is merged, then release from an up-to-date `main`.
+  If a tag was made before the fix, release a new version instead of
+  re-running the tag's workflow: a re-run releases the tagged commit, which
+  doesn't have the fix. The new version's GitHub release notes hold only its
+  own changelog section, so add the held version's section to them by hand.
+  While a hold is open, `npm version` stops before it bumps anything,
+  `npm publish` refuses, and the publish workflow refuses both its npm
+  publish and its GitHub release notes, each checking when it runs
+  (`scripts/release-holds.mjs`). That goes for a patch from a
+  `release/X.Y.x` branch that has this check too, even when only `main`
+  would do harm: to release one, close the hold, and reopen it once the
+  patch's npm publish and release notes are both out. The check also stops a
+  release when it can't read the holds from GitHub, and says why.
+  `--ignore-scripts` skips it, on `npm version` as it skips the bump check
+  above, and on `npm publish`. Publishing a tarball made earlier with
   `npm pack` skips it too. A hold stops releases, not merges, so when the
   hazard is in an open pull request, say so in that pull request's comments.
 

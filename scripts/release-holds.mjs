@@ -151,6 +151,8 @@ if (holds.length > 0) {
       `Release held: ${holds.length === 1 ? "an open issue is" : `${holds.length} open issues are`} labelled ${LABEL} in ${repo} (named by ${namedBy}).`,
       ...holds.map((hold) => `  #${hold.number} ${hold.title}`),
       `Resolve each one, or close it if it no longer applies, then ${rerun}. ${where}`,
+      // A re-run of the tag's workflow checks out the same commit again.
+      "If one took a fix in this package, release a commit that has the fix. A tag made before the fix doesn't have it: release a new version instead of re-running its workflow.",
     ].join("\n"),
   );
 }

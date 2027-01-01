@@ -2,11 +2,12 @@
 // script against a local stand-in for GitHub's issues endpoint, in a
 // throwaway directory with its own package.json. The last cases run npm
 // itself with this repository's preversion and prepublishOnly entries, so
-// the wiring that makes `npm version` and `npm publish` stop is tested too.
+// the wiring that makes `npm version` and `npm publish` stop is tested too,
+// and read publish.yml for the workflow's.
 import { after, test } from "node:test";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingHttpHeaders } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -378,6 +379,8 @@ test("the stop message says how to go on where it ran", async () => {
   try {
     const workflow = await run(project(PKG), { GITHUB_API_URL: gh.url, GITHUB_ACTIONS: "true" });
     assert.match(workflow.stderr, /then re-run this workflow for the tag\./);
+    // A re-run releases the tagged commit, without a fix merged since.
+    assert.match(workflow.stderr, /A tag made before the fix doesn't have it: release a new version instead of re-running its workflow\.\n$/);
     // npm version comes before any tag, wherever it runs.
     const versionInActions = await run(project(PKG), { GITHUB_API_URL: gh.url, GITHUB_ACTIONS: "true", npm_lifecycle_event: "preversion" });
     assert.match(versionInActions.stderr, /then run npm version again\./);
@@ -398,16 +401,17 @@ test("no repository to ask stops the release", async () => {
 
 /** A throwaway package whose preversion and prepublishOnly are this
  *  repository's own, with the script beside it and a stand-in for the build
- *  that prepublishOnly runs after the check. */
+ *  that prepublishOnly runs after the check, which leaves a file "built". */
 function wiredProject(): string {
   const scripts = (JSON.parse(readFileSync(PACKAGE_JSON, "utf8")) as { scripts: Record<string, string> }).scripts;
   const dir = project({
     ...PKG,
-    scripts: { preversion: scripts.preversion, prepublishOnly: scripts.prepublishOnly, build: "node -e 0" },
+    scripts: { preversion: scripts.preversion, prepublishOnly: scripts.prepublishOnly, build: "node build.cjs" },
   });
   mkdirSync(join(dir, "scripts"));
   copyFileSync(SCRIPT, join(dir, "scripts", "release-holds.mjs"));
   copyFileSync(BUMP, join(dir, "scripts", "release-bump.mjs"));
+  writeFileSync(join(dir, "build.cjs"), 'require("node:fs").writeFileSync("built", "");');
   writeFileSync(join(dir, ".npmrc"), "");
   return dir;
 }
@@ -469,6 +473,7 @@ test("this repository's prepublishOnly stops npm publish while a hold is open", 
     assert.notEqual(result.code, 0);
     assert.match(result.stderr, /#300 DefaultErrorPolicy/);
     assert.match(result.stderr, /then run npm publish again\./);
+    assert.ok(!existsSync(join(dir, "built")), "stopped before the build");
   } finally {
     await gh.close();
   }
@@ -481,7 +486,35 @@ test("with no hold open, this repository's prepublishOnly lets npm publish go ah
     const result = await npm(dir, ["publish", "--dry-run"], gh.url);
     assert.equal(result.code, 0, result.stderr);
     assert.ok(gh.seen.some((s) => s.url.startsWith("/repos/owner/repo/issues?")));
+    assert.ok(existsSync(join(dir, "built")));
   } finally {
     await gh.close();
+  }
+});
+
+test("publish.yml checks the holds in its build job and in each job that releases", () => {
+  // No YAML parser among the dependencies, so this reads the text: a job's
+  // key is indented two spaces, a step's dash six.
+  const workflow = readFileSync(new URL("../../.github/workflows/publish.yml", import.meta.url), "utf8");
+  const jobs = new Map(
+    workflow.slice(workflow.indexOf("\njobs:\n")).split(/\n(?=  [\w-]+:\n)/).slice(1)
+      .map((job) => [job.slice(2, job.indexOf(":")), job] as const),
+  );
+  // The step that checks, and the one it has to come before.
+  const checks: Array<[job: string, check: RegExp, before: RegExp]> = [
+    ["build-and-test", /^        run: node scripts\/release-holds\.mjs$/m, /^        run: npm install$/m],
+    // prepublishOnly checks here, so the publish has to run npm's scripts.
+    ["publish", /^        run: npm publish (?!.*--ignore-scripts)/m, /^        run: npm publish /m],
+    ["github-release", /^        run: node scripts\/release-holds\.mjs$/m, /gh release create/],
+  ];
+  for (const [name, check, before] of checks) {
+    const job = jobs.get(name) ?? "";
+    assert.match(job, /^      issues: read$/m, `${name} can list the holds`);
+    const steps = job.split(/\n(?=      - )/);
+    const at = steps.findIndex((step) => check.test(step));
+    assert.ok(at > 0, `${name} checks the holds`);
+    assert.match(steps[at]!, /^          GH_TOKEN: \$\{\{ github\.token \}\}$/m, `${name} checks with its token`);
+    assert.doesNotMatch(steps[at]!, /^        if: (?!startsWith\(github\.ref, 'refs\/tags\/v'\)$)/m, `${name} checks for every tag`);
+    assert.ok(at <= steps.findIndex((step) => before.test(step)), `${name} checks first`);
   }
 });
