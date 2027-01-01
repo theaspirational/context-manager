@@ -272,7 +272,6 @@ const carries = (s: RepairSummary): boolean => carriesItsSource(s);
 const setParent = (s: RepairSummary, id: string | undefined): void => {
   if (id === undefined) { delete s.mergedInto; delete s.parentId; return; }
   // Always in `mergedInto`, where settling puts it: a plan that leaves it to `parentId` alone is settled again, and printed as a fault.
-  if (s.parentId != null) s.parentId = id;
   s.mergedInto = id;
 };
 
