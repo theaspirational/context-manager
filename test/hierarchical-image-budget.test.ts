@@ -65,8 +65,8 @@ async function assertBudgetIsWhatIsSent(compile: Awaited<ReturnType<typeof open>
 const REGIONS: ReadonlyArray<readonly [region: 'head' | 'middleRaw' | 'tail', name: string, options: AutobiographicalOptions]> = [
   ['tail', 'the recent window', {}],
   ['head', 'the head window', { headWindowTokens: 100_000 }],
-  // No chunk closes at this size, so the middle goes out raw until one does.
-  ['middleRaw', 'the middle', { recentWindowTokens: 1, targetChunkTokens: 100_000 }],
+  // No chunk closes at this size, so the middle goes out raw, apart from the message the seeded summary stands for.
+  ['middleRaw', 'the middle around a recall pair', { recentWindowTokens: 1, targetChunkTokens: 100_000 }],
   ['middleRaw', 'the middle after a combined pair', { recentWindowTokens: 1, targetChunkTokens: 100_000, positionedRecallPairs: false }],
 ];
 
@@ -74,9 +74,13 @@ describe('the hierarchical selection budgets a stripped image as its placeholder
   for (const [region, name, options] of REGIONS) {
     for (const maxMessageTokens of [0, 60]) {
       it(`in ${name}${maxMessageTokens ? ', under maxMessageTokens' : ''}`, async () => {
-        const { manager, compile } = await open({ ...options, maxMessageTokens }, pictures(4));
+        const { manager, strategy, ids, compile } = await open({ ...options, maxMessageTokens }, pictures(5));
+        if (region === 'middleRaw') strategy.seed('L1-1', [ids[1]!], 'what happened at the mill');
         const { compiled, images } = await assertBudgetIsWhatIsSent(compile);
-        assert.equal(images.length, 1, 'premise: three of the four images are stripped');
+        assert.equal(images.length, 1, 'premise: every image but the newest is stripped');
+        assert.equal(compiled.messages.findIndex((m) => JSON.stringify(m.content).includes('what happened at the mill')),
+          region !== 'middleRaw' ? -1 : options.positionedRecallPairs === false ? 1 : 2,
+          'premise: the recall pair goes out in its place, or combined, before the raw middle');
         assert.equal(JSON.stringify(compiled.messages).includes('truncated'), maxMessageTokens > 0, 'premise: the cap cuts only where it is set');
         assert.ok(compiled.renderStats![region].messages >= 3, `premise: ${name} holds the stripped images`);
         manager.close();
