@@ -1230,8 +1230,8 @@ test('a continuity relaxation whose expiry a Date cannot represent is rejected (
       assert.match(lines.pop()!, /^warn .* invalid or expired input; continuity remains at 1/);
     }
 
-    // A dry select reads the same expiries as valid. The valid one before the
-    // rejected one shows that the multiplier read is the dry select's own.
+    // A dry select accepts and rejects the same expiries. The valid one goes
+    // first, to show that the multiplier read is the dry select's own.
     for (const dry of [
       (opts: ReturnType<typeof relaxed>) => manager.previewContext(budget, undefined, opts),
       (opts: ReturnType<typeof relaxed>) => manager.compile(budget, undefined, { ...opts, dryRun: true }),
