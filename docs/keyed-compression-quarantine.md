@@ -246,18 +246,19 @@ or call the alarm handler. The native paid-off sweep's other limitations are
 unchanged.
 
 The open episode is also kept in the store, by branch and namespace, in
-`<namespace>/autobio:compression-quarantine-alarm`: `{ branch }` while it is
-open, `null` once it ends. An instance that loads the branch takes it up, so an
-alarm raised before a restart still ends with one empty callback, even when the
-quarantine was cleared before the new instance's first check. Details:
+`<namespace>/autobio:compression-quarantine-alarm`: `{ branchId }` while it
+is open, `null` once it ends. An instance that loads the branch takes it up, so
+an alarm raised before a restart still ends with one empty callback, even when
+the quarantine was cleared before the new instance's first check. Details:
 
 - The waiver request isn't kept. An episode ends with the neutral
   `quarantine-empty` when an earlier instance took the waiver, or when this one
   has since loaded another branch that has an open episode.
 - If the end can't be stored, the branch's next load makes the empty callback
   come again.
-- A fork copies the value, which names the parent's branch, so the fork reads
-  no open episode of its own from it. `derive` leaves it behind.
+- A fork copies the value, which holds the parent's branch id, so the fork
+  reads no open episode of its own from it, even under a deleted parent's name.
+  `derive` leaves it behind.
 - An audit-only open neither takes up an episode nor writes one.
 - A store from before this state holds no episode.
 

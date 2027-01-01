@@ -562,7 +562,7 @@ describe('the compression-quarantine all-clear is said only when the quarantine 
   it('reads no episode from a store that holds none, or a value it can\'t use', async () => {
     const fx = await refused('no-episode');
     fx.manager.close();
-    for (const stored of [undefined, null, 'open', [], { branch: 7 }]) {
+    for (const stored of [undefined, null, 'open', [], { branchId: 7 }]) {
       const next = await reopen('no-episode');
       if (stored !== undefined) next.manager.getStore().setStateJson(EPISODE, stored);
       next.manager.close();
@@ -622,9 +622,30 @@ describe('the compression-quarantine all-clear is said only when the quarantine 
     other.manager.close();
   });
 
+  it('takes up no episode of a deleted branch on a new one of its name', async () => {
+    const fx = await refused('reused-name');
+    const source = await fx.manager.fork('source');
+    await fx.manager.switchBranch(source);
+    await sounding(fx.strategy);
+    const copy = await fx.manager.fork('copy');
+    await fx.manager.switchBranch(copy);
+    await fx.strategy.clearCompressionRefusalQuarantine();
+    fx.store.deleteBranch(source);
+    fx.manager.close();
+
+    const next = await reopen('reused-name');
+    if (next.manager.currentBranch().name !== copy) await next.manager.switchBranch(copy);
+    next.manager.getStore().createBranch(source);
+    await next.manager.switchBranch(source);
+    assert.ok(next.manager.getStore().getStateJson(EPISODE), 'setup: it holds a copy of the deleted branch\'s episode');
+    const said = await twoChecks(next.strategy);
+    assert.deepEqual([said.lines, said.handled], [[], []]);
+    next.manager.close();
+  });
+
   it('stores the start and the end before the handler hears them, so a handler that switches branches hears one all-clear', async () => {
     const fx = await refused('handler');
-    const home = fx.manager.currentBranch().name;
+    const { id: homeId, name: home } = fx.store.currentBranch();
     const other = fx.manager.branchAt(fx.manager.getAllMessages()[0]!.id, 'handler-other');
     const heardWith: unknown[] = [];
     let moving: Promise<unknown> = Promise.resolve();
@@ -639,7 +660,7 @@ describe('the compression-quarantine all-clear is said only when the quarantine 
     assert.equal(fx.manager.currentBranch().name, other, 'setup: the handler moved the branch');
     await fx.manager.switchBranch(home);
     await fx.strategy.alarm();
-    assert.deepEqual(heardWith, [[1, { branch: home }], [0, null]]);
+    assert.deepEqual(heardWith, [[1, { branchId: homeId }], [0, null]]);
     fx.manager.close();
   });
 
@@ -703,7 +724,7 @@ describe('the compression-quarantine all-clear is said only when the quarantine 
     fx.store.setStateJson = set;
     later(INTERVAL);
     await sounding(fx.strategy);
-    assert.deepEqual(fx.store.getStateJson(EPISODE), { branch: fx.manager.currentBranch().name }, 'the next repeat stores it');
+    assert.deepEqual(fx.store.getStateJson(EPISODE), { branchId: fx.store.currentBranch().id }, 'the next repeat stores it');
     fx.manager.close();
   });
 
@@ -724,6 +745,10 @@ describe('the compression-quarantine all-clear is said only when the quarantine 
     assert.equal(await checksOf(3), 1, 'once within the interval');
     later(INTERVAL);
     assert.equal(await checksOf(3), 1, 'and once an interval on');
+    later(INTERVAL);
+    checks = 0;
+    await Promise.all([strategy.alarm(), strategy.alarm()]);
+    assert.equal(checks, 1, 'and once where two ticks overlap');
     await manager.setStrategy(strategy);
     assert.equal(await checksOf(3), 1, 'a new load is checked at once');
     later(INTERVAL);

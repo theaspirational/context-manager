@@ -2748,7 +2748,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
   protected get compressionRefusalQuarantineLedgerStateId(): string {
     return `${this.ns}/autobio:compression-refusal-quarantine-events`;
   }
-  /** The open alarm episode (recordAlarmEpisode): `{ branch }`, or null with none open. */
+  /** The open alarm episode (recordAlarmEpisode): `{ branchId }`, or null with none open. */
   protected get compressionQuarantineAlarmStateId(): string {
     return `${this.ns}/autobio:compression-quarantine-alarm`;
   }
@@ -3738,7 +3738,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         this.checkMergeThreshold();
       }
       if (abortIfStale()) return;
-      this.resumeAlarmEpisode(sourceBranch.name);
+      this.resumeAlarmEpisode();
 
       // Commit only after every load/migration/rebuild/queue step completed for
       // the exact store branch generation observed at entry.
@@ -6098,8 +6098,9 @@ export class AutobiographicalStrategy implements ResettableStrategy {
   private quarantineAlarmLastAt = 0;
   /**
    * When the alarm last checked the quarantine, so that with no episode open
-   * it checks once an interval. A failed read isn't a check. 0, due at once,
-   * on a new load and when this instance quarantines a chunk.
+   * it checks once an interval. Set as a check starts, so that a tick
+   * overlapping it makes none. 0, due at once, on a new load, after a failed
+   * read and when this instance quarantines a chunk.
    */
   private quarantineCheckedAt = 0;
   /**
@@ -6286,10 +6287,14 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     }
   }
 
-  /** Whether the store holds an open alarm episode of `branch`. A fork copies its parent's, which names the parent. */
-  private storedAlarmEpisodeOf(branch: string): boolean {
-    const stored = this.store?.getStateJson(this.compressionQuarantineAlarmStateId) as { branch?: unknown } | null | undefined;
-    return stored?.branch === branch;
+  /**
+   * Whether the store holds an open alarm episode of the branch with this id.
+   * A fork copies its parent's, which holds the parent's id. Not by name,
+   * which a new branch can take over from a deleted one.
+   */
+  private storedAlarmEpisodeOf(branchId: string): boolean {
+    const stored = this.store?.getStateJson(this.compressionQuarantineAlarmStateId) as { branchId?: unknown } | null | undefined;
+    return stored?.branchId === branchId;
   }
 
   /**
@@ -6300,10 +6305,11 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    * doesn't record an episode's end, so it leaves the episode to the
    * resident. A failed read is logged, and doesn't stop the load.
    */
-  private resumeAlarmEpisode(branch: string): void {
-    if (this.config.auditOnly) return;
+  private resumeAlarmEpisode(): void {
+    if (this.config.auditOnly || !this.store) return;
+    const { id, name: branch } = this.store.currentBranch();
     try {
-      if (!this.storedAlarmEpisodeOf(branch)) return;
+      if (!this.storedAlarmEpisodeOf(id)) return;
     } catch (error) {
       this.diag.warn("[compression-quarantine] the stored alarm episode couldn't be read, so none is taken up:", error);
       return;
@@ -6325,9 +6331,9 @@ export class AutobiographicalStrategy implements ResettableStrategy {
   private recordAlarmEpisode(open: boolean): void {
     if (this.config.auditOnly || !this.store) return;
     try {
-      const branch = this.store.currentBranch().name;
-      if (this.storedAlarmEpisodeOf(branch) === open) return;
-      this.store.setStateJson(this.compressionQuarantineAlarmStateId, open ? { branch } : null);
+      const branchId = this.store.currentBranch().id;
+      if (this.storedAlarmEpisodeOf(branchId) === open) return;
+      this.store.setStateJson(this.compressionQuarantineAlarmStateId, open ? { branchId } : null);
     } catch (error) {
       this.diag.warn(`[compression-quarantine] the alarm episode's ${open ? 'start' : 'end'} couldn't be stored:`, error);
     }
@@ -6350,6 +6356,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     // tick, or within one interval where another instance recorded it, and
     // then sustains it.)
     if (!this.quarantineAlarmActive && now - this.quarantineCheckedAt < interval) return;
+    this.quarantineCheckedAt = now;
     // Best-effort stale-hold sweep before reading status; not proof of debt.
     const sweptIdentity = this.loadedBranchIdentity;
     await this.sweepPaidOffQuarantineRecords();
@@ -6358,6 +6365,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     if (this.loadedBranchIdentity !== sweptIdentity || !this.isLoadedBranchCurrent()) return;
     const { status, error } = this.readCompressionQuarantineStatus(now);
     if (status.unreadable) {
+      this.quarantineCheckedAt = 0;
       // A read that failed says nothing about the debt, so the episode, its
       // repeat clock and the handler stay as they were. Said once an
       // interval, on a clock of its own.
@@ -6368,7 +6376,6 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       );
       return;
     }
-    this.quarantineCheckedAt = now;
     const scope = { ns: this.ns, branch: this.store?.currentBranch().name ?? '' };
     if (status.count === 0) {
       // All-clear must travel the SAME channel the alarm did — after an
