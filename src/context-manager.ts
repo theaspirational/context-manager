@@ -4402,11 +4402,13 @@ export class ContextManager {
    * rejects, naming the stored message, without resetting the head window.
    * So does a presentation of it that fails, or whose strategy hook closes
    * the manager, sets a strategy, moves the store's branch or takes the
-   * transition out of the window again, and a read of the window, before
-   * the presentation or after it, that fails. Each such refusal says where
-   * the transition stands as the store and then the window tell it when
-   * the call refuses: no longer stored (a listener or a hook removed it,
-   * through this manager or another on the slot), presented, presented in
+   * transition out of the window again, a read of the window, before the
+   * presentation or after it, that fails, and the strategy's own
+   * resetHeadWindow where it throws (its error is the rejection's `cause`).
+   * Each such refusal says where the transition stands as the store and
+   * then the window tell it when the call refuses: no longer stored (a
+   * listener or a hook removed it, through this manager or another on the
+   * slot), presented, presented in
    * part (a listener of a sharded transition's first shard's add presented
    * the shards stored by then), stored and out of the window, or, in
    * legacy mode, where the window is the record, stored. Where they can't
@@ -4461,11 +4463,12 @@ export class ContextManager {
     // what a later call that goes ahead does: it stores a second transition.
     // After a close(), or while a strategy initializes, a later call refuses
     // at once.
-    const refuse = (reason: string, where: string): Error =>
+    const refuse = (reason: string, where: string, options?: ErrorOptions): Error =>
       new Error(
         `${reason.endsWith('.') ? reason : `${reason}.`} Its transition add finished: message ${msgId} ` +
           `${where}, and the head window wasn't reset. A later resetHeadWindow() that goes ahead adds ` +
           'another transition message.',
+        options,
       );
     const reasonOf = (error: unknown) => (error instanceof Error ? error.message : String(error));
     // How much of the transition's body the window holds: every shard,
@@ -4492,10 +4495,11 @@ export class ContextManager {
     // is on another branch than the one the add stored it on, or can't say
     // its branch, or can't say whether it holds the transition; once a host
     // presents, the words say so, and in legacy
-    // mode, where only the refusal after the add can be reached, they are
-    // main's ("stored"). `out` is where the window lacks it and the store
-    // holds it: once a host presents, stored and out of the window, and in
-    // legacy mode, where the window is the record, stored.
+    // mode, where only the refusals after the add and after the strategy's
+    // own reset can be reached, they are main's ("stored"). `out` is where
+    // the window lacks it and the store holds it: once a host presents,
+    // stored and out of the window, and in legacy mode, where the window is
+    // the record, stored.
     const whereNow = (known: string, out?: string): string => {
       const lastKnown = (why: string) =>
         legacyAtAdd ? `is ${known}` : `was ${known} on the branch it was added on, as the call last knew, and ${why}`;
@@ -4542,9 +4546,11 @@ export class ContextManager {
     // naming the stored transition, which a listener may have presented.
     // One a listener removed is out: its presentation refuses its id.
     const outOfWindow = (): boolean => heldOfBody() !== 'all';
+    let presented: boolean;
     let presenting: boolean;
     try {
-      presenting = this.windowIndex.mode() === 'presented' && outOfWindow();
+      presented = this.windowIndex.mode() === 'presented';
+      presenting = presented && outOfWindow();
     } catch (error) {
       throw refuse(`ContextManager.resetHeadWindow couldn't read the window to present its transition: ${reasonOf(error)}`, whereNow('stored and maybe presented'));
     }
@@ -4585,7 +4591,15 @@ export class ContextManager {
     }
 
     // Reset head window to start from this message
-    this.strategy.resetHeadWindow(msgId);
+    try {
+      this.strategy.resetHeadWindow(msgId);
+    } catch (error) {
+      throw refuse(
+        `ContextManager.resetHeadWindow: the strategy's resetHeadWindow failed: ${reasonOf(error)}`,
+        whereNow(presented ? 'stored and presented' : 'stored'),
+        { cause: error },
+      );
+    }
 
     return summary;
   }

@@ -24,6 +24,7 @@ import {
   PassthroughStrategy,
   isResettableStrategy,
 } from '../src/index.js';
+import { JsStore } from '@animalabs/chronicle';
 import type { ContentBlock } from '@animalabs/membrane';
 import type { StrategyContext } from '../src/index.js';
 
@@ -544,6 +545,66 @@ describe('Head Window Reset', () => {
 
       manager.close();
     });
+
+    // #290: the strategy's bare error didn't say that the transition was
+    // stored, so a caller that tried again stored a second one.
+    for (const mode of ['legacy', 'presented'] as const) {
+      it(`names the stored transition when the strategy's resetHeadWindow throws (${mode} mode)`, async () => {
+        cleanup();
+        const failure = new Error('zz-reset-failed');
+        class ThrowingReset extends PassthroughStrategy {
+          resetHeadWindow(_newStartId: string | null): void { throw failure; }
+          async generateTransitionSummary(): Promise<string> { return 'summary'; }
+        }
+        const manager = await ContextManager.open({ path: TEST_STORE_PATH, strategy: new ThrowingReset() });
+        try {
+          manager.addMessage('user', textBlock('Old context'));
+          if (mode === 'presented') manager.presentRows([]);
+          const error = await manager.resetHeadWindow().then(
+            () => assert.fail('expected a rejection'),
+            (e: unknown) => e as Error,
+          );
+          const transitions = manager.getAllMessages().filter((m) => m.participant === 'Context Manager');
+          assert.strictEqual(transitions.length, 1, 'the transition is stored');
+          assert.strictEqual(
+            error.message,
+            "ContextManager.resetHeadWindow: the strategy's resetHeadWindow failed: zz-reset-failed. " +
+            `Its transition add finished: message ${transitions[0]!.id} is stored${mode === 'presented' ? ' and presented' : ''}, ` +
+            "and the head window wasn't reset. A later resetHeadWindow() that goes ahead adds another transition message.",
+          );
+          assert.strictEqual(error.cause, failure, "the strategy's error is the cause");
+        } finally {
+          manager.close();
+        }
+      });
+
+      it(`says what it last knew of the transition when that reset moves the store's branch and throws (${mode} mode)`, async () => {
+        cleanup();
+        const store = JsStore.openOrCreate({ path: TEST_STORE_PATH });
+        class MovesAndThrows extends PassthroughStrategy {
+          resetHeadWindow(_newStartId: string | null): void {
+            store.createBranch('elsewhere');
+            store.switchBranch('elsewhere');
+            throw new Error('zz-moved');
+          }
+          async generateTransitionSummary(): Promise<string> { return 'summary'; }
+        }
+        const manager = await ContextManager.open({ store, strategy: new MovesAndThrows() });
+        try {
+          if (mode === 'presented') manager.presentRows([]);
+          const where = mode === 'presented'
+            ? 'was stored and presented on the branch it was added on, as the call last knew, and the store is on another branch now'
+            : 'is stored';
+          await assert.rejects(manager.resetHeadWindow(), (error: Error) => {
+            assert.ok(error.message.includes(` ${where}, and the head window wasn't reset.`), error.message);
+            return true;
+          });
+        } finally {
+          manager.close();
+          store.close();
+        }
+      });
+    }
   });
 
   describe('isResettableStrategy type guard', () => {
