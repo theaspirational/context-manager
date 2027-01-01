@@ -839,6 +839,14 @@ test('a usage report inside the calibration dead band keeps the kv-unified fores
     _lastKvUnified: { lastTimings: { forestDerived: boolean } | null } | null;
   };
   const derived = () => internals._lastKvUnified?.lastTimings?.forestDerived;
+  // `derived()` reads the latest solve, which an earlier compile may already
+  // have left true, so a compile expected to leave it true must show it solved.
+  const compileAndSolve = async () => {
+    const earlier = internals._lastKvUnified?.lastTimings;
+    await manager.compile(budget);
+    const timings = internals._lastKvUnified?.lastTimings;
+    assert.ok(timings && timings !== earlier, 'this compile solved');
+  };
   const manager = await ContextManager.open({ path: STORE, strategy: selected, membrane: membrane as never });
   let turn = 0;
   const add = () => {
@@ -854,7 +862,7 @@ test('a usage report inside the calibration dead band keeps the kv-unified fores
   for (let i = 0; i < 6; i++) await manager.tick();
   await manager.compile(budget);
   add();
-  await manager.compile(budget);
+  await compileAndSolve();
   assert.equal(derived(), true, 'control: an append derives the forest from the previous compile');
 
   // A host reports the real input total once per compile. A 0.5% miss is the
@@ -862,7 +870,7 @@ test('a usage report inside the calibration dead band keeps the kv-unified fores
   selected.reportRealInputTokens(internals._lastCompileEstimate * 1.005);
   assert.equal(internals._calibration, 1);
   add();
-  await manager.compile(budget);
+  await compileAndSolve();
   assert.equal(derived(), true, 'a sample inside the dead band keeps cross-compile reuse');
 
   // A sustained 10% miss leaves the band, is applied, and reprices every
@@ -946,7 +954,8 @@ test('the hysteresis certificate is on unless the recipe says false', async () =
     const prefix = { kvUnifiedImmutablePrefixHash: 'immutable-v1' };
     for (let i = 0; i < 12; i++) manager.addMessage(i % 2 ? 'assistant' : 'user', [{ type: 'text', text: `turn ${i} ` + 'word '.repeat(30) }]);
     await manager.compile(budget, undefined, prefix);
-    assert.equal(internals._lastKvUnified?.lastResult?.certificate, undefined, 'a blank-slate solve is never certified');
+    const firstSolve = internals._lastKvUnified?.lastResult;
+    assert.equal(firstSolve?.certificate, undefined, 'a blank-slate solve is never certified');
     // The carried layout is the last ACCEPTED presentation, so accept this one.
     selected.beginKvUnifiedSubmission({ submissionId: 's1', requestHash: 'wire1', layoutHash: 'layout1' });
     const markerCount = (selected as unknown as { kvUnifiedPendingMarkerUnitIndices: number[] }).kvUnifiedPendingMarkerUnitIndices.length;
@@ -960,6 +969,10 @@ test('the hysteresis certificate is on unless the recipe says false', async () =
     });
     manager.addMessage('user', [{ type: 'text', text: 'turn 12 ' + 'word '.repeat(30) }]);
     await manager.compile(budget, undefined, prefix);
+    // The first solve left no certificate either, so the reads below have to
+    // be of a second one for the opt-out to mean anything.
+    const secondSolve = internals._lastKvUnified?.lastResult;
+    assert.ok(secondSolve && secondSolve !== firstSolve, 'the second compile solved');
     const result = {
       certificate: internals._lastKvUnified?.lastResult?.certificate !== undefined,
       certificateMs: internals._lastKvUnified?.lastTimings?.certificateMs ?? 0,
