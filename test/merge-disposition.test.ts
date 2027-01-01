@@ -21,7 +21,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import { ContextManager, AutobiographicalStrategy } from '../src/index.js';
-import type { ContentBlock } from '@animalabs/membrane';
+import { Membrane, MembraneError, MockAdapter, type ContentBlock } from '@animalabs/membrane';
 import type { StrategyContext, SummaryEntry } from '../src/types/index.js';
 
 const BASE = './test-merge-disposition';
@@ -1349,6 +1349,24 @@ describe('a merge request the provider rejected is not sent again', () => {
       });
     }
   }
+
+  it("a membrane hook that changes the request in place doesn't make the same one look new", async () => {
+    let calls = 0;
+    class RejectingAdapter extends MockAdapter {
+      override async complete(): Promise<never> {
+        calls++;
+        throw new MembraneError({ type: 'context_length', message: 'zz too long', retryable: false, httpStatus: 400, rawError: undefined });
+      }
+    }
+    const membrane = new Membrane(new RejectingAdapter(), {
+      hooks: { beforeRequest: (request, raw) => { request.config.temperature = 0; return raw; } },
+    });
+    const fx = await fixture(membrane);
+    await settle(fx);
+    assert.equal(calls, 1);
+    assert.equal(fx.strategy.getMergeQuarantineStatus().records[0]?.attempts, 5);
+    await fx.manager.close();
+  });
 
   it('safety: the second call is the last attempt, for the summaries themselves', async () => {
     const mock = scripted([{ error: rejected('safety') }]);

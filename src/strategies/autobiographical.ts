@@ -16719,6 +16719,10 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       );
     }
 
+    // Taken before the call: membrane lets a host's beforeRequest hook change
+    // the request in place.
+    const dispatchHash = sha256Json(dispatchRequest);
+
     const shared = alone ? sharedMergeParts(ctx) : '';
     const askedAlone = alone ? this.mergeAsk(requestModel, this.mergeParts(shared, targetLevel, sources), queued?.again) : undefined;
     const refusedRun = alone ? this.mergeQuarantine.get(queued?.refusedRun ?? '')?.sourceIds.map((id) => this.summaryById(id)) : undefined;
@@ -16783,7 +16787,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       // as rejected the same way, unsent, and the attempts go on. Work an
       // operator runs (externalWork) asks no provider.
       const rejected = this.externalWork || !queued ? undefined : this.rejectedMergeRequests.get(queued);
-      if (rejected && rejected.hash === sha256Json(dispatchRequest)) {
+      if (rejected && rejected.hash === dispatchHash) {
         const repeat = new MergeDispositionRejection(targetLevel, 'provider_error', rejected.hash, undefined, rejected.errorType);
         repeat.repeated = true;
         repeat.message = `L${targetLevel} merge not sent: the provider already rejected this request (${rejected.errorType})`;
@@ -17018,7 +17022,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       // reasoning is made from it again.
       const errorType = compressionErrorType(error);
       if (queued && errorType !== undefined && compressionFailureKind(error) === 'rejection' && !isCompressionPolicyBlock(error)) {
-        this.rejectedMergeRequests.set(queued, { hash: sha256Json(dispatchRequest), errorType });
+        this.rejectedMergeRequests.set(queued, { hash: dispatchHash, errorType });
       }
       if (withdrawn) logWithdrawn = true;
       else logError = boundFailureLogText(error instanceof Error ? error.message : String(error));
