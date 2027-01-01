@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import { JsStore } from '@animalabs/chronicle';
 import type { ToolDefinition } from '@animalabs/membrane';
 import { ContextManager, AutobiographicalStrategy } from '../src/index.js';
-import type { MemoryWorkItem, MemoryWorkTarget } from '../src/index.js';
+import type { AutobiographicalOptions, MemoryWorkItem, MemoryWorkTarget } from '../src/index.js';
 import { latestToolsFromAnthropicLog, residentStrategyOptions } from './resident-settings.js';
 
 const USAGE = [
@@ -89,7 +89,7 @@ interface ExportFile {
   request: unknown;
 }
 
-const AUDIT_OPEN = { autoTickOnNewMessage: false, topologyPolicy: 'report', auditOnly: true } as const;
+const AUDIT_OPEN = { autoTickOnNewMessage: false, topologyPolicy: 'report', auditOnly: true } as const satisfies AutobiographicalOptions;
 const sha256 = (text: string): string => createHash('sha256').update(text, 'utf8').digest('hex');
 
 export async function main(args: string[] = process.argv.slice(2)): Promise<number> {
@@ -130,7 +130,7 @@ export async function main(args: string[] = process.argv.slice(2)): Promise<numb
         described = file.workItem;
         settings = file.settings;
       } else {
-        settings = { strategy: { adaptiveResolution: true, hierarchical: true } };
+        settings = { strategy: { adaptiveResolution: true, hierarchical: true } satisfies AutobiographicalOptions };
       }
     }
   } catch (error) {

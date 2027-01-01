@@ -6,6 +6,10 @@
 
 import type { ToolDefinition } from '@animalabs/membrane';
 import { closeSync, fstatSync, openSync, readSync } from 'node:fs';
+import type { AutobiographicalOptions } from '../src/index.js';
+
+// The settings below are named through this, so a misspelled name fails the type check.
+type Option = keyof AutobiographicalOptions;
 
 const passthroughKeys = [
   'compressionMaxTokens',
@@ -34,7 +38,7 @@ const passthroughKeys = [
   'witnessedBeforeSequence',
   'witnessedInstruction',
   'compressionInstructions',
-] as const;
+] as const satisfies readonly Option[];
 
 /**
  * The strategy options offline tooling opens a store with, for a resident
@@ -48,25 +52,26 @@ export function residentStrategyOptions(
   model: string,
   participant: string,
 ): Record<string, unknown> {
+  const recipe: Partial<Record<Option, unknown>> = recipeStrategy;
   const recipeOptions: Record<string, unknown> = {};
   for (const key of passthroughKeys) {
-    if (recipeStrategy[key] !== undefined) recipeOptions[key] = recipeStrategy[key];
+    if (recipe[key] !== undefined) recipeOptions[key] = recipe[key];
   }
-  return {
-    ...recipeOptions,
+  const toolingOptions = {
     adaptiveResolution: true,
     hierarchical: true,
-    speculativeProduction: recipeStrategy.speculativeProduction !== false,
+    speculativeProduction: recipe.speculativeProduction !== false,
     autoTickOnNewMessage: false,
-    headWindowTokens: Number(recipeStrategy.headWindowTokens ?? 4_000),
-    recentWindowTokens: Number(recipeStrategy.recentWindowTokens ?? 100_000),
-    maxMessageTokens: Number(recipeStrategy.maxMessageTokens ?? 10_000),
-    mergeThreshold: Number(recipeStrategy.mergeThreshold ?? 6),
-    maxSpeculativeL1s: Number(recipeStrategy.maxSpeculativeL1s ?? 36),
+    headWindowTokens: Number(recipe.headWindowTokens ?? 4_000),
+    recentWindowTokens: Number(recipe.recentWindowTokens ?? 100_000),
+    maxMessageTokens: Number(recipe.maxMessageTokens ?? 10_000),
+    mergeThreshold: Number(recipe.mergeThreshold ?? 6),
+    maxSpeculativeL1s: Number(recipe.maxSpeculativeL1s ?? 36),
     compressionModel: model,
     summaryParticipant: participant,
     enforceBudget: true,
-  };
+  } satisfies AutobiographicalOptions;
+  return { ...recipeOptions, ...toolingOptions };
 }
 
 /** The tool definitions of the last streamed request in a log of a resident's requests. */
