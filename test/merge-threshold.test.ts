@@ -11,6 +11,16 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { AutobiographicalStrategy, ContextManager, KnowledgeStrategy } from '../src/index.js';
 
+class Probe extends AutobiographicalStrategy {
+  get l1Ids(): string[] { return this.summaries.filter((s) => s.level === 1).map((s) => s.id); }
+  storeRefusals(groups: string[][]): void {
+    this.store!.setStateJson(this.mergeQuarantineStateId, groups.map((sourceIds) => ({
+      key: sourceIds.join('+') || 'empty', level: 2, sourceIds, attempts: 0, quarantinedAt: 1,
+      lastOutcome: 'topology_violation', lastErrorType: `${sourceIds.length} source(s); a merge needs at least two`,
+    })));
+  }
+}
+
 describe('mergeThreshold is a whole number of at least 2 (#285)', () => {
   for (const Strategy of [AutobiographicalStrategy, KnowledgeStrategy]) {
     it(`${Strategy.name} refuses anything else`, () => {
@@ -31,6 +41,39 @@ describe('mergeThreshold is a whole number of at least 2 (#285)', () => {
         for (const hierarchical of [true, false]) {
           new Strategy({ mergeThreshold: value as number | undefined, hierarchical });
         }
+      }
+    });
+  }
+
+  for (const ran of [0, 1]) {
+    it(`a store an earlier release ran at ${ran} reads healthy when opened again`, async () => {
+      const path = mkdtempSync(join(tmpdir(), 'merge-threshold-'));
+      const membrane = { complete: async () => ({ stopReason: 'end_turn', content: [{ type: 'text', text: '[mock]' }] }) };
+      const open = async () => {
+        const strategy = new Probe({
+          headWindowTokens: 0, recentWindowTokens: 5, targetChunkTokens: 20, l1HoldbackChunks: 0,
+          autoTickOnNewMessage: false, compressionModel: 'mock',
+        });
+        const manager = await ContextManager.open({ path: join(path, 'store'), strategy, membrane: membrane as never });
+        return { strategy, manager };
+      };
+      try {
+        const before = await open();
+        for (let i = 0; i < 12; i++) before.manager.addMessage('user', [{ type: 'text', text: `m-${i} hello world` }]);
+        for (let t = 0; t < 30; t++) await before.manager.tick();
+        const ids = before.strategy.l1Ids;
+        assert.ok(ids.length >= 2, 'premise: there are summaries to merge');
+        // The records that release stored: one over no summary at 0, and one over each lone summary at 1.
+        before.strategy.storeRefusals(ran === 0 ? [[]] : ids.map((id) => [id]));
+        before.manager.close();
+
+        const after = await open();
+        const debt = after.strategy.getCompressionDebt();
+        assert.deepEqual([debt.state, debt.topologyRefusals], ['healthy', 0]);
+        assert.deepEqual(after.strategy.getMergeQuarantineStatus().records, []);
+        after.manager.close();
+      } finally {
+        rmSync(path, { recursive: true, force: true });
       }
     });
   }

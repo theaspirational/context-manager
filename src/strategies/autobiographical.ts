@@ -331,13 +331,15 @@ function validateMergeThreshold(value: unknown): void {
  * A carry preserves the same memory, so a chain consisting only of carries
  * does not by itself resolve an authorization refusal. Queue admission
  * (which supplies no outcome) still requires actually unparented sources.
- * A record of no sources stands: it is the refusal of the empty group that a
- * mergeThreshold of 0, accepted by earlier releases, queued (#285).
+ * A topology refusal of fewer than two sources doesn't stand: a
+ * mergeThreshold of 0 or 1, which earlier releases accepted, queued such a
+ * group, and with it refused no merge can be queued over it (#285).
  */
 function mergeRecordStands(
   record: Pick<MergeQuarantineRecord, 'sourceIds'> & Partial<Pick<MergeQuarantineRecord, 'lastOutcome'>>,
   summaryById: (id: string) => SummaryEntry | undefined,
 ): boolean {
+  if (record.lastOutcome === 'topology_violation' && record.sourceIds.length < 2) return false;
   const followCarries = isMergeAuthorizationRefusal(record.lastOutcome);
   return record.sourceIds.every((id) => {
     const form = unmergedForm(id, summaryById);
@@ -9178,7 +9180,9 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    *    one out (requestExclusions), and the record holds nothing out of merges;
    *  - every source still present and unpaid → keep: a carry alone doesn't
    *    pay an authorization refusal (mergeRecordStands). Keep those refusals
-   *    for inspection or until the original group queues as a valid merge.
+   *    for inspection or until the original group queues as a valid merge;
+   *  - a topology refusal of fewer than two sources → clear: no merge can be
+   *    queued over it (mergeRecordStands).
    */
   protected sweepPaidOffMergeQuarantine(): void {
     this.refreshMergeQuarantine();

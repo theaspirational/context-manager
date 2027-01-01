@@ -68,16 +68,17 @@ async function reopenHolding(value: unknown): Promise<{ manager: ContextManager;
 const ONE_LEFT_OUT = /^\[merge-quarantine\] on branch 'main', default\/autobio:merge-quarantine holds 1 entry the load can't read as a record \(it needs a string key, and sourceIds a list whose ids are all non-empty strings\), so the load leaves it out and writes the quarantine back without it: any group it held is no longer held out of merges or counted by the merge-quarantine alarm or getCompressionDebt\(\)/;
 const NO_LIST = /^\[merge-quarantine\] on branch 'main', default\/autobio:merge-quarantine holds no list, so the load reads no record from it and writes an empty list in its place: whatever it held is lost/;
 
-test('a refused record of no sources, as mergeThreshold 0 stores one (#285), loads and stands as on main, with no line and no write', async () => {
+test('a refused record of no sources, as an earlier release stored one at mergeThreshold 0 (#285), is swept at load', async () => {
   const empty = { key: 'empty', level: 2, sourceIds: [], attempts: 0, quarantinedAt: 1, lastOutcome: 'topology_violation', lastErrorType: '0 source(s); a merge needs at least two' };
   const { manager, warned, quarantineWrites } = await reopenHolding([empty]);
   try {
-    assert.deepEqual(warned.filter((line) => line.includes('[merge-quarantine]')), [], `no line: ${JSON.stringify(warned)}`);
-    assert.equal(quarantineWrites, 0, 'the load writes no merge quarantine');
+    assert.deepEqual(unreadable(warned), [], `it is read, not left out as damage: ${JSON.stringify(warned)}`);
+    assert.ok(warned.some((line) => line.includes('[merge-quarantine] swept 1 ')), `the sweep names it: ${JSON.stringify(warned)}`);
+    assert.equal(quarantineWrites, 1);
     const debt = (manager as unknown as { strategy: AutobiographicalStrategy }).strategy.getCompressionDebt();
-    assert.equal(debt.topologyRefusals, 1);
-    assert.equal(debt.state, 'critical');
-    assert.deepEqual(stored(manager), [empty], 'left as stored');
+    assert.equal(debt.topologyRefusals, 0);
+    assert.equal(debt.state, 'healthy');
+    assert.deepEqual(stored(manager), []);
   } finally {
     manager.close();
   }

@@ -120,7 +120,7 @@ describe('interior merge runs', () => {
     }
   });
 
-  it('queues an empty group at a threshold of 0 and a single summary at 1, as before (#285)', () => {
+  it('the picker alone still gives an empty group at 0 and one summary at 1, which no option can set (#285)', () => {
     const p = probe();
     const unmerged = [...run('i', 3, 0), ...run('n', 2, 1000)];
     assert.deepEqual(ids(p.pick(unmerged, 0)), []);

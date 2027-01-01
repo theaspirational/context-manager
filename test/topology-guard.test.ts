@@ -111,7 +111,7 @@ function l1r(id: string, src: string[], level = 1): SummaryEntry {
 }
 const STORES = ['./test-topology-guard-demand', './test-topology-guard-refuse', './test-topology-guard-pass', './test-topology-guard-store',
   './test-topology-guard-cleared', './test-topology-guard-restart', './test-topology-guard-paid-off',
-  './test-topology-guard-gone', './test-topology-guard-damaged', './test-topology-guard-empty-group'];
+  './test-topology-guard-gone', './test-topology-guard-damaged'];
 const wipe = () => { for (const s of STORES) if (existsSync(s)) rmSync(s, { recursive: true, force: true }); };
 
 describe('demand-path merges respect holes (issue #95)', () => {
@@ -236,40 +236,6 @@ describe('a crossed merge is refused at mint time', () => {
       assert.equal(debt.state, 'critical');
     } finally {
       reopened?.close();
-    }
-  });
-
-  test('at mergeThreshold 0 the empty group is refused once, and its record stands, holding the threshold pass back (#285)', async () => {
-    const membrane = { complete: async () => ({ stopReason: 'end_turn', content: [{ type: 'text', text: 'merged' }] }) };
-    const { manager, p, ids: all, ctx } = await openProbe(STORES[9], membrane);
-    // The constructor refuses 0 (#285), so it is set afterwards.
-    (p as unknown as { config: { mergeThreshold: number } }).config.mergeThreshold = 0;
-    const s = real(all);
-    p.setChunks([s(0, 9), s(10, 19)]);
-    p.setSummaries([l1r('a', s(0, 9)), l1r('b', s(10, 19))]);
-    const internals = p as unknown as { mergeQueue: Array<{ level: number; sourceIds: string[] }>; checkMergeThreshold(): void; sweepPaidOffMergeQuarantine(): void };
-    const errors: string[] = [];
-    const error = console.error;
-    console.error = (...args: unknown[]) => { errors.push(args.map(String).join(' ')); };
-    try {
-      internals.checkMergeThreshold();
-      assert.deepEqual(internals.mergeQueue.map((m) => m.sourceIds), [[]], 'setup: the threshold pass queues the empty group');
-      const states: string[] = [];
-      for (let cycle = 0; cycle < 3; cycle++) {
-        // A drain passes the queue's head, with its own array; then the alarm's sweep, which runs the threshold pass after it removes anything.
-        const head = internals.mergeQueue[0];
-        if (head) await p.merge(head.level, head.sourceIds, ctx);
-        internals.sweepPaidOffMergeQuarantine();
-        states.push(p.getCompressionDebt().state);
-      }
-      assert.deepEqual(p.getMergeQuarantineStatus().records.map((r) => [r.lastOutcome, r.sourceIds]), [['topology_violation', []]]);
-      assert.deepEqual(internals.mergeQueue, [], 'not queued again while its record stands');
-      assert.deepEqual(states, ['critical', 'critical', 'critical']);
-      assert.equal(p.getCompressionDebt().topologyRefusals, 1);
-      assert.equal(errors.filter((line) => /refus/i.test(line)).length, 1, `refused once: ${JSON.stringify(errors)}`);
-    } finally {
-      console.error = error;
-      manager.close();
     }
   });
 
