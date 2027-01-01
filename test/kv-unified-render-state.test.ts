@@ -12,7 +12,8 @@
  * something, and compile again: the selected cut's churn must be what the
  * wire allows, which is everything the reference carried less the prefix
  * through the last accepted breakpoint before the first message whose bytes
- * changed. The tie cases accept, append without changing anything in place,
+ * changed. The injection cases do the same for the `beforeUser` and
+ * `afterUser` injections `compile` splices in. The tie cases accept, append without changing anything in place,
  * and compile again: every marker must still be credited, so a rebuild that
  * renders a message differently from the emission fails here instead of
  * quietly dropping markers. And wherever a compile here keeps the accepted
@@ -25,7 +26,8 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { ContentBlock } from '@animalabs/membrane';
-import { AutobiographicalStrategy, ContextManager } from '../src/index.js';
+import { AutobiographicalStrategy, ContextManager, type ContextInjection } from '../src/index.js';
+import type { SelectOptions } from '../src/types/index.js';
 import type { KvUnifiedReceiptChain } from '../src/adaptive/kv-unified-receipts.js';
 
 /** Every [kv-unified] warning a test here gives, in order. A test that
@@ -437,6 +439,160 @@ describe('with nothing changed in place, every marker is still credited', () => 
       }
     });
   }
+});
+
+describe('kv-unified places compile\'s message-position injections in the prefixes it credits', () => {
+  type Injected = ContextInjection[];
+  const injection = (position: 'beforeUser' | 'afterUser', t = 'remember: short answers'): ContextInjection =>
+    ({ namespace: 'memory', position, content: [text(t)] });
+  const compileWith = async (manager: Manager, injections?: Injected, opts: SelectOptions = HASH): Promise<Wire[]> =>
+    (await manager.compile(BIG, injections, opts)).messages as Wire[];
+  const injectedAt = (wire: Wire[]): number => wire.findIndex((m) => m.participant.startsWith('system_context:'));
+  // The last user message isn't the newest one, so what follows it in the
+  // request, an afterUser injection too, is inside the last marker's prefix.
+  const HISTORY: Msg[] = [...MIDDLE, ['u', [text(plain(4))]], ['a', [text(plain(5))]], ...CLOSE, ['a', [text('done')]]];
+  /** compile takes a message for the user's by this name. */
+  const FIRST = HISTORY.map(([p, content]): Msg => [p === 'u' ? 'user' : p, content]);
+  /** A request ends on a newer user message. */
+  const TURN: Msg[] = [['a', [text('ok2')]], ['user', [text('next2')]]];
+  /** The agent says more, with no newer user message. */
+  const REPLY: Msg[] = [['a', [text('ok2')]]];
+  // With the bundled cycle, the last user message compile finds is the
+  // tool_result it splits out of this one.
+  const BUNDLE: Msg[] = [['a', [call('call-1', 'q'), result('call-1', 'r'), text('so')]]];
+
+  type Case = {
+    history?: Msg[];
+    first: () => Injected | undefined;
+    /** Appended between the two compiles. */
+    append: Msg[];
+    second: (first: Injected | undefined) => Injected | undefined;
+    /** The first message of the accepted request to change, or null for none. */
+    changed: number | null;
+    /** A wire index the accepted request must have a breakpoint at. */
+    marked?: number;
+  };
+  const same = (first: Injected | undefined): Injected | undefined => first;
+  const moved = (position: 'beforeUser' | 'afterUser', changed: number): Case =>
+    ({ first: () => [injection(position)], append: TURN, second: same, changed });
+  const stays = (first: () => Injected, append = REPLY): Case => ({ first, append, second: same, changed: null });
+
+  const CASES: Record<string, Case> = {
+    'a beforeUser injection moves to a newer user message': moved('beforeUser', 8),
+    'an afterUser injection moves to a newer user message': moved('afterUser', 9),
+    'an injection moves into a bundled tool cycle': { ...moved('beforeUser', 8), append: BUNDLE },
+    'an injection is new': { first: () => undefined, append: REPLY, second: () => [injection('beforeUser')], changed: 8 },
+    'an injection is gone': { first: () => [injection('beforeUser')], append: TURN, second: () => undefined, changed: 8 },
+    'an injection has new text where it was': {
+      first: () => [injection('afterUser')],
+      append: REPLY,
+      second: () => [injection('afterUser', 'remember: long answers')],
+      changed: 9,
+    },
+    "an injection's text is rewritten in the caller's own block": {
+      first: () => [injection('afterUser')],
+      append: REPLY,
+      second: (first) => {
+        (first![0]!.content[0] as { text: string }).text = 'remember: long answers';
+        return first;
+      },
+      changed: 9,
+    },
+    'an injection changes namespace': {
+      first: () => [injection('beforeUser')],
+      append: REPLY,
+      second: (first) => [{ ...first![0]!, namespace: 'compliance' }],
+      changed: 8,
+    },
+    'an afterUser injection that ended the request moves, past the marker on the message before it': {
+      // FIRST without the agent's last message, so the request ends on the user's.
+      history: FIRST.slice(0, -1),
+      first: () => [injection('afterUser')],
+      append: TURN,
+      second: same,
+      changed: 9,
+    },
+    'an injection inside a bundled tool cycle has new text, past the marker before the cycle': {
+      // A long message before the cycle leaves the small recent window's
+      // solve a marker on the user message ahead of it.
+      history: [...FIRST.slice(0, -1), ['a', [text(plain(6))]], ...BUNDLE],
+      first: () => [injection('beforeUser')],
+      append: [['a', [text('more')]]],
+      second: () => [injection('beforeUser', 'remember: long answers')],
+      changed: 11,
+      marked: 8,
+    },
+    'a beforeUser injection stays where it was': stays(() => [injection('beforeUser')]),
+    'an afterUser injection stays where it was': stays(() => [injection('afterUser')]),
+    'injections at both positions stay where they were':
+      stays(() => [injection('afterUser', 'after'), injection('beforeUser', 'before')]),
+  };
+
+  for (const recent of [300, 1_000_000]) {
+    for (const [name, c] of Object.entries(CASES)) {
+      it(`${name} (recent window ${recent})`, async () => {
+        const { dir, strategy, manager } = await open({ headWindowTokens: 0, recentWindowTokens: recent });
+        try {
+          add(manager, c.history ?? FIRST);
+          const injections = c.first();
+          // Taken before the second compile, which a case may reach by
+          // rewriting the caller's own blocks.
+          const one = structuredClone(await compileWith(manager, injections));
+          if (c.marked !== undefined && recent === 300) assert.ok(breakpoints(one).includes(c.marked), 'premise: a marker there');
+          accept(strategy, one);
+          const ref = reference(strategy)!;
+          add(manager, c.append);
+          const two = await compileWith(manager, c.second(injections));
+          const changed = c.changed ?? one.length;
+          assert.equal(firstChange(one, two), changed, 'premise: where the accepted request first differs');
+          const credited = breakpoints(one).filter((point) => point < changed).length;
+          assert.equal(solveMarkers(strategy), credited, 'the markers before the first change, and no other');
+          const solve = solved(strategy)!;
+          assert.ok(solve.selected && solve.cacheRelevant, 'premise: a solve that weighs the cache');
+          assert.equal(solve.selected.cacheChurn, wireChurn(one, two, ref, solve.selected.layout));
+        } finally {
+          await manager.close();
+          rmSync(dir, { recursive: true, force: true });
+        }
+      });
+    }
+  }
+
+  it('with no user message, injections sit at the end, past every marker, so a change to them costs no credit', async () => {
+    const { dir, strategy, manager } = await open({ headWindowTokens: 0, recentWindowTokens: 300 });
+    try {
+      add(manager, HISTORY);
+      const injections = [injection('beforeUser'), injection('afterUser', 'after')];
+      const one = await compileWith(manager, injections);
+      assert.equal(injectedAt(one), one.length - 2, 'premise: both at the end');
+      accept(strategy, one);
+      const ref = reference(strategy)!;
+      add(manager, REPLY);
+      await compileWith(manager, [injection('beforeUser', 'remember: long answers')]);
+      assert.equal(solveMarkers(strategy), ref.markers.length);
+    } finally {
+      await manager.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("places only what compile inserts, not a caller's own placedInjections option", async () => {
+    const { dir, strategy, manager } = await open({ headWindowTokens: 0, recentWindowTokens: 300 });
+    try {
+      add(manager, FIRST);
+      accept(strategy, await compileWith(manager));
+      const ref = reference(strategy)!;
+      add(manager, REPLY);
+      await compileWith(manager, undefined, { ...HASH, placedInjections: [injection('beforeUser')] });
+      assert.equal(solveMarkers(strategy), ref.markers.length);
+      // A preview of a compile with injections takes them, as compile does.
+      manager.previewContext(BIG, undefined, { ...HASH, placedInjections: [injection('beforeUser')] });
+      assert.ok(solveMarkers(strategy)! < ref.markers.length, 'the preview credits nothing past the injection');
+    } finally {
+      await manager.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
 
 describe('with history folded', () => {

@@ -7,6 +7,7 @@ import type {
   ContextEntry,
   TokenBudget,
   PendingWork,
+  ContextInjection,
 } from './context.js';
 import type { OverBudgetClearedBy } from '../adaptive/picker.js';
 import { DEFAULT_IMAGE_BYTE_CEILING, DEFAULT_IMAGE_CEILING } from '../live-image-limits.js';
@@ -899,6 +900,13 @@ export interface SelectOptions {
    * when it has none, whatever its caller gave; `system` ones go into the
    * caller's system prompt instead. */
   messageInjections?: ReadonlyArray<ContentBlock[]>;
+  /** The same injections with their positions and namespaces, in the order
+   * given. Where each lands depends on the select's own entries, so a strategy
+   * that compares this request's prefix with an earlier one places them itself
+   * (AutobiographicalStrategy, under `kv-unified`). ContextManager.compile
+   * fills and clears it as it does `messageInjections`; a `previewContext` of
+   * a compile with injections takes both. */
+  placedInjections?: ReadonlyArray<ContextInjection>;
   /** The overhead of the request the compile is for: the system prompt, the
    * tool definitions and any other messages it sends besides the window and
    * its message-position injections. Its system prompt is the one the request sends, with the

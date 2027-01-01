@@ -49,13 +49,16 @@ export interface ProviderCacheReference {
  * one, the cap cuts a message or a recall answer, a recall's envelope or
  * label changes. A provider serves a marker's prefix only while every byte
  * before it is unchanged, so a marker whose prefix no longer matches is left
- * out of the reference the solver gets. The context manager's message-position
- * injections, which it adds after the strategy's selection, aren't in it.
+ * out of the reference the solver gets. The context manager adds its
+ * message-position injections after the strategy's selection; the strategy
+ * places them by the same rule (`SelectOptions.placedInjections`), so a prefix
+ * holds each one that lands inside it.
  */
 export interface CacheRenderRecord {
   /** Per marker, parallel to `markers`: the identity of the entry the marker
    *  sat on (the message it ends on, or its layout key), and a hash of every
-   *  entry up to it, by participant and whole content. */
+   *  entry up to it, by participant and whole content, and of the injections
+   *  among them. */
   readonly prefixes: readonly { readonly through: string; readonly hash: string }[];
 }
 

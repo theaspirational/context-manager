@@ -8,7 +8,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { AnthropicXmlFormatter, NativeFormatter, computeCacheWireReceipt, type ContentBlock } from '@animalabs/membrane';
-import { AutobiographicalStrategy, ContextManager } from '../src/index.js';
+import { AutobiographicalStrategy, ContextManager, type ContextInjection } from '../src/index.js';
 import { DEFAULT_KV_UNIFIED_WELFARE_POLICY } from '../src/adaptive/kv-unified-policy.js';
 
 const text = (value: string): ContentBlock[] => [{ type: 'text', text: value }];
@@ -97,9 +97,9 @@ async function fixture(t: TestContext, {
   const last = add('current turn');
   await reopen(); // The real open runs checkMergeThreshold on the seeded history.
 
-  async function compile({ accept = true, system = 'v1' } = {}) {
+  async function compile({ accept = true, system = 'v1', injections = [] as ContextInjection[] } = {}) {
     const floor = manager.previewContext(budget(1000))!.finalTokens;
-    const result = await manager.compile(budget(floor + 35), undefined, { kvUnifiedImmutablePrefixHash: system });
+    const result = await manager.compile(budget(floor + 35), injections, { kvUnifiedImmutablePrefixHash: system });
     const wire = formatter.buildMessages(result.messages, {
       participantMode: 'multiuser', assistantParticipant: 'Claude',
       promptCaching: true, cacheMarkers: 'cm-owned', systemPrompt: system,
@@ -239,5 +239,22 @@ for (const change of ['last message', 'system prompt']) {
     for (let i = 0; i < 36; i++) x.add('new ' + i);
     const next = await x.compile({ system: change === 'system prompt' ? 'v2' : 'v1' });
     assert.ok(!next.marks.includes(accepted.marks.at(-1)!));
+  });
+}
+
+// beforeUser goes ahead of the last user message, so inside the accepted
+// endpoint's prefix: replies leave it there, and a newer user message moves it.
+for (const [speaker, kept] of [['Claude', true], ['user', false]] as const) {
+  test(`a long append ${kept ? 'marks' : 'skips'} the accepted endpoint when its injection ${kept ? 'stays' : 'moves'}`, async t => {
+    const x = await fixture(t);
+    const injections: ContextInjection[] = [{ namespace: 'memory', position: 'beforeUser', content: text('remember') }];
+    const accepted = await x.compile({ injections });
+    for (let i = 0; i < 36; i++) x.manager.addMessage(speaker, text('new ' + i));
+    const next = await x.compile({ injections });
+    // The accepted request's last mark is the message after its injection.
+    const end = accepted.messages[accepted.marks.at(-1)!]!;
+    const at = next.messages.findIndex(m => JSON.stringify(m.content) === JSON.stringify(end.content));
+    assert.ok(at >= 0, 'premise: the endpoint is still sent');
+    assert.equal(next.marks.includes(at), kept);
   });
 }

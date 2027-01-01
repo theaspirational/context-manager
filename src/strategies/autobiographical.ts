@@ -44,6 +44,7 @@ import type {
   MemoryWorkItem,
   MemoryWorkTarget,
   SummaryTextEdit,
+  ContextInjection,
 } from '../types/index.js';
 import { DEFAULT_AUTOBIOGRAPHICAL_CONFIG } from '../types/index.js';
 import { getSummaryParentId, NoFoldPlanToPreviewError } from '../types/strategy.js';
@@ -59,6 +60,7 @@ import {
 import { resolveEffectiveConfig, type ConfigLayer, type EffectiveConfigReport } from '../config-provenance.js';
 import { selectKeeperL1s } from './keeper-selection.js';
 import { answeredCallIndexes, splitMixedToolMessages, stripUnpairedToolBlocks } from '../normalize-tool-messages.js';
+import { injectionParticipant, lastUserMessageIndex } from '../message-injections.js';
 import {
   hoistToolProse,
   DEFAULT_TOOL_PROSE_FIELD,
@@ -1937,6 +1939,13 @@ interface CompressionAttemptTrace {
   budgetTokens?: number;
   /** The model the attempt was sent to, where it isn't the compression model (the fallback-model rung). */
   model?: string;
+}
+
+/** The compile's message-position injections as kv-unified hashes them into a
+ *  prefix (kvUnifiedInjectionLines). */
+interface KvUnifiedInjectionLines {
+  readonly beforeUser: readonly string[];
+  readonly afterUser: readonly string[];
 }
 
 /** What kv-unified's cache check rebuilt at a compile's solve, for the
@@ -18183,8 +18192,11 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     if (this.config.foldingStrategy === 'kv-unified') {
       this.kvUnifiedHashes = { current: new Map(), previous: this.kvUnifiedHashes.current };
     }
+    const injected = this.config.foldingStrategy === 'kv-unified'
+      ? this.kvUnifiedInjectionLines(opts?.placedInjections)
+      : undefined;
     const kvUnifiedCheck = this.config.foldingStrategy === 'kv-unified'
-      ? this.kvUnifiedCacheForSolve(store, messages, { headStart, headEnd, recentStart: effectiveRecentStart, msgCap })
+      ? this.kvUnifiedCacheForSolve(store, messages, { headStart, headEnd, recentStart: effectiveRecentStart, msgCap }, injected)
       : null;
     this.kvUnifiedSolveCache = kvUnifiedCheck?.cache ?? null;
     this.kvUnifiedChangePenalty = this.config.foldingStrategy === 'kv-unified'
@@ -18827,7 +18839,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     let firstChanged: number | null = null;
     const placeMarkers = (): void => {
       firstChanged = this.placeCacheMarkers(
-        merged, headMessageIds, tailMessageIds, opts?.kvUnifiedImmutablePrefixHash,
+        merged, headMessageIds, tailMessageIds, opts?.kvUnifiedImmutablePrefixHash, injected,
       );
     };
     if (commits) this.onCommit(placeMarkers);
@@ -18842,7 +18854,9 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       );
       // Acceptance keeps no reference without the immutable prefix hash.
       if (this.kvUnifiedDraft.immutablePrefixHash !== undefined) {
-        this.kvUnifiedDraft.render = this.kvUnifiedRenderRecord(merged, this.kvUnifiedDraft.layout, kvUnifiedCheck?.rebuilt ?? null);
+        this.kvUnifiedDraft.render = this.kvUnifiedRenderRecord(
+          merged, this.kvUnifiedDraft.layout, kvUnifiedCheck?.rebuilt ?? null, injected,
+        );
       }
     });
     this.assertMiddleCoverage();
@@ -19839,6 +19853,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    * final distance. Only a long append needs another marker at its start. */
   private kvUnifiedAppendBoundary(
     entries: readonly ContextEntry[], end: number, immutablePrefixHash: string | undefined,
+    injected: KvUnifiedInjectionLines | undefined,
   ): number | undefined {
     const cache = this.kvUnifiedReceipts.cache;
     if (!immutablePrefixHash || cache?.immutablePrefixHash !== immutablePrefixHash) return undefined;
@@ -19856,7 +19871,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         if (distance < lookback) return undefined;
         // An edit or a fold can leave the old endpoint in place while
         // changing the prefix. Check the actual emitted entries.
-        const [prefix] = this.kvUnifiedPrefixHashes(entries.slice(0, i + 1), (e) => e === entry);
+        const [prefix] = this.kvUnifiedPrefixHashes(entries, (e) => e === entry, injected);
         return prefix?.hash === accepted.hash ? i : undefined;
       }
       for (let j = entry.content.length - 1; j >= 0 && distance < lookback; j--) {
@@ -19961,6 +19976,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     headMessageIds: ReadonlySet<MessageId>,
     tailMessageIds: ReadonlySet<MessageId>,
     immutablePrefixHash?: string,
+    injected?: KvUnifiedInjectionLines,
   ): number | null {
     for (const e of entries) if (e.cacheMarker) e.cacheMarker = false;
     const n = entries.length;
@@ -20037,7 +20053,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       if (group >= 2 && answers.length > group) {
         mergeBoundary = this.kvUnifiedMergeBoundary(entries, answers, group);
         marks.add(answers.at(-1)!);
-        const oldEnd = this.kvUnifiedAppendBoundary(entries, end, immutablePrefixHash);
+        const oldEnd = this.kvUnifiedAppendBoundary(entries, end, immutablePrefixHash, injected);
         if (oldEnd !== undefined && isBoundary(oldEnd)) marks.add(oldEnd);
         if (mergeBoundary !== undefined) {
           marks.add(mergeBoundary);
@@ -20226,6 +20242,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     entries: readonly ContextEntry[],
     layout: RenderLayout,
     rebuilt: KvUnifiedRebuilt | null,
+    injected: KvUnifiedInjectionLines | undefined,
   ): CacheRenderRecord {
     const compare = rebuilt && !this.kvUnifiedSelfCheckWarned && this.kvUnifiedKeepsPresentation(layout, rebuilt.layout)
       ? rebuilt
@@ -20233,7 +20250,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     const marked: { through: string; hash: string }[] = [];
     const sent = new Map<string, string>();
     for (const prefix of this.kvUnifiedPrefixHashes(entries, (entry) =>
-      entry.cacheMarker === true || (compare?.wanted.has(this.kvUnifiedIdentity(entry)!) ?? false))) {
+      entry.cacheMarker === true || (compare?.wanted.has(this.kvUnifiedIdentity(entry)!) ?? false), injected)) {
       if (prefix.entry.cacheMarker === true) marked.push({ through: prefix.through, hash: prefix.hash });
       if (compare?.wanted.has(prefix.through)) sent.set(prefix.through, prefix.hash);
     }
@@ -20280,7 +20297,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    *  What renders under an unchanged unit key can differ from the request
    *  that cached it: an edit, an image stripped, a tool result replaced by
    *  last-N or moved by pairing repair, a message or a recall answer cut, a
-   *  recall's envelope or label. A provider serves a marker's prefix only
+   *  recall's envelope or label, a message-position injection that is new, gone,
+   *  changed or elsewhere. A provider serves a marker's prefix only
    *  while every byte before it is unchanged. So this rebuilds the entries of
    *  the continuation that keeps the reference's presentation, with what its
    *  recall units don't cover raw (kvUnifiedKeepEntries), and
@@ -20296,10 +20314,13 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    *  earlier call's slot, since pairing repair moves a raw message's late
    *  tool result into its call's stub slot. The rebuild keeps the reference's
    *  presentation, so it doesn't see that change, and credits the markers
-   *  past the slot, which over-credits them (#295). Images take no part: the
-   *  strip gives each image the verdict postStripEstimates gave it, whether
-   *  its message is folded or raw and wherever the repair moves it
-   *  (applyImageStripping's asEstimated). A reference without a record that describes its markers,
+   *  past the slot, which over-credits them (#295). A candidate that folds
+   *  the last user message moves the compile's injections back to an earlier
+   *  one or to the end, which the rebuild doesn't see either, and it credits
+   *  the markers past the new place. Images take no part: the strip gives
+   *  each image the verdict postStripEstimates gave it, whether its message
+   *  is folded or raw and wherever the repair moves it (applyImageStripping's
+   *  asEstimated). A reference without a record that describes its markers,
    *  such as one an earlier version wrote, is credited as it is. A marker on
    *  the reference's head unit stands for the head's end, so it holds only
    *  while its message ends this compile's head window. */
@@ -20307,6 +20328,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     store: MessageStoreView,
     messages: readonly StoredMessage[],
     window: { headStart: number; headEnd: number; recentStart: number; msgCap: number },
+    injected: KvUnifiedInjectionLines | undefined,
   ): { cache: ProviderCacheReference | null; rebuilt: KvUnifiedRebuilt | null } {
     const cache = this.kvUnifiedReceipts.cache;
     const prefixes = cache?.render?.prefixes;
@@ -20318,7 +20340,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     const entries = this.kvUnifiedKeepEntries(store, messages, cache, window);
     const wanted = new Set(prefixes.map((prefix) => prefix.through));
     const now = new Map(
-      this.kvUnifiedPrefixHashes(entries, (entry) => wanted.has(this.kvUnifiedIdentity(entry)!))
+      this.kvUnifiedPrefixHashes(entries, (entry) => wanted.has(this.kvUnifiedIdentity(entry)!), injected)
         .map((prefix) => [prefix.through, prefix.hash]),
     );
 
@@ -20494,19 +20516,67 @@ export class AutobiographicalStrategy implements ResettableStrategy {
 
   /** For each entry `marks` picks, in order, its identity and the hash of
    *  every entry up to it, each by its participant and whole content, raw
-   *  replay forms included. */
+   *  replay forms included, and of each of the compile's message-position
+   *  injections (`injected`) where it lands among them. `entries` are all the
+   *  compile's, since the last user message among them says where that is. */
   private kvUnifiedPrefixHashes(
     entries: readonly ContextEntry[],
     marks: (entry: ContextEntry) => boolean,
+    injected: KvUnifiedInjectionLines | undefined,
   ): { through: string; hash: string; entry: ContextEntry }[] {
     const prefixes: { through: string; hash: string; entry: ContextEntry }[] = [];
     const sent = createHash('sha256');
-    for (const entry of entries) {
+    const placed = injected ? this.kvUnifiedPlaceInjections(entries, injected) : undefined;
+    for (const [i, entry] of entries.entries()) {
+      for (const line of placed?.get(i) ?? []) sent.update(line);
       sent.update(`${this.kvUnifiedEntryFingerprint(entry)}\n`);
       const through = this.kvUnifiedIdentity(entry);
       if (through !== undefined && marks(entry)) prefixes.push({ through, hash: sent.copy().digest('hex'), entry });
     }
     return prefixes;
+  }
+
+  /** Each message-position injection's participant and content hash, by
+   *  position, in the order given; undefined with none. Hashed afresh every
+   *  compile, not memoized by object as entries are: the caller owns these
+   *  arrays and may rewrite one in place. */
+  private kvUnifiedInjectionLines(
+    injections: ReadonlyArray<ContextInjection> | undefined,
+  ): KvUnifiedInjectionLines | undefined {
+    if (!injections?.length) return undefined;
+    const at = (position: ContextInjection['position']): string[] => injections
+      .filter((inj) => inj.position === position)
+      .map((inj) => `${JSON.stringify(injectionParticipant(inj.namespace))}:${sha256Json(inj.content)}`);
+    return { beforeUser: at('beforeUser'), afterUser: at('afterUser') };
+  }
+
+  /** Where `compile` puts the injections among `entries`: for each entry index,
+   *  what lands before that entry ends and after the one before, each with the
+   *  number of the entry's parts ahead of it. `compile` splits an entry that
+   *  bundles a tool cycle, and the last user message can be one of its parts.
+   *  What lands after the last entry is in no entry's prefix. */
+  private kvUnifiedPlaceInjections(
+    entries: readonly ContextEntry[],
+    injected: KvUnifiedInjectionLines,
+  ): Map<number, string[]> {
+    let before = { entry: entries.length, part: 0 };
+    let after = before;
+    for (let i = entries.length - 1; i >= 0; i--) {
+      const parts = splitMixedToolMessages([entries[i]!]);
+      const user = lastUserMessageIndex(parts);
+      if (user < 0) continue;
+      before = { entry: i, part: user };
+      after = user + 1 < parts.length ? { entry: i, part: user + 1 } : { entry: i + 1, part: 0 };
+      break;
+    }
+    const placed = new Map<number, string[]>();
+    for (const [at, lines] of [[before, injected.beforeUser], [after, injected.afterUser]] as const) {
+      if (lines.length === 0) continue;
+      const here = placed.get(at.entry) ?? [];
+      here.push(...lines.map((line) => `@${at.part}:${line}\n`));
+      placed.set(at.entry, here);
+    }
+    return placed;
   }
 
   /** An entry's fingerprint: its participant and its content's hash. An

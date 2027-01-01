@@ -65,6 +65,7 @@ import { WindowIndex, WindowWriteOutcomeUnknownError, presentedMessageView, reco
 import { bodyBoundsIn } from './body-runs.js';
 import { PassthroughStrategy } from './strategies/passthrough.js';
 import { splitMixedToolMessages } from './normalize-tool-messages.js';
+import { injectionParticipant, lastUserMessageIndex } from './message-injections.js';
 import { markStoreBranchSwitch, observeStoreBranch } from './branch-generation.js';
 import { MINT_PREIMAGE_ENVELOPE_INDEX_STATE_ID } from './mint-preimage.js';
 import type { StoreBranchGeneration } from './branch-generation.js';
@@ -3254,13 +3255,13 @@ export class ContextManager {
     const view = this.strategyMessageView();
 
     // Get selected entries from strategy
-    const messageInjections = (injections ?? [])
-      .filter((inj) => inj.position === 'beforeUser' || inj.position === 'afterUser')
-      .map((inj) => inj.content);
+    const placedInjections = (injections ?? [])
+      .filter((inj) => inj.position === 'beforeUser' || inj.position === 'afterUser');
+    const messageInjections = placedInjections.map((inj) => inj.content);
     let selectOpts = opts;
-    if (messageInjections.length > 0) selectOpts = { ...opts, messageInjections };
-    else if (opts?.messageInjections !== undefined) {
-      const { messageInjections: _callers, ...rest } = opts;
+    if (placedInjections.length > 0) selectOpts = { ...opts, messageInjections, placedInjections };
+    else if (opts?.messageInjections !== undefined || opts?.placedInjections !== undefined) {
+      const { messageInjections: _content, placedInjections: _placed, ...rest } = opts;
       selectOpts = rest;
     }
     selectOpts = this.withThinkingStanding(selectOpts, false);
@@ -3420,13 +3421,7 @@ export class ContextManager {
     }
 
     // Find last user message index (participant is typically 'user' or 'User')
-    let lastUserIdx = -1;
-    for (let i = messages.length - 1; i >= 0; i--) {
-      if (messages[i].participant.toLowerCase() === 'user') {
-        lastUserIdx = i;
-        break;
-      }
-    }
+    let lastUserIdx = lastUserMessageIndex(messages);
 
     const injectedContent: ContentBlock[][] = [];
     const injectionSources = (list: ContextInjection[]): CompiledMessageSources[] =>
@@ -3438,7 +3433,7 @@ export class ContextManager {
     if (beforeUser.length > 0) {
       const insertIdx = lastUserIdx >= 0 ? lastUserIdx : messages.length;
       const injectedMessages: NormalizedMessage[] = beforeUser.map((inj) => ({
-        participant: `system_context:${inj.namespace}`,
+        participant: injectionParticipant(inj.namespace),
         content: inj.content,
       }));
       messages.splice(insertIdx, 0, ...injectedMessages);
@@ -3453,7 +3448,7 @@ export class ContextManager {
     if (afterUser.length > 0) {
       const insertIdx = lastUserIdx >= 0 ? lastUserIdx + 1 : messages.length;
       const injectedMessages: NormalizedMessage[] = afterUser.map((inj) => ({
-        participant: `system_context:${inj.namespace}`,
+        participant: injectionParticipant(inj.namespace),
         content: inj.content,
       }));
       messages.splice(insertIdx, 0, ...injectedMessages);
