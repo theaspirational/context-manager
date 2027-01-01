@@ -16,7 +16,8 @@ const strategy = new AutobiographicalStrategy(configured.config);
 const manager = await ContextManager.open({ path: storePath, strategy, namespace: 'agents/Sill' });
 try {
   const view = manager.strategyMessageView();
-  strategy.loadCalibration(view);
+  // A dry load: applies the stored multiplier and writes no calibration record.
+  strategy.loadCalibration(view, { dryRun: true });
   const messages = view.getAll();
   const estimates = strategy.postStripEstimates(view);
   const pins = strategy.pinnedPositions(messages);
