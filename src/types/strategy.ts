@@ -2423,8 +2423,9 @@ export interface AutobiographicalConfig {
    * merge will fill grows as the newest does. A demand from the picker
    * queues one of these groups too, a growing run's shorter rest included.
    * A whole number of at least 2: the strategy's constructor and
-   * `previewContext` throw a `TypeError` for any other value (#285). Unset
-   * takes the default.
+   * `previewContext` throw a `TypeError` for any other value (#285). Left
+   * unset it takes the default; an unset `previewContext` override keeps the
+   * live value.
    */
   mergeThreshold?: number;
   /**

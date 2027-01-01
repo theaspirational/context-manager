@@ -10,7 +10,8 @@
     default of 6. Nothing to clear by hand: a topology refusal of fewer than two
     summaries, stored by a run at 0 or 1, no longer counts as a crossed merge,
     and the next open with `hierarchical` on removes its record (with it off,
-    the next `tick` does). Before, the record of an empty group stayed, and
-    `getCompressionDebt()` read `critical`, until an operator cleared it.
+    the next `tick` does; an `auditOnly` open keeps it). Before, the record of
+    an empty group stayed, and `getCompressionDebt()` read `critical`, until an
+    operator cleared it.
   - **Unchanged:** the default, every whole number of at least 2, and the store
     format.
