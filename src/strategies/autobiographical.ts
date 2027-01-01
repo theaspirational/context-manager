@@ -19497,6 +19497,10 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    *      its other blocks and each part cut at `maxMessageTokens`, where the
    *      middle sent its parts' text alone, uncut, and a result after a call
    *      that text left out was dropped after the plan counted it
+   *   8: a tool result sent far from its call moved up to it, where pairing
+   *      repair dropped one more than seven messages past it after the plan
+   *      and the render stats counted it. A store where that happened learned
+   *      a multiplier low enough to make up for the results it didn't send
    *
    * A record without a stamp was written by 0.13.0 or earlier: by 0.11.0 to
    * 0.13.0 under epoch 1's pricing, or by a release before 0.11.0, under
@@ -19530,7 +19534,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    * (reportRealInputTokens); rolling forward again treats that as an older
    * record.
    */
-  static readonly CALIBRATION_PRICING_EPOCH = 7;
+  static readonly CALIBRATION_PRICING_EPOCH = 8;
 
   /**
    * For each pricing epoch, the content it repriced: a predicate over the
@@ -19629,6 +19633,13 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       const capped = typeof cap === 'number' && cap > 0;
       return messages.some((m) => !!m.bodyGroupId &&
         (m.content.some((b) => b.type !== 'text') || (capped && strategy.estimateTextOnlyTokens(m) > cap)));
+    },
+    // 8: a result that answers a call in an earlier message, however near:
+    // the store can't say how far apart earlier requests sent the two. After
+    // a head-window reset the older history goes between them.
+    8: (messages) => {
+      const { blocks, where } = toolBlocksIn(messages);
+      return answeredCallIndexes(blocks).some((call, k) => call !== undefined && where[call]!.message !== where[k]!.message);
     },
   };
 

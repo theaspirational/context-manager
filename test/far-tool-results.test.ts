@@ -3,7 +3,8 @@
  * repair moves each one up to its call, where it used to look six messages
  * ahead, answer the call with a stub and drop the result. Which call a moved
  * result answers is read from the stored conversation, so where ids repeat,
- * no result is moved to another turn's call.
+ * no result is moved to another turn's call. A calibration multiplier learned
+ * while such results were dropped is discarded.
  */
 import { describe, it, after } from 'node:test';
 import assert from 'node:assert/strict';
@@ -12,7 +13,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { ContentBlock } from '@animalabs/membrane';
 import { AutobiographicalStrategy, ContextManager } from '../src/index.js';
-import type { ContextEntry } from '../src/types/index.js';
+import type { ContextEntry, MessageStoreView, StoredMessage } from '../src/types/index.js';
 
 const made: string[] = [];
 after(() => { for (const dir of made) rmSync(dir, { recursive: true, force: true }); });
@@ -33,9 +34,13 @@ const answers = (sent: Sent, q: string, id: string, n = 200): string[] => {
 };
 const resultsSent = (sent: Sent): string[] => sent.flatMap((m) => m.content).flatMap((b) => (b.type === 'tool_result' ? [String(b.content)] : []));
 
-async function open(config: Record<string, unknown>): Promise<ContextManager> {
+const newDir = (): string => {
   const dir = mkdtempSync(join(tmpdir(), 'far-tool-results-'));
   made.push(dir);
+  return dir;
+};
+
+async function open(config: Record<string, unknown>, dir = newDir()): Promise<ContextManager> {
   let n = 0;
   const membrane = { complete: async () => ({ stopReason: 'end_turn', content: [text(`[S${++n}] ${'recalled '.repeat(30)}`)], usage: { input_tokens: 100, output_tokens: 40 } }) };
   const strategy = new AutobiographicalStrategy({ autoTickOnNewMessage: false, compressionModel: 'test-model', ...config } as never);
@@ -172,5 +177,89 @@ describe('which call a far result answers', () => {
       return reads / (2 * calls);
     };
     assert.equal(readsPerEntry(400), readsPerEntry(50));
+  });
+});
+
+describe('pricing epoch 8: a multiplier learned while far results were dropped', () => {
+  type Message = [participant: string, content: ContentBlock[]];
+  const CONFIG = { headWindowTokens: 0, recentWindowTokens: 1_000_000, adaptiveResolution: true };
+  type Calibration = { calibrationStateId: string; store: { setStateJson(id: string, value: unknown): void; getStateJson(id: string): unknown } };
+  const calibrationOf = (manager: ContextManager): Calibration => (manager as unknown as { strategy: Calibration }).strategy;
+
+  /** A store holding `messages`, closed with a multiplier of 0.7 stamped `pricing` and opened again. */
+  async function reopened(messages: readonly Message[], pricing: number): Promise<ContextManager> {
+    const dir = newDir();
+    const first = await open(CONFIG, dir);
+    for (const [participant, content] of messages) first.addMessage(participant, content);
+    await first.compile(BUDGET);
+    const { store, calibrationStateId } = calibrationOf(first);
+    store.setStateJson(calibrationStateId, { multiplier: 0.7, at: 1, pricing });
+    await first.close();
+    return open(CONFIG, dir);
+  }
+
+  const ids = Array.from({ length: 10 }, (_, i) => `q${i}`);
+  const apart: Message[] = [
+    ['User', [text('Look them up.')]],
+    ['Claude', ids.map((id) => call(id))],
+    ...ids.map((id): Message => ['User', [result(id, words(`FOUND ${id}`, 1000))]]),
+    ['Claude', [text('All done.')]],
+  ];
+
+  it('is discarded, so the results now sent are held to the budget at their full price', async () => {
+    const current = AutobiographicalStrategy.CALIBRATION_PRICING_EPOCH;
+    // What the window takes at a multiplier of 1, and a budget only a multiplier of 0.7 brings it under.
+    const probe = await open(CONFIG);
+    for (const [participant, content] of apart) probe.addMessage(participant, content);
+    await probe.compile(BUDGET);
+    const full = probe.getRenderStats()!.planVsActual!.actual;
+    await probe.close();
+    const tight = { maxTokens: Math.ceil(full * 0.8), reserveForResponse: 0 };
+
+    const control = await reopened(apart, current);
+    const { messages } = await control.compile(tight);
+    assert.equal(resultsSent(messages).filter((r) => r.startsWith('FOUND')).length, 10, 'control: a kept 0.7 sends all ten results over the budget');
+    await control.close();
+
+    const manager = await reopened(apart, 7);
+    try {
+      await assert.rejects(manager.compile(tight), (e: { name?: string }) => e.name === 'OverBudgetError');
+      await manager.compile(BUDGET);
+      const { multiplier, provisional, reset } = manager.getRenderStats()!.calibration!;
+      assert.deepEqual([multiplier, provisional, reset?.discardedMultiplier, reset?.fromEpoch], [1, true, 0.7, 7]);
+    } finally {
+      await manager.close();
+    }
+  });
+
+  it('is kept, re-stamped, in a store where no result answers a call in an earlier message', async () => {
+    const manager = await reopened([
+      ['User', [text('Look it up.')]],
+      ['Claude', [call('q1')]],
+      ['User', [text('Never mind.'), result('gone', 'FOUND gone')]],
+      ['Claude', [text('All right.')]],
+    ], 7);
+    try {
+      await manager.compile(BUDGET);
+      const { multiplier, reset } = manager.getRenderStats()!.calibration!;
+      assert.deepEqual([multiplier, reset], [0.7, undefined]);
+      const { store, calibrationStateId } = calibrationOf(manager);
+      assert.equal((store.getStateJson(calibrationStateId) as { pricing: number }).pricing, AutobiographicalStrategy.CALIBRATION_PRICING_EPOCH);
+    } finally {
+      await manager.close();
+    }
+  });
+
+  it("the predicate: a result that answers an earlier message's call, however near", () => {
+    const reprices = (...contents: ContentBlock[][]): boolean => {
+      const messages = contents.map((content, i) => ({ id: `m${i}`, sequence: i, participant: 'u', content, timestamp: new Date(0) }) as StoredMessage);
+      return AutobiographicalStrategy.CALIBRATION_EPOCH_REPRICES[8]!(messages, new AutobiographicalStrategy({}), { getAll: () => messages } as unknown as MessageStoreView);
+    };
+    assert.equal(reprices([call('a')], [result('a', 'r')]), true, 'the next message, which a reset head can send far from it');
+    assert.equal(reprices([call('a')], ...Array.from({ length: 10 }, () => [text('aside')]), [result('a', 'r')]), true, 'ten messages later');
+    assert.equal(reprices([call('a'), result('a', 'r')]), false, 'the same message, which is sent as one');
+    assert.equal(reprices([result('a', 'r')], [call('a')]), false, 'a result before the call');
+    assert.equal(reprices([call('a')], [call('b'), result('b', 'r')]), false, 'a call with no result');
+    assert.equal(reprices([text('hello')]), false, 'no tool blocks');
   });
 });

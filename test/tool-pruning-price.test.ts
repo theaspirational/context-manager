@@ -4,7 +4,7 @@
  * truncates are decided from the whole conversation before the plan, applied
  * before the cap, and priced as sent, so the render stats count what goes out.
  */
-import { describe, it, after } from 'node:test';
+import { describe, it, after, beforeEach, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -541,6 +541,9 @@ describe('tool pruning, priced as sent', () => {
   });
 
   describe('calibration pricing epoch 4', () => {
+    // Epoch 8 reprices any store whose results answer calls in earlier messages, as all of these do.
+    beforeEach((t) => { (t as TestContext).mock.method(AutobiographicalStrategy.CALIBRATION_EPOCH_REPRICES, '8' as never, () => false); });
+
     async function reopenWith(record: Record<string, unknown>, config: Record<string, unknown>) {
       const first = await open({ adaptiveResolution: true, ...config });
       first.cm.addMessage('u', text('look these up'));

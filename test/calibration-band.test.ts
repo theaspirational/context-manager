@@ -384,7 +384,9 @@ describe('estimator calibration band', () => {
     plainReopened.cm.close();
   });
 
-  it('an epoch-5 multiplier is discarded in a store holding a tool call and its result in one message, and kept in one whose results answer no call of their own message', async () => {
+  it('an epoch-5 multiplier is discarded in a store holding a tool call and its result in one message, and kept in one whose results answer no call of their own message', async (t) => {
+    // Epoch 8 reprices a store whose result answers a call in an earlier message, as here.
+    t.mock.method(AutobiographicalStrategy.CALIBRATION_EPOCH_REPRICES, '8' as never, () => false);
     const epoch = AutobiographicalStrategy.CALIBRATION_PRICING_EPOCH;
     const cycle = await openManager('epoch6-cycle', { toolCycle: true });
     await cycle.cm.compile(BUDGET);
