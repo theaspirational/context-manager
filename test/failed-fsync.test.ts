@@ -96,7 +96,11 @@ it('accepts a round that a failed fsync of the log refused, and later ones, on t
     );
   } finally {
     logged.mock.restore();
-    if (!cm.getStore().isClosed()) cm.getStore().close();
+    try {
+      if (!cm.getStore().isClosed()) cm.getStore().close();
+    } catch {
+      // A store still stuck fails its close too. The test's own failure is the one to report.
+    }
     rmSync(dir, { recursive: true, force: true });
   }
 });
