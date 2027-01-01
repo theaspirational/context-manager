@@ -18,10 +18,12 @@
  * the price of prose gaps (reported as leaves). rebuild dissolves every
  * summary whose span touches a crossed region (and their ancestors) back to
  * L1s so the merge ladder re-folds the region with real summarizer calls —
- * run scripts/drain-autobiographical.ts on the stopped store afterwards. It
- * also gives a partner, where one can be freed, to each summary the store as
- * the plan leaves it would hold alone at its level once the drain has
- * re-folded it and the store has grown: by the run rule the strategy's
+ * apply it to a copy of the stopped store, and run
+ * scripts/drain-autobiographical.ts on that copy afterwards (see its header,
+ * and "Copied-store procedure" in docs/fable-ownership-cleanup-runbook.md).
+ * rebuild also gives a partner, where one can be freed, to each summary the
+ * store as the plan leaves it would hold alone at its level once the drain
+ * has re-folded it and the store has grown: by the run rule the strategy's
  * `getStrandedSummaries()` uses (src/strategies/merge-runs.ts), except that
  * a run with a summary of a higher level after it reads as one that can't
  * grow (cantGrowPast), and with no retry pending, as in a stopped store. That
@@ -101,7 +103,9 @@
  * the messages a start would chunk: where there is nothing to do, run
  * audit-topology for that;
  * a summary listed as `STILL STRANDED …` doesn't change it. 2 = plan
- * incomplete or verification failed; 1 = usage/open error.
+ * incomplete or verification failed; 1 = a usage error, nothing to repair (no
+ * messages or no summaries read), or anything else thrown (a store that won't
+ * open, say).
  */
 
 import { JsStore } from '@animalabs/chronicle';

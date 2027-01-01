@@ -45,9 +45,10 @@
  * first, so the steps are provisional until they have (`chunksWaiting`).
  * It writes nothing more than the audit-only open already does.
  *
- * Exit code 0 = no topology violation, 2 = violations found, 1 = could not
- * open. Stranded summaries, and a stranded check that couldn't run, are
- * reported, not counted in the exit code.
+ * Exit code 0 = no topology violation, 2 = violations found, 1 = a usage error,
+ * or anything thrown (a store that won't open, say); the message is printed.
+ * Stranded summaries, and a stranded check that couldn't run, are reported, not
+ * counted in the exit code.
  * Opens the store audit-only: no new frontier chunk is kept or recorded (the
  * audit cuts them for itself and drops them), no merge enqueue, and no
  * dropping of queued merges the grouping grammar refuses. The open still

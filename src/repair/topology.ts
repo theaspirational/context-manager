@@ -144,10 +144,11 @@ export interface RepairOptions {
    * `rebuild`: dissolve every summary above L1 whose span touches a crossed
    * region, and their ancestors, back to unparented L1s (`dissolvedForRebuild`,
    * `exposedL1Leaves`); the merge ladder then re-folds the region bottom-up
-   * with real summarizer calls — run `drain-autobiographical` on the stopped
-   * store before restarting, or the resident pays the token spike live. It
-   * also gives a partner to each summary the plan would leave alone at its
-   * level (`partnered`, `strandedLeft`), on a store with nothing crossed too.
+   * with real summarizer calls — write the plan to a copy of the stopped
+   * store and run `drain-autobiographical` on that copy before restarting on
+   * it, or the resident pays the token spike live. `rebuild` also gives a
+   * partner to each summary the plan would leave alone at its level
+   * (`partnered`, `strandedLeft`), on a store with nothing crossed too.
    */
   mode?: 'lossless' | 'compact' | 'rebuild';
   /**
