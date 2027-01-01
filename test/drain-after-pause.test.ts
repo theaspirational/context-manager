@@ -24,7 +24,7 @@ async function settle(): Promise<void> {
   for (let i = 0; i < 50; i++) await new Promise((resolve) => setImmediate(resolve));
 }
 
-/** A manager whose provider throws each of `failures` in turn, then answers. */
+/** A manager whose provider throws each of `failures` in turn (a promise, once it resolves), then answers. */
 async function open(t: TestContext, failures: unknown[], options: { auto?: boolean } = {}) {
   const logged: string[] = [];
   t.mock.method(console, 'error', (...args: unknown[]) => { logged.push(args.map(String).join(' ')); });
@@ -46,7 +46,7 @@ async function open(t: TestContext, failures: unknown[], options: { auto?: boole
   const membrane = {
     complete: async () => {
       calls.push(Date.now());
-      if (left.length > 0) throw left.shift();
+      if (left.length > 0) throw await left.shift();
       return { stopReason: 'end_turn', content: [{ type: 'text', text: 'A summary of the chunk.' }] };
     },
   };
@@ -71,13 +71,15 @@ async function open(t: TestContext, failures: unknown[], options: { auto?: boole
     }
   };
   const queued = () => (strategy as unknown as { compressionQueue: number[] }).compressionQueue.length;
-  return { store, strategy, manager, calls, logged, add, pass, queued };
+  /** Whether the drain's timer for the pause's end is set. */
+  const waiting = () => Boolean((strategy as unknown as { drainAfterPause?: unknown }).drainAfterPause);
+  return { store, strategy, manager, calls, logged, add, pass, queued, waiting };
 }
 
 /** As `open`, with the drain's first call failed by `failure` and work left. */
-async function pausedDrain(t: TestContext, failure: unknown) {
+async function pausedDrain(t: TestContext, failure: unknown, ...later: unknown[]) {
   t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1_000_000 });
-  const fx = await open(t, [failure]);
+  const fx = await open(t, [failure, ...later]);
   fx.add(12);
   await fx.pass(0);
   assert.equal(fx.calls.length, 1, 'premise: the first call failed, and the drain stopped');
@@ -85,12 +87,20 @@ async function pausedDrain(t: TestContext, failure: unknown) {
   return fx;
 }
 
-/** The pause's end passes with no call, and nothing logged of a tick that was refused. */
-async function quietly(fx: Awaited<ReturnType<typeof open>>): Promise<void> {
-  fx.logged.length = 0;
-  await fx.pass(120_000);
-  assert.equal(fx.calls.length, 1);
-  assert.deepEqual(fx.logged, []);
+/** After `act`, the timer fires with no call and nothing logged, and isn't set again, whether the pause has ended or not. */
+async function endsQuietly(t: TestContext, act: (fx: Awaited<ReturnType<typeof open>>) => unknown): Promise<void> {
+  for (const stated of [60_000, Infinity]) {
+    await t.test(`a stated wait of ${stated} ms`, async (t) => {
+      const fx = await pausedDrain(t, rateLimited(stated));
+      assert.ok(fx.waiting(), 'premise: the drain waits for the pause to end');
+      await act(fx);
+      fx.logged.length = 0;
+      await fx.pass(2 ** 31 - 1);
+      assert.equal(fx.calls.length, 1);
+      assert.deepEqual(fx.logged, []);
+      assert.equal(fx.waiting(), false, 'no timer holds the strategy and its store');
+    });
+  }
 }
 
 describe('the background drain after a pause of the lane', () => {
@@ -183,33 +193,48 @@ describe('the background drain after a pause of the lane', () => {
     assert.equal(fx.calls.length, 1);
   });
 
-  it('does nothing after the strategy is let go of', async (t) => {
-    const fx = await pausedDrain(t, rateLimited(60_000));
+  it('goes on after a host\'s own tick that was in flight at the pause\'s end, and failed', async (t) => {
+    let fail!: (error: unknown) => void;
+    const fx = await pausedDrain(t, rateLimited(60_000), new Promise((resolve) => { fail = resolve; }));
+    t.mock.timers.setTime(fx.calls[0]! + 60_000);
+    const own = assert.rejects(fx.manager.tick(), /zz rate limited/);
+    await fx.pass(0);
+    assert.equal(fx.calls.length, 2, 'premise: the host\'s call is out when the drain\'s timer fires');
+    fail(rateLimited(60_000));
+    await own;
+    await fx.pass(59_999);
+    assert.equal(fx.calls.length, 2, 'no call inside the new wait');
+    await fx.pass(1);
+    assert.equal(fx.queued(), 0);
+  });
+
+  it('logs a provider admission\'s hold once, however often it asks again', async (t) => {
+    const held = () => Object.assign(new Error('zz held'), { type: 'rate_limit', retryable: true, providerAdmission: 'deferred' });
+    const fx = await pausedDrain(t, held(), held(), held());
+    await fx.pass(30_000);
+    await fx.pass(30_000);
+    assert.equal(fx.calls.length, 3, 'premise: it asked again twice');
+    assert.equal(fx.logged.filter((line) => line.includes('zz held')).length, 1, fx.logged.join('\n'));
+    await fx.pass(30_000);
+    assert.equal(fx.queued(), 0);
+  });
+
+  it('does nothing after the strategy is let go of', (t) => endsQuietly(t, (fx) => {
     fx.strategy.detach();
-    assert.equal((fx.strategy as unknown as { drainAfterPause: unknown }).drainAfterPause, null, 'its timer is cleared');
-    await quietly(fx);
-  });
+    assert.equal(fx.waiting(), false, 'its timer is cleared at once');
+  }));
 
-  it('does nothing on a store closed meanwhile', async (t) => {
-    const fx = await pausedDrain(t, rateLimited(60_000));
-    fx.store.close();
-    await quietly(fx);
-  });
+  it('does nothing on a store closed meanwhile', (t) => endsQuietly(t, (fx) => fx.store.close()));
 
-  it('does nothing once the manager is on another branch, or the store is', async (t) => {
-    await t.test('the manager switched', async (t) => {
-      const fx = await pausedDrain(t, rateLimited(60_000));
-      fx.store.createBranch('other');
-      await fx.manager.switchBranch('other');
-      await quietly(fx);
-    });
-    await t.test('the store moved under it', async (t) => {
-      const fx = await pausedDrain(t, rateLimited(60_000));
-      fx.store.createBranch('other');
-      fx.store.switchBranch('other');
-      await quietly(fx);
-    });
-  });
+  it('does nothing once the manager is on another branch', (t) => endsQuietly(t, async (fx) => {
+    fx.store.createBranch('other');
+    await fx.manager.switchBranch('other');
+  }));
+
+  it('does nothing once the store has moved to another branch under the manager', (t) => endsQuietly(t, (fx) => {
+    fx.store.createBranch('other');
+    fx.store.switchBranch('other');
+  }));
 
   it('doesn\'t keep the process alive', async (t) => {
     const timers: NodeJS.Timeout[] = [];

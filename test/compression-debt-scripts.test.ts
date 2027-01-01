@@ -247,12 +247,12 @@ describe('the scripts on a store whose compression quarantine ledger can\'t be r
     const finish = seen.at(-1)!;
     assert.deepEqual([finish.completed, finish.stopped, finish.tickError], [false, 'paused', 'Error: zz failed (test)'], hours.stdout);
     assert.ok(Date.parse(String(finish.pausedUntil)) >= calls[0]! + 3 * 3_600_000, hours.stdout);
-    assert.match(hours.stderr, /not drained \(paused\): run the drain again [^\n]+\ncompression is paused until \d{4}-[^ ]+Z, and a new run doesn't know of the pause: run it after that, or with a larger --max-wait-minutes or --max-steps to wait longer\n/);
+    assert.match(hours.stderr, /not drained \(paused\): run the drain again [^\n]+, but not before \d{4}-[^ ]+Z: a new run doesn't know of the pause and calls at once\n/);
 
     const endless = run(DRAIN, args, failing(() => ({ type: 'rate_limit', httpStatus: 429, retryable: true, retryAfterMs: Infinity })));
     assert.equal(endless.status, 1, endless.stdout + endless.stderr);
     assert.deepEqual([events(endless.stdout).at(-1)?.stopped, events(endless.stdout).at(-1)?.pausedUntil], ['paused', null], endless.stdout);
-    assert.match(endless.stderr, /compression is paused with no end stated, /);
+    assert.match(endless.stderr, /, but not before the provider takes calls again \(it stated no end\): /);
 
     const longer = run(DRAIN, [...args, '--max-wait-minutes=200'], failing((n) => (n === 1 ? { type: 'rate_limit', httpStatus: 429, retryable: true, retryAfterMs: 3 * 3_600_000 } : undefined)));
     assert.equal(longer.status, 0, longer.stdout + longer.stderr);

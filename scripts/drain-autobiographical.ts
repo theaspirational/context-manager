@@ -20,8 +20,8 @@
  * read), --tools-log a log of the resident's requests for a summarizer that
  * needs tool definitions, and --clear-merge-quarantine a merge-quarantine
  * key to clear before the first tick (repeatable). Its finish line says why
- * it stopped (`stopped`): drained, waiting-on-tools, max-steps, tick-error or
- * debt-unreadable.
+ * it stopped (`stopped`): drained, waiting-on-tools, max-steps, paused,
+ * tick-error or debt-unreadable.
  * Run again, it goes on from the store as it stands.
  */
 
@@ -225,11 +225,8 @@ if (stopped === 'waiting-on-tools') {
     'run the drain again with --tools-log=<a log of its requests>');
 } else if (!completed) {
   console.error(`not drained (${stopped}): run the drain again with the same flags, leaving out --clear-merge-quarantine, which goes on from the store as it stands` +
-    (stopped === 'debt-unreadable' ? ', once the debt report can be read' : ''));
-  if (stopped === 'paused') {
-    console.error(`compression is paused ${pauseEnd !== null ? `until ${pauseEnd}` : 'with no end stated'}, and a new run doesn't know of the pause: ` +
-      'run it after that, or with a larger --max-wait-minutes or --max-steps to wait longer');
-  }
+    (stopped === 'debt-unreadable' ? ', once the debt report can be read'
+      : stopped === 'paused' ? `, but not before ${pauseEnd ?? 'the provider takes calls again (it stated no end)'}: a new run doesn't know of the pause and calls at once` : ''));
   console.error('restarting the resident instead: it finishes by its own rules and can leave strays the audit lists; ' +
     'run the drain again first to land the plan as projected');
 }

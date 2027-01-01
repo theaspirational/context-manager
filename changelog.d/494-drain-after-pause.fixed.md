@@ -5,9 +5,10 @@
     backlog until the next message. The background work now runs again at the
     end of the pause, and after each further pause, whatever the failure was:
     a rejected key is tried again too, on the usual backoff (5 s, doubling to
-    10 minutes). The timer doesn't keep the
-    process alive, and does nothing once the strategy is detached or the
-    branch has changed.
+    10 minutes). The timer doesn't keep the process alive, and does nothing
+    once the strategy is detached, the store is closed or the branch has
+    changed. A hold by the caller's provider admission is logged as one
+    warning, no longer as errors at each recheck.
   - `scripts/drain-autobiographical.ts` ended at the first failed call and said
     to run it again, and that run ignored the wait the provider had asked for.
     It now waits until the pause ends and goes on. It stops with the new

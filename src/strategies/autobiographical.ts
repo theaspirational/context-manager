@@ -10203,7 +10203,13 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       try {
         if (this.store?.isClosed()) return;
         if (this.loadedBranchIdentity !== drainIdentity || !this.isLoadedBranchCurrent()) return;
-        this.driveSpeculativeDrain(ctx);
+        // Not yet: the pause still stands (one longer than a timer can hold,
+        // or with no end, or a timer that came a moment early), or another
+        // tick is in flight, which can end in a pause of its own.
+        const until = this.compressionPausedUntil()
+          ?? (this.pendingCompression ? Date.now() + AutobiographicalStrategy.COMPRESSION_PAUSE_BASE_MS : null);
+        if (until !== null) this.resumeDrainAt(until, next);
+        else this.driveSpeculativeDrain(ctx);
       } catch (err) {
         this.diag.error(`AutobiographicalStrategy: speculative-drain error: ${describeCompressionFailure(err)}`);
       }
@@ -10244,7 +10250,11 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         // A host's withdrawal, or its cancellation of a call, stops the drain
         // quietly: the host asked for it.
         if (compressionFailureKind(err) === 'abort') return;
-        this.diag.error(`AutobiographicalStrategy: speculative-drain error: ${describeCompressionFailure(err)}`);
+        // A provider admission's hold made no call, and the lane has warned
+        // of it once (pauseCompressionLane): its rechecks log nothing more.
+        if (!isAdmissionDeferral(err) || this.compressionPausedUntil() === null) {
+          this.diag.error(`AutobiographicalStrategy: speculative-drain error: ${describeCompressionFailure(err)}`);
+        }
         resumeAfterPause();
       });
   }
@@ -10253,17 +10263,13 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    * Run `resume`, the background drain's next tick, at `until`, the end of
    * the lane's pause. One timer at a time: a later pause, or a release of
    * this one, sets it anew. It doesn't keep the process alive, and it goes
-   * with the generation (endGeneration). Where the pause still stands when
-   * it fires (one longer than a timer can hold, or with no end, or a timer
-   * that came a moment early), it waits again.
+   * with the generation (endGeneration).
    */
   private resumeDrainAt(until: number, resume: () => void): void {
     this.forgetDrainAfterPause();
     const timer = setTimeout(() => {
       this.drainAfterPause = null;
-      const still = this.compressionPausedUntil();
-      if (still === null) resume();
-      else this.resumeDrainAt(still, resume);
+      resume();
     }, Math.min(Math.max(0, until - Date.now()), MAX_TIMER_MS));
     timer.unref();
     this.drainAfterPause = { timer, resume };
@@ -15530,7 +15536,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       // A host's withdrawal or cancellation is no failure: its receipt says
       // withdrawn, and the lane doesn't pause.
       if (!logWithdrawn) {
-        this.diag.error(`Failed to compress chunk (hierarchical): ${describeCompressionFailure(error)}`);
+        // A provider admission's hold is no failure: the pause below warns of it, once.
+        if (!isAdmissionDeferral(error)) this.diag.error(`Failed to compress chunk (hierarchical): ${describeCompressionFailure(error)}`);
         // A failure that says nothing about the request pauses the lane; the
         // chunk goes behind the work that hasn't failed, and its family keeps
         // its progress.
