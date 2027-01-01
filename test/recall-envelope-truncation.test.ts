@@ -16,15 +16,17 @@
  *     envelope is whole: a complete opener, a complete closer, and the
  *     truncation marker INSIDE them. This holds down to caps far smaller than
  *     the tag text itself — the envelope is not charged against
- *     `maxMessageTokens` (it is priced in `capRecallPairs`, where the
- *     accounting is load bearing), so what a tight cap buys is a few
- *     characters of prose inside intact tags rather than a broken tag.
+ *     `maxMessageTokens` (it is priced in `capRecallPairs` and
+ *     `recallPairCost`, where the accounting is load bearing), so what a
+ *     tight cap buys is a few characters of prose inside intact tags rather
+ *     than a broken tag.
  *  2. With the envelope off, capped renders are byte-identical to the tree
  *     before the fix apart from the omission marker the truncator writes
  *     where it drops text, and the adaptive renders' choice of what to fold,
- *     which pricing a capped raw message as it renders (#223) moved, for each
- *     of which the golden was captured again (see its generator), pinned
- *     against `test/fixtures/recall-envelope-truncation-golden.json`. The pre-existing
+ *     which pricing a capped raw message (#223) and a capped recall answer
+ *     (#305) as they render moved, for each of which the golden was captured
+ *     again (see its generator), pinned against
+ *     `test/fixtures/recall-envelope-truncation-golden.json`. The pre-existing
  *     null golden runs the fixtures UNCAPPED and so cannot see this
  *     restructure; a red here is the fix leaking into the default path.
  */

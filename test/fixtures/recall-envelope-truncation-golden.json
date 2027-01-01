@@ -525,6 +525,42 @@
       ]
     },
     {
+      "participant": "Context Manager",
+      "content": [
+        {
+          "type": "text",
+          "text": "What do you remember from earlier?"
+        }
+      ]
+    },
+    {
+      "participant": "Claude",
+      "content": [
+        {
+          "type": "text",
+          "text": "zz-a\n\n[truncated — original was 14 tokens]"
+        }
+      ]
+    },
+    {
+      "participant": "Context Manager",
+      "content": [
+        {
+          "type": "text",
+          "text": "What do you remember from earlier?"
+        }
+      ]
+    },
+    {
+      "participant": "Claude",
+      "content": [
+        {
+          "type": "text",
+          "text": "zz-a\n\n[truncated — original was 14 tokens]"
+        }
+      ]
+    },
+    {
       "participant": "User",
       "content": [
         {

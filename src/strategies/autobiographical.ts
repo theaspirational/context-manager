@@ -7514,8 +7514,9 @@ export class AutobiographicalStrategy implements ResettableStrategy {
   }
 
   /** What a new summary at `level` is expected to cost as a recall pair: the
-   *  mean of the latest summaries at that level, or the summary target before
-   *  any exists. A caller pricing many items passes `expected`, which keeps
+   *  mean of the latest summaries at that level, or, before any exists, the
+   *  summary target, at most `maxMessageTokens`, since the pair's answer is
+   *  cut there as its sources' are. A caller pricing many items passes `expected`, which keeps
    *  each level's figure for the pass. */
   private expectedPairCost(level: number, expected?: Map<number, number>): number {
     const known = expected?.get(level);
@@ -7528,7 +7529,9 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       total += this.recallPairCost(s);
       count++;
     }
-    const cost = count > 0 ? total / count : (this.config.summaryTargetTokens ?? 2000);
+    const cap = this.config.maxMessageTokens;
+    const target = this.config.summaryTargetTokens ?? 2000;
+    const cost = count > 0 ? total / count : cap > 0 ? Math.min(target, cap) : target;
     expected?.set(level, cost);
     return cost;
   }
@@ -19430,6 +19433,13 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    *      its other blocks and each part cut at `maxMessageTokens`, where the
    *      middle sent its parts' text alone, uncut, and a result after a call
    *      that text left out was dropped after the plan counted it
+   *   8: a recall pair's answer `maxMessageTokens` cuts priced as it renders,
+   *      where the plan and the render stats counted it whole. A store holding
+   *      one learned a multiplier low enough to make up for the over-count.
+   *      The same release adds the recall envelope's tags to an answer priced
+   *      at its measured tokens. That alone discards nothing: a multiplier
+   *      learned without them is high by no more than their small share, which
+   *      prices a window high rather than low, and samples correct it.
    *
    * A record without a stamp was written by 0.13.0 or earlier: by 0.11.0 to
    * 0.13.0 under epoch 1's pricing, or by a release before 0.11.0, under
@@ -19463,7 +19473,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    * (reportRealInputTokens); rolling forward again treats that as an older
    * record.
    */
-  static readonly CALIBRATION_PRICING_EPOCH = 7;
+  static readonly CALIBRATION_PRICING_EPOCH = 8;
 
   /**
    * For each pricing epoch, the content it repriced: a predicate over the
@@ -19562,6 +19572,16 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       const capped = typeof cap === 'number' && cap > 0;
       return messages.some((m) => !!m.bodyGroupId &&
         (m.content.some((b) => b.type !== 'text') || (capped && strategy.estimateTextOnlyTokens(m) > cap)));
+    },
+    // 8: a summary whose recall answer the cap cuts, as the live window
+    // renders it.
+    8: (_messages, strategy) => {
+      const cap = strategy.config.maxMessageTokens;
+      if (!(typeof cap === 'number' && cap > 0)) return false;
+      return strategy.summaries.some((s) => {
+        const prose = strategy.liveWindowAnswerProse(s);
+        return strategy.truncateContent(prose, cap) !== prose;
+      });
     },
   };
 
@@ -21082,20 +21102,21 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    *  it (carriers included under `carrierPolicy: 'full'`, omitted under
    *  `'live-strip'` or while thinking is bound, as liveCarrierPolicy says,
    *  because this price feeds the fold planner for that same
-   *  emission): `estimate` is the estimate of that content, and `cost` is
-   *  what it's priced at, the estimate floored at the provider's measurement
-   *  where that measurement counts what's sent. Keyed by the summary identity
-   *  and every config value that changes these bytes, so a scoped preview
-   *  cannot reuse or poison another policy's price. The estimator is the
-   *  store's: every caller prices inside a select, with the store's view
-   *  bound, and initialize clears the memo when the strategy takes a store. */
+   *  emission), cut at `maxMessageTokens`: `estimate` is the estimate of that
+   *  content, and `cost` is what it's priced at, the estimate plus what the
+   *  provider's measurement adds where that measurement counts what's sent.
+   *  Keyed by the summary identity and every config value that changes these
+   *  bytes, so a scoped preview cannot reuse or poison another policy's
+   *  price. The estimator is the store's: every caller prices inside a
+   *  select, with the store's view bound, and initialize clears the memo when the strategy takes a store. */
   private _answerCostCache = new Map<string, { estimate: number; cost: number }>();
 
   protected recallAnswerCost(s: SummaryEntry): { estimate: number; cost: number } {
     const recallEnvelope = isRecallEnveloped(this.config.recallEnvelope) ? this.config.recallEnvelope : 'none';
     const carrierPolicy = this.liveCarrierPolicy();
     const calibration = this._storeView?.getTokenCalibration?.() ?? 1;
-    const key = JSON.stringify([s.id, s.tokens, recallEnvelope, carrierPolicy, calibration]);
+    const cap = this.config.maxMessageTokens > 0 ? this.config.maxMessageTokens : 0;
+    const key = JSON.stringify([s.id, s.tokens, recallEnvelope, carrierPolicy, calibration, cap]);
     const cached = this._answerCostCache.get(key);
     if (cached !== undefined) return cached;
     const priced = this.priceRecallAnswer(s);
@@ -21105,7 +21126,15 @@ export class AutobiographicalStrategy implements ResettableStrategy {
 
   /** What recallAnswerCost memoizes, priced from the summary as it stands. */
   private priceRecallAnswer(s: SummaryEntry): { estimate: number; cost: number } {
-    const estimate = this.estimateTokens(this.liveWindowAnswerContent(s));
+    // Cut and then enveloped, as renderSummaryAnswer sends it. The prose is
+    // read once, since a summary's text can be left in the store.
+    const prose = this.liveWindowAnswerProse(s);
+    const priceOf = (content: ContentBlock[]): number =>
+      this.estimateTokens(wrapRecallAnswerContent(content, s, this.config.recallEnvelope));
+    const whole = priceOf(prose);
+    const cap = this.config.maxMessageTokens;
+    const capped = cap > 0 ? this.truncateContent(prose, cap) : prose;
+    const estimate = capped === prose ? whole : priceOf(capped);
     // When responseContent exists, `tokens` is normally the provider's exact
     // output-token count for those same replayed blocks (thinking carriers +
     // text). Re-estimating signed-empty thinking at the 600-token legacy
@@ -21120,11 +21149,19 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     // would charge the fold planner for bytes that are not rendered — the
     // Mica-2026-07-26 wedge from the other side — so the stripped render's
     // estimate stands alone.
-    const cost =
-      this.liveCarrierPolicy() === 'full' && s.responseContent && Number.isFinite(s.tokens) && s.tokens > 0
-        ? Math.max(s.tokens, estimate)
-        : estimate;
-    return { estimate, cost };
+    //
+    // The measurement counts the provider's reply alone: whole, and without
+    // the envelope's tags. So the tags go on top of it, as in capRecallPairs,
+    // and what it then adds to the whole answer's estimate stays on the cut
+    // one's, since the cap passes the carriers through. The measurement
+    // doesn't say how much of that is carriers, so where the estimate runs
+    // under the prose too, a cut answer is priced high by that much rather
+    // than its carriers low.
+    if (this.liveCarrierPolicy() !== 'full' || !s.responseContent || !(Number.isFinite(s.tokens) && s.tokens > 0)) {
+      return { estimate, cost: estimate };
+    }
+    const tags = this.estimateTokens([{ type: 'text', text: recallEnvelopeAddedText(s, this.config.recallEnvelope) }]);
+    return { estimate, cost: estimate + Math.max(0, s.tokens + tags - whole) };
   }
 
   /** The true render cost of a summary's recall pair: the question it asks,
@@ -25259,8 +25296,9 @@ export class AutobiographicalStrategy implements ResettableStrategy {
 
   /**
    * `summaryAnswerContent` for the live window: the policy-filtered body under
-   * the same envelope. Used where a live render is PRICED rather than emitted
-   * (`recallPairCost`), so the plan and the emission agree about carriers.
+   * the same envelope, uncut. The combined answer without an envelope is
+   * built from it and cut as one; `priceRecallAnswer` prices a single answer
+   * as `renderSummaryAnswer` cuts it.
    */
   protected liveWindowAnswerContent(summary: SummaryEntry): ContentBlock[] {
     return wrapRecallAnswerContent(
@@ -25517,8 +25555,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    * the same soft-cap overshoot the truncator already takes for granted — it
    * appends its `[truncated — original was N tokens]` marker AFTER spending
    * the budget — and the envelope is priced where the accounting is load
-   * bearing, in `capRecallPairs`. At a cap smaller than the envelope overhead
-   * the render is opener + whatever prose the cap bought + marker + closer:
+   * bearing, in `capRecallPairs` and `priceRecallAnswer`. At a cap smaller
+   * than the envelope overhead the render is opener + whatever prose the cap bought + marker + closer:
    * never an empty envelope, never a torn one.
    */
   protected renderSummaryAnswer(

@@ -2112,8 +2112,9 @@ export interface AutobiographicalConfig {
    * Under `maxMessageTokens`, a capped answer is truncated as PROSE and
    * enveloped afterwards, so opener and closer survive every cap; the tags
    * themselves are not charged against that cap (they are priced in the
-   * recall-pair budget instead), so a cap smaller than the tag text still
-   * renders intact tags around the few characters it bought.
+   * recall-pair budget and in each recall pair's price instead), so a cap
+   * smaller than the tag text still renders intact tags around the few
+   * characters it bought.
    */
   recallEnvelope?: RecallEnvelopeMode;
 

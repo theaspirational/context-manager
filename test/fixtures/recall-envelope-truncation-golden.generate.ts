@@ -27,6 +27,13 @@
  * turn the old one left folded, cut the same way. The four hierarchical cases
  * are byte-identical.
  *
+ * It was captured a third time, on purpose, when a recall answer the cap cuts
+ * began to be priced as it renders too (#305), where it was priced uncut. At
+ * its cap of 1 token an answer renders under its uncut price, so
+ * `adaptiveTightCap` merges less: it keeps six recall pairs beside its six raw
+ * turns, where it kept four. Every message in the new golden is in the old
+ * one, and the other five cases are byte-identical.
+ *
  *   npm run build && node dist/test/fixtures/recall-envelope-truncation-golden.generate.js
  */
 
