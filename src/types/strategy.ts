@@ -2777,17 +2777,20 @@ export interface AutobiographicalConfig {
     minChars?: number;
   };
   /**
-   * Split-stitch rung (2026-09-05, princess): when every L1 rung (canonical, recall
-   * expansions, source-only-final) is refused, fold the chunk in halves recursively
+   * Split-stitch rung (2026-09-05, princess): once source-only-final is refused, fold
+   * the chunk in halves recursively
    * at message boundaries with the same instruction/model, source-only, and install
    * the stitched pieces as ONE L1 over the chunk (per-piece ranges/hashes recorded on
    * the entry as `stitched`). Each piece's answer is read as a whole chunk's is, a leading
    * `<thinking>` block left out; one with nothing else is empty, and its piece is halved
    * again as a refused one is. Off by default. Runs only with compressionSourceOnlyFallback
    * on and compressionSourceOnly off, and only once source-only-final is refused: where that
-   * ends in a provider error, or in an answer cut off or empty, the chunk is quarantined as
-   * with this option off. A recall variant or tool-prose hoist that ended in one doesn't
-   * stop it.
+   * ends any other way (a provider error, or an answer that is cut off, empty or a tool
+   * call), the chunk is quarantined as with this option off. A canonical answer that was cut
+   * off doesn't stop it, nor does a recall variant, tool-prose hoist or fallback-model rung
+   * that ended in a provider error or a cut-off answer. A canonical request the provider
+   * rejects never reaches it. A provider's policy block is handled apart: see
+   * compressionFallbackModel.
    */
   compressionSplitFallback?: boolean;
   /**

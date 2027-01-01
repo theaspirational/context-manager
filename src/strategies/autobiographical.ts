@@ -7071,9 +7071,10 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    * merge needs only the compression model: a hold of hours or days on the
    * fallback model must not stop them. So on such a hold the rung gives up
    * for its request, decided as a rung its failures decided
-   * (`persistent-<class>`), with no pause, and the request goes on as after
-   * the fallback model's refusal. `error` is one that says nothing about the
-   * request (compressionFailureKind's 'transient').
+   * (`persistent-<class>`), with no pause, and the request goes on: after the
+   * fallback-model rung as after its refusal, and on a ladder a policy block
+   * moved to that model as after a provider error. `error` is one that says
+   * nothing about the request (compressionFailureKind's 'transient').
    */
   private fallbackModelHeldUntil(error: unknown): number | undefined {
     const stated = (error as { retryAfterMs?: unknown } | null)?.retryAfterMs;

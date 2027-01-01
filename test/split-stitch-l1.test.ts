@@ -825,6 +825,7 @@ describe('split-stitch L1 fallback: only after source-only-final is refused', ()
     ['an answer classified as a provider error', 'provider_error', () => answer('zz-unknown-stop', [text('half')])],
     ['an answer cut off', 'incomplete', () => answer('max_tokens', [text('half of')])],
     ['an empty answer', 'unusable_empty', () => answer('end_turn', [])],
+    ['a tool call', 'incomplete', () => answer('tool_use', [text('let me note it'), { type: 'tool_use', id: 'tu-1', name: 'journal', input: {} } as ContentBlock])],
   ];
   for (const [ending, outcome, sourceOnly] of endings) {
     it(`sends no piece after ${ending}: the chunk is quarantined`, async () => {
@@ -838,7 +839,7 @@ describe('split-stitch L1 fallback: only after source-only-final is refused', ()
     });
   }
 
-  it('sends no piece when an outage that persists on source-only-final decides it', async () => {
+  it('sends no piece when source-only-final keeps failing while other compression lands', async () => {
     const { seen, membrane } = scripted(() => { throw new Error('transport-down'); });
     const fx = await build(membrane, { split: true, placeholder: true });
     const lane = fx.strategy as unknown as { noteCompressionLanded(membrane: object, model: string | undefined): void };
