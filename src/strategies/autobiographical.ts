@@ -10932,6 +10932,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         this.selectPricing = null;
         if (this._lastRenderStats !== lastRenderStats) this._lastSelectStats = this._lastRenderStats;
       }
+      this._replacedRenderStats = lastRenderStats;
       // Only a render this select returns says the ceiling line: one it
       // refused threw above, and a dry select never comes here. Every select
       // path strips its render last (applyImageStripping, `returned`), and a
@@ -11762,6 +11763,9 @@ export class AutobiographicalStrategy implements ResettableStrategy {
   // ===========================================================================
   private _rs: RenderStats | null = null;
   private _lastRenderStats: RenderStats | null = null;
+  /** The stats the last committing select that returned replaced, for
+   *  noteRequestRefused. */
+  private _replacedRenderStats: RenderStats | null = null;
 
   // ===========================================================================
   // Coverage invariant: every middle-region message must be rendered raw OR
@@ -12371,17 +12375,23 @@ export class AutobiographicalStrategy implements ResettableStrategy {
 
   /**
    * Stats describing the last live compile: the snapshot its `select()`
-   * recorded as it emitted each entry. Null until a live select has run since
-   * the strategy loaded its branch (`initialize`, a branch reload). The stats
-   * depend on the budget a compile is given, which this read isn't, so nothing
-   * stands in for them before one: the pyramid of live summaries this used to
-   * return instead was neither the hierarchical cut nor the adaptive one (#304,
-   * connectome-host#425). A dry run or preview leaves them as they were (see
+   * recorded as it emitted each entry. A compile refused after that select
+   * puts the earlier ones back (noteRequestRefused). Null until a live compile
+   * has returned since the strategy loaded its branch (`initialize`, a branch
+   * reload). The stats depend on the budget a compile is given, which this read
+   * isn't, so nothing stands in for them before one: the pyramid of live
+   * summaries this used to return instead was neither the hierarchical cut nor
+   * the adaptive one (#304, connectome-host#425). A dry run or preview leaves
+   * them as they were (see
    * `select()`); its own stats come back with it.
    */
   getRenderStats(_store: MessageStoreView): RenderStats | null {
     this.requireLoadedBranch('getRenderStats');
     return this._lastRenderStats;
+  }
+
+  noteRequestRefused(): void {
+    this._lastRenderStats = this._replacedRenderStats;
   }
 
   /**

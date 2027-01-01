@@ -3273,7 +3273,13 @@ export class ContextManager {
     const renderStats = isRenderStatsCapable(this.strategy) ? this.strategy.getLastSelectStats?.() ?? null : null;
     if (_diag) this.diag.error(`[cm-cache] compile: select ${Date.now() - _t0}ms (${entries.length} entries)`);
     if (opts?.requestLimitTokens !== undefined) {
-      this.refuseOverRequestLimit(opts, effectiveBudget, entries, renderStats, view, messageInjections);
+      try {
+        this.refuseOverRequestLimit(opts, effectiveBudget, entries, renderStats, view, messageInjections);
+      } catch (err) {
+        // The select returned, so the strategy holds this request as sent.
+        if (opts.dryRun !== true) this.strategy.noteRequestRefused?.();
+        throw err;
+      }
     }
 
     const viewMessages = view.getAll();
@@ -4381,10 +4387,10 @@ export class ContextManager {
    * Per-render stats of the last live compile: head/tail message + token
    * counts, plus per-level summary counts and total tokens. Returns null
    * if the strategy doesn't implement `getRenderStats`, and before a live
-   * compile has run since the strategy loaded its branch (opening the store,
-   * `setStrategy()`, a branch switch). A dry run or preview leaves it as it
-   * was; a compile's own stats, a dry one's included, are its result's
-   * `renderStats`.
+   * compile has returned since the strategy loaded its branch (opening the
+   * store, `setStrategy()`, a branch switch). A dry run, a preview or a
+   * refused compile leaves it as it was; a compile's own stats, a dry one's
+   * included, are its result's `renderStats`.
    *
    * Designed for TUIs / dashboards that want to display "how much of the
    * agent's context is folded vs raw" at a glance.

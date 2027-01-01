@@ -43,3 +43,48 @@ describe('a refused compile leaves the presentation a submission binds to', () =
     manager.close();
   });
 });
+
+// With positionedRecallPairs false, the select checks the combined pair as the
+// cap cut it and returns, and compile's own check of the request limit counts
+// each summary's stored tokens (#593).
+describe('a compile refused over its request limit leaves the render stats of the last request sent', () => {
+  class SeedableStrategy extends AutobiographicalStrategy {
+    seed(leaves: string[]): void {
+      this.pushSummary({
+        id: 'L1-0', level: 1, content: 'what happened on the road to the mill. '.repeat(20), tokens: 200,
+        sourceLevel: 0, sourceIds: leaves, sourceRange: { first: leaves[0]!, last: leaves.at(-1)! }, created: 0,
+      });
+    }
+  }
+  const LATE = /^The compiled request would hold/;
+  const limited = (requestLimitTokens: number) => ({ requestOverhead: {}, requestLimitTokens });
+
+  async function seeded() {
+    const strategy = new SeedableStrategy({
+      adaptiveResolution: false, positionedRecallPairs: false, maxMessageTokens: 20,
+      headWindowTokens: 0, recentWindowTokens: 8, compressionModel: 'mock',
+    });
+    const manager = await ContextManager.open({ path: join(root, `store-${stores++}`), strategy });
+    const ids = Array.from({ length: 6 }, (_, i) => manager.addMessage('User', [text(`old turn ${i}`)]));
+    manager.addMessage('User', [text('the newest turn')]);
+    strategy.seed(ids);
+    return manager;
+  }
+
+  it('none where no request has been sent', async () => {
+    const manager = await seeded();
+    await assert.rejects(manager.compile(BUDGET, undefined, limited(150)), { message: LATE });
+    assert.equal(manager.getRenderStats(), null);
+    manager.close();
+  });
+
+  it('the last sent one\'s, after a refusal, dry or live', async () => {
+    const manager = await seeded();
+    const sent = await manager.compile(BUDGET, undefined, limited(1000));
+    await assert.rejects(manager.compile(BUDGET, undefined, { ...limited(150), dryRun: true }), { message: LATE });
+    assert.equal(manager.getRenderStats(), sent.renderStats);
+    await assert.rejects(manager.compile(BUDGET, undefined, limited(150)), { message: LATE });
+    assert.equal(manager.getRenderStats(), sent.renderStats);
+    manager.close();
+  });
+});

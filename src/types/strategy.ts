@@ -656,6 +656,15 @@ export interface ContextStrategy {
    * price off what it expects the count to be. Not called for a dry compile.
    */
   noteThinkingLeftOut?(blocks: readonly ContentBlock[]): void;
+
+  /**
+   * `ContextManager.compile` refused the request the last committing select
+   * returned, as over `SelectOptions.requestLimitTokens`, so it isn't sent.
+   * A strategy that keeps something about the request as sent, such as its
+   * render stats, puts back what it had before that select. Not called for a
+   * dry compile, nor for a select that threw.
+   */
+  noteRequestRefused?(): void;
 }
 
 /**
@@ -1050,6 +1059,8 @@ export interface HotContextSettingsUpdate {
   preparedWindowTokens?: number | null;
 }
 
+/** `currentFrontierTokens`, `prepared` and `blocked` describe the most recent
+ *  live plan, even if a later check refused that compile. */
 export interface HotContextSettingsStatus extends HotContextSettings {
   /** Tokens in the most recently selected adaptive frontier, when available. */
   currentFrontierTokens?: number;
@@ -1605,8 +1616,9 @@ export interface RenderStats {
  * implement it simply have `ContextManager.getRenderStats()` return `null`.
  */
 export interface RenderStatsCapableStrategy extends ContextStrategy {
-  /** The stats of the last live compile, or null before one has run since
-   *  the strategy loaded its branch. */
+  /** The stats of the last live compile that wasn't refused, or null before
+   *  one has returned since the strategy loaded its branch. A compile can be
+   *  refused after its select (`ContextStrategy.noteRequestRefused`). */
   getRenderStats(store: MessageStoreView): RenderStats | null;
   /** The stats the strategy's most recent `select()` on its branch
    *  recorded, live or dry, or null when it recorded none.
