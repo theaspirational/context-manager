@@ -46,7 +46,7 @@ jobs:
         run: bash scripts/test-each-file.sh
 
   floor-legs:
-    name: Dependency floors to test
+    name: Dependency versions to test
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
@@ -61,14 +61,14 @@ jobs:
         with:
           node-version: '22.12.0'
 
-      - name: Read each range's floors
+      - name: Read each range's floors and highest release
         id: legs
         run: |
           legs=$(node scripts/install-dependency-floors.mjs)
           echo "legs=$legs" >> "$GITHUB_OUTPUT"
 
   floors:
-    name: Build & Test at dependency floors, ${{ matrix.leg.name }} (ubuntu-latest, node 22.12.0)
+    name: Build & Test at dependency bounds, ${{ matrix.leg.name }} (ubuntu-latest, node 22.12.0)
     needs: floor-legs
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -89,7 +89,7 @@ jobs:
       - name: Install dependencies (strict lockfile)
         run: npm ci
 
-      - name: Install this leg's floors
+      - name: Install this leg's versions
         env:
           LEG: ${{ toJSON(matrix.leg) }}
         run: node scripts/install-dependency-floors.mjs

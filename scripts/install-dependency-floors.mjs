@@ -1,6 +1,9 @@
 import { execFileSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 
+// Lists CI's legs: each range's floors, and the highest release each range
+// admits. With LEG set, installs that leg.
+
 const read = (path) => JSON.parse(readFileSync(path, 'utf8'));
 const npm = (args, stdio) => execFileSync('npm', args, { encoding: 'utf8', stdio });
 
@@ -26,21 +29,26 @@ for (const field of ['dependencies', 'optionalDependencies', 'peerDependencies']
 }
 
 const order = (a, b) => a.localeCompare(b, 'en', { numeric: true });
-const floors = new Map([...ranges].map(([name, range]) => {
+const bounds = new Map([...ranges].map(([name, range]) => {
   const lines = range.split('||').map((member) => {
     const admitted = [JSON.parse(npm(['view', `${name}@${member.trim()}`, 'version', '--json']))].flat();
     const prerelease = admitted.find((version) => !/^\d+\.\d+\.\d+$/.test(version));
     if (prerelease) throw new Error(`${name}'s range ${range} admits ${prerelease}, which isn't a plain release`);
-    return admitted.sort(order)[0];
+    return admitted.sort(order);
   });
-  const distinct = [...new Set(lines)].sort(order);
-  console.error(`${name}: ${range} has its floor${distinct.length > 1 ? 's' : ''} at ${distinct.join(', ')}`);
-  return [name, distinct];
+  const floors = [...new Set(lines.map((admitted) => admitted[0]))].sort(order);
+  const highest = lines.flat().sort(order).at(-1);
+  console.error(`${name}: ${range} has its floor${floors.length > 1 ? 's' : ''} at ${floors.join(', ')} and its highest release at ${highest}`);
+  return [name, { floors, highest }];
 }));
 
-const lowest = Object.fromEntries([...floors].map(([name, distinct]) => [name, distinct[0]]));
+const lowest = Object.fromEntries([...bounds].map(([name, { floors }]) => [name, floors[0]]));
 const legs = [{ name: 'lowest', install: lowest }];
-for (const [name, distinct] of floors) {
-  for (const floor of distinct.slice(1)) legs.push({ name: `${name} ${floor}`, install: { ...lowest, [name]: floor } });
+for (const [name, { floors }] of bounds) {
+  for (const floor of floors.slice(1)) legs.push({ name: `${name} ${floor}`, install: { ...lowest, [name]: floor } });
+}
+const highest = Object.fromEntries([...bounds].map(([name, bound]) => [name, bound.highest]));
+if (!legs.some((leg) => Object.entries(highest).every(([name, version]) => leg.install[name] === version))) {
+  legs.push({ name: 'highest', install: highest });
 }
 console.log(JSON.stringify(legs));
