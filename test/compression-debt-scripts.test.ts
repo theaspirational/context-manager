@@ -267,8 +267,10 @@ describe('the scripts on a store whose compression quarantine ledger can\'t be r
       'the summary, then the error a line each');
   });
 
-  it('the audit says why the debt is unknown when no pending chunk can be dated', () => {
-    const r = run(AUDIT, [pending, '--namespace', 'probe'], UNDATED);
+  it('the audit says why the debt is unknown when no pending chunk can be dated', async () => {
+    const undated = join(dir, 'undated');
+    await storeWithPendingChunks(undated);
+    const r = run(AUDIT, [undated, '--namespace', 'probe'], UNDATED);
     assert.equal(r.status, 0, r.stderr);
     assert.match(r.stdout, /compression debt unknown\n  [1-9]\d* chunk\(s\) wait for compression and none has a readable time, so how long they have waited isn't known\n/);
   });
