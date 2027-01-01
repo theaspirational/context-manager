@@ -157,7 +157,9 @@ bun scripts/benchmark-kv-unified-certificate.mjs --compile \
 The fixture serializes structural inputs, Maps and Sets, omitting summary
 `content` and `responseContent`. It should still remain a local diagnostic
 artifact. Reports contain aggregate metrics and a hash of the entire selected
-frontier. The baseline comparison asserts frontier equality.
+frontier. `--baseline` turns the certificate off, whatever the captured options
+say, so it times the full solver. The baseline comparison asserts frontier
+equality.
 The full-compile mode injects the certificate at the pinned runtime's solver
 boundary and stops loudly if any solve cannot certify. It does not silently
 run an expensive fallback or contact a provider.

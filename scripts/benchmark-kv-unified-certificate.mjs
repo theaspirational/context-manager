@@ -116,7 +116,7 @@ if (arg('--report')) fs.writeFileSync(arg('--report'), JSON.stringify(report, nu
 if (process.argv.includes('--baseline')) {
   const started = performance.now();
   const forest = new CanonicalSummaryForest(inputs, forestOptions);
-  const result = new ParetoKvUnifiedPolicySolver(inputs, forest).solve(options);
+  const result = new ParetoKvUnifiedPolicySolver(inputs, forest).solve({ ...options, hysteresisCertificate: false });
   if (!result.feasible) throw new Error('baseline is infeasible');
   report.baseline = {
     ms: performance.now() - started, rssMB: process.memoryUsage().rss / 1e6,
