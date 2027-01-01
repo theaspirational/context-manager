@@ -8,7 +8,7 @@
     10 minutes). The timer doesn't keep the process alive, and does nothing
     once the strategy is detached, the store is closed or the branch has
     changed. A hold by the caller's provider admission is logged as one
-    warning, no longer as errors at each recheck.
+    warning, not as errors.
   - `scripts/drain-autobiographical.ts` ended at the first failed call and said
     to run it again, and that run ignored the wait the provider had asked for.
     It now waits until the pause ends and goes on. It stops with the new

@@ -10193,7 +10193,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     // run a tick that requireLoadedBranch() refuses and the catch below
     // logs. A strategy set again starts its own drain from the next
     // rows that enter its window.
-    const next = (): void => {
+    const next = (afterPause = false): void => {
       // No caller awaits this tick, so nothing it throws may leave the
       // timer: an uncaught exception ends the host's process. A tick that
       // comes due on a store the host has closed, as its stop() closes
@@ -10205,10 +10205,13 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         if (this.loadedBranchIdentity !== drainIdentity || !this.isLoadedBranchCurrent()) return;
         // Not yet: the pause still stands (one longer than a timer can hold,
         // or with no end, or a timer that came a moment early), or another
-        // tick is in flight, which can end in a pause of its own.
+        // tick is in flight, which can end in a pause of its own. Only a
+        // pause's timer looks again for that tick, not the hop below: a tick
+        // that did nothing hops too, as it shares `_drainProgress` with the
+        // one that works, and a call the host then cancels stops the drain.
         const until = this.compressionPausedUntil()
-          ?? (this.pendingCompression ? Date.now() + AutobiographicalStrategy.COMPRESSION_PAUSE_BASE_MS : null);
-        if (until !== null) this.resumeDrainAt(until, next);
+          ?? (afterPause && this.pendingCompression ? Date.now() + AutobiographicalStrategy.COMPRESSION_PAUSE_BASE_MS : null);
+        if (until !== null) this.resumeDrainAt(until, () => next(true));
         else this.driveSpeculativeDrain(ctx);
       } catch (err) {
         this.diag.error(`AutobiographicalStrategy: speculative-drain error: ${describeCompressionFailure(err)}`);
@@ -10217,7 +10220,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     const resumeAfterPause = (): void => {
       const until = this.compressionPausedUntil();
       if (until === null || this.compressionBranchGeneration !== drainIdentity?.strategyGeneration) return;
-      this.resumeDrainAt(until, next);
+      this.resumeDrainAt(until, () => next(true));
     };
 
     this.tick(ctx)
@@ -17074,7 +17077,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       const withdrawn = compressionFailureKind(error) === 'abort';
       // Disposition rejections already warned + receipted above — don't
       // double-log them as crashes; tick() consumes them for retry policy.
-      // A provider admission's hold is no failure: tick()'s pause warns of it, once.
+      // A provider admission's hold is no failure: tick() warns of it, by the
+      // pause or by skipping the fallback model's rung.
       if (error instanceof MergeHoldDiscard) {
         this.diag.warn(`[autobiographical] ${error.message}; the merge stays queued until the hold is released`);
       } else if (!(error instanceof MergeDispositionRejection) && !withdrawn && !isAdmissionDeferral(error)) {

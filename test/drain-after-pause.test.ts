@@ -202,6 +202,7 @@ describe('the background drain after a pause of the lane', () => {
     const fx = await pausedDrain(t, rateLimited(60_000), new Promise((resolve) => { fail = resolve; }));
     t.mock.timers.setTime(fx.calls[0]! + 60_000);
     const own = assert.rejects(fx.manager.tick(), /zz rate limited/);
+    await settle();
     await fx.pass(0);
     assert.equal(fx.calls.length, 2, 'premise: the host\'s call is out when the drain\'s timer fires');
     fail(rateLimited(60_000));
@@ -210,6 +211,20 @@ describe('the background drain after a pause of the lane', () => {
     assert.equal(fx.calls.length, 2, 'no call inside the new wait');
     await fx.pass(1);
     assert.equal(fx.queued(), 0);
+  });
+
+  it('makes no call after the host cancels one, however many messages came at once', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1_000_000 });
+    let cancel!: (error: unknown) => void;
+    const fx = await open(t, [new Promise((resolve) => { cancel = resolve; })]);
+    fx.add(12);
+    await fx.pass(0);
+    assert.equal(fx.calls.length, 1, 'premise: the call is out');
+    cancel(Object.assign(new Error('zz cancelled'), { name: 'AbortError' }));
+    await fx.pass(0);
+    await fx.pass(60_000);
+    assert.equal(fx.calls.length, 1);
+    assert.ok(fx.queued() > 1, 'premise: chunks still wait');
   });
 
   it('logs a provider admission\'s hold once, however often it asks again', async (t) => {
