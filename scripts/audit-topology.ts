@@ -102,6 +102,8 @@ async function main(): Promise<void> {
         `${violations.length} topology violation(s), compression debt ${debt.state}`);
       // What the report couldn't read, what that means and what to do, a line each.
       if (debt.error !== undefined) for (const line of debt.error.split('\n')) console.log(`  ${line}`);
+      // `unknown` without an error: nothing failed, but no pending chunk can be dated.
+      else if (debt.state === 'unknown') console.log(`  ${debt.pendingChunks} chunk(s) wait for compression and none has a readable time, so how long they have waited isn't known`);
       console.log(`  ${runsLine(runs)}`);
       if (stranded.summaries === null) {
         const same = stranded.error === debt.error;

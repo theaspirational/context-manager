@@ -203,6 +203,56 @@ describe('getCompressionDebt', () => {
     assert.ok((d.oldestPendingAgeMs ?? 0) < 3 * HOUR, 'µs value read as ms would be absurdly old');
   });
 
+  it('pending chunks that can\'t be dated are unknown, not healthy, however many wait', () => {
+    const undated = [
+      chunk({ compressed: false }),
+      { ...chunk({ compressed: false }), messages: [{ timestamp: new Date(NaN) }, {}] as never },
+    ];
+    for (const waiting of [undated.slice(0, 1), undated.slice(1), [...undated, ...undated, ...undated]]) {
+      const s = fresh();
+      s.setChunks([...waiting, chunk({ compressed: true })]);
+      const d = s.getCompressionDebt(NOW);
+      assert.equal(d.state, 'unknown');
+      assert.equal(d.pendingChunks, waiting.length);
+      assert.equal(d.oldestPendingAgeMs, null);
+      assert.equal(d.error, undefined, 'no read failed, so there is no error to show');
+      assert.equal(d.failure, undefined);
+    }
+  });
+
+  it('undated chunks that aren\'t pending leave the report healthy', () => {
+    const s = fresh();
+    s.setChunks([chunk({ compressed: true }), chunk({ compressed: false })]);
+    const d = s.getCompressionDebt(NOW);
+    assert.equal(d.pendingChunks, 0, 'premise: one is compressed and the holdback keeps the other');
+    assert.equal(d.state, 'healthy');
+  });
+
+  it('one pending chunk with a readable time gives the age, and the state follows it', () => {
+    const s = fresh();
+    s.setChunks([chunk({ compressed: false }), chunk({ compressed: false, lastMessageAt: NOW - HOUR / 2 }), chunk({ compressed: true })]);
+    assert.equal(s.getCompressionDebt(NOW).state, 'healthy');
+    s.setChunks([chunk({ compressed: false }), chunk({ compressed: false, lastMessageAt: NOW - 2 * HOUR }), chunk({ compressed: true })]);
+    assert.equal(s.getCompressionDebt(NOW).state, 'degraded');
+  });
+
+  it('a quarantine or crossed ownership decides the state of a store whose pending chunks can\'t be dated', () => {
+    const undated = () => {
+      const s = fresh();
+      s.setChunks([chunk({ compressed: false }), chunk({ compressed: true })]);
+      return s;
+    };
+    const merge = undated();
+    merge.setMergeQuarantine(['abc123']);
+    assert.equal(merge.getCompressionDebt(NOW).state, 'degraded');
+    const compression = undated();
+    compression.ledgerHolding(1);
+    assert.equal(compression.getCompressionDebt(NOW).state, 'degraded');
+    const crossed = undated();
+    crossed.setTopologyViolations(1);
+    assert.equal(crossed.getCompressionDebt(NOW).state, 'critical');
+  });
+
   it('reports a store with more summaries and merge groups than a call takes as spread arguments (#258)', () => {
     // A call takes about 125,000 spread arguments on node 22 and 24, so the
     // newest mint and the most merge attempts are folded, not spread; a spread
@@ -315,6 +365,13 @@ describe('getCompressionDebt when it can\'t read what it reports', () => {
     old.breakLedger();
     old.setChunks([chunk({ compressed: false, lastMessageAt: NOW - 7 * HOUR }), chunk({ compressed: true })]);
     assert.equal(old.getCompressionDebt(NOW).state, 'unknown', 'waited over 6h with under 5 pending: a record would make it critical');
+
+    const undated = fresh();
+    undated.breakLedger();
+    undated.setChunks([chunk({ compressed: false }), chunk({ compressed: true })]);
+    const undatedDebt = undated.getCompressionDebt(NOW);
+    assert.equal(undatedDebt.state, 'unknown', 'no readable time: a record would make it degraded');
+    assert.equal(undatedDebt.failure, 'quarantine-ledger', 'the ledger it couldn\'t read is still named');
   });
 
   it('a report that fails outright is unknown, and every count is null', () => {

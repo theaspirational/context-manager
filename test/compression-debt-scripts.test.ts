@@ -56,6 +56,16 @@ AutobiographicalStrategy.prototype.readCompressionQuarantineProjection = functio
 };
 `)}`;
 
+/** Loaded before the audit: the messages of every chunk lose their time before the debt is reported. */
+const UNDATED = `data:text/javascript,${encodeURIComponent(`
+import { AutobiographicalStrategy } from ${JSON.stringify(pathToFileURL(join(process.cwd(), 'dist/src/index.js')).href)};
+const debt = AutobiographicalStrategy.prototype.getCompressionDebt;
+AutobiographicalStrategy.prototype.getCompressionDebt = function (...args) {
+  for (const c of this.chunks) c.messages = c.messages.map((m) => ({ ...m, timestamp: undefined }));
+  return debt.apply(this, args);
+};
+`)}`;
+
 const STRANDED = `data:text/javascript,${encodeURIComponent(`
 import { AutobiographicalStrategy } from ${JSON.stringify(pathToFileURL(join(process.cwd(), 'dist/src/index.js')).href)};
 AutobiographicalStrategy.prototype.getStrandedSummaries = function () {
@@ -255,6 +265,12 @@ describe('the scripts on a store whose compression quarantine ledger can\'t be r
     assert.equal(r.status, 0, r.stderr);
     assert.match(r.stdout, /compression debt unknown\n  Compression of new conversation has stalled\.\n  Cause: the store couldn't read this agent's compression quarantine ledger \(ledger unreadable \(test\)\)\.\n  Effect: [^\n]+\n  Fix: [^\n]+\n/,
       'the summary, then the error a line each');
+  });
+
+  it('the audit says why the debt is unknown when no pending chunk can be dated', () => {
+    const r = run(AUDIT, [pending, '--namespace', 'probe'], UNDATED);
+    assert.equal(r.status, 0, r.stderr);
+    assert.match(r.stdout, /compression debt unknown\n  [1-9]\d* chunk\(s\) wait for compression and none has a readable time, so how long they have waited isn't known\n/);
   });
 
   it('the audit lists each stranded summary with the holes beside it', () => {

@@ -11355,7 +11355,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    * an invisible failure. This method makes the interest visible.
    *
    * States:
-   * - `healthy`  — no quarantines; no pending chunk has waited > 1h.
+   * - `healthy`  — no quarantines; no pending chunk with a readable time has
+   *                waited > 1h, and at least one has such a time if any is pending.
    * - `degraded` — any quarantine record exists, or the oldest pending
    *                chunk has waited > 1h.
    *
@@ -11376,13 +11377,18 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    *                the load-time audit found crossed ownership, or a merge
    *                group stands in the merge quarantine because merging it
    *                would have minted a crossed node (`topologyRefusals`).
-   * - `unknown`  — the report couldn't read what decides its state.
+   * - `unknown`  — the report couldn't read what decides its state, or chunks
+   *                are pending, none of them has a readable time, and no
+   *                quarantine or crossed ownership decides the state.
    *
    * A report that couldn't read something says in `error` what happened,
    * what it means and what to do, for the operator who reads it: a line
    * saying what happened, then `Cause:`, `Effect:` and `Fix:` lines.
    * `failure` names which read failed, and each count it couldn't compute is
-   * `null`, never 0.
+   * `null`, never 0. Chunks without a readable time are no failed read: the
+   * counts are all there, so such a report carries no `error` or `failure`
+   * for it and logs nothing. `pendingChunks` above 0 with a `null`
+   * `oldestPendingAgeMs` tells it apart.
    *
    * When only the compression quarantine ledger can't be read (`failure`
    * `quarantine-ledger`), `compressionQuarantineCount` is `null` and the rest
@@ -11402,7 +11408,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    * running normally.
    *
    * `oldestPendingAgeMs` and `lastMintAt` are also `null` when nothing is
-   * pending or nothing has been minted; in a report that failed outright,
+   * pending or nothing has been minted, and `oldestPendingAgeMs` when no
+   * pending chunk has a readable time; in a report that failed outright,
    * `state` is `unknown` and they mean nothing. A failure is logged once
    * through the strategy's diagnostics, its lines joined into one: when a
    * report first fails, and again only after a report succeeds or the
@@ -11502,7 +11509,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       // about 125,000 entries.
       const lastMintAt = mints.length ? toMs(mints.reduce((max, t) => Math.max(max, t))) : null;
 
-      const stateWith = (compressionQuarantines: number): 'healthy' | 'degraded' | 'critical' => {
+      const stateWith = (compressionQuarantines: number): 'healthy' | 'degraded' | 'critical' | 'unknown' => {
         // Crossed ownership is never a matter of waiting: it is critical until
         // an operator repairs the store, or while a refused group's record stands.
         if (this.topologyViolations.length > 0 || topologyRefusals > 0) return 'critical';
@@ -11515,7 +11522,10 @@ export class AutobiographicalStrategy implements ResettableStrategy {
           return 'critical';
         }
         const stale = oldestPendingAgeMs !== null && oldestPendingAgeMs > DEGRADED_AFTER_MS;
-        return quarantines > 0 || stale ? 'degraded' : 'healthy';
+        if (quarantines > 0 || stale) return 'degraded';
+        // Chunks wait and none has a readable time, so how long they have
+        // waited isn't known: that is no reason to call them healthy.
+        return pending.length > 0 && oldestPendingAgeMs === null ? 'unknown' : 'healthy';
       };
       let state: 'healthy' | 'degraded' | 'critical' | 'unknown';
       let error: string | undefined;
