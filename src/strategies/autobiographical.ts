@@ -20874,20 +20874,18 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       Number.isFinite(relaxation.multiplier) &&
       relaxation.multiplier >= 0 &&
       relaxation.multiplier <= 1;
+    // A finite number can still lie past what a Date holds, where toISOString throws.
     const active =
       Number.isFinite(relaxation.expiresAt) &&
+      Math.abs(relaxation.expiresAt) <= MAX_DATE_MS &&
       (relaxation.multiplier === 1 || relaxation.expiresAt > Date.now());
     if (!validReason || !validMultiplier || !active) {
       if (logs) this.onCommit(() => this.diag.warn('[kv-continuity-relaxation] invalid or expired input; continuity remains at 1'));
       return 1;
     }
-    // A finite expiry can lie past what a Date holds, where toISOString throws.
-    const expiresAt = Math.abs(relaxation.expiresAt) <= MAX_DATE_MS
-      ? new Date(relaxation.expiresAt).toISOString()
-      : String(relaxation.expiresAt);
     if (logs) this.onCommit(() => this.diag.error(
       `[kv-continuity-relaxation] reason=${relaxation.reason} ` +
-      `multiplier=${relaxation.multiplier} expiresAt=${expiresAt}`,
+      `multiplier=${relaxation.multiplier} expiresAt=${new Date(relaxation.expiresAt).toISOString()}`,
     ));
     return relaxation.multiplier;
   }

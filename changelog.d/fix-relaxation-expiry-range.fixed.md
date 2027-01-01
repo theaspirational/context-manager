@@ -1,4 +1,5 @@
-- A `kv-unified` compile no longer throws `RangeError: Invalid time value` when
-  its `kvUnifiedContinuityRelaxation` has an `expiresAt` past the range of a
-  `Date`, such as `Number.MAX_SAFE_INTEGER`. The relaxation applies, and its
-  `[kv-continuity-relaxation]` line gives that `expiresAt` as the number (#348).
+- A committing `kv-unified` compile no longer throws `RangeError: Invalid time
+  value` when its `kvUnifiedContinuityRelaxation` has an `expiresAt` that a
+  `Date` can't represent, such as `Number.MAX_SAFE_INTEGER`. Such a relaxation
+  is now invalid, also in a dry run: continuity stays at 1, and a committing
+  compile logs the rejection (#348).

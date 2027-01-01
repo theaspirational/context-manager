@@ -1197,39 +1197,55 @@ test('a dry select logs no continuity-relaxation line, and a committing compile 
   }
 });
 
-test('a continuity relaxation that expires past the range of a Date applies, and its line gives the number (#348)', async () => {
+test('a continuity relaxation whose expiry a Date cannot represent is rejected (#348)', async () => {
   const lines: string[] = [];
-  const { error } = console;
-  console.error = (...args: unknown[]) => {
-    if (typeof args[0] === 'string' && args[0].startsWith('[kv-continuity-relaxation]')) lines.push(args[0]);
-    else error(...args);
+  const { error, warn } = console;
+  const capture = (level: string, pass: (...args: unknown[]) => void) => (...args: unknown[]) => {
+    const first = args[0];
+    if (typeof first === 'string' && first.startsWith('[kv-continuity-relaxation]')) lines.push(`${level} ${first}`);
+    else pass(...args);
   };
+  console.error = capture('error', error);
+  console.warn = capture('warn', warn);
   const selected = strategy();
   const manager = await ContextManager.open({ path: STORE, strategy: selected });
   try {
     manager.addMessage('user', [{ type: 'text', text: 'hello' }]);
-    const compile = async (multiplier: number, expiresAt: number) => {
-      await manager.compile({ maxTokens: 10_000, reserveForResponse: 0 }, undefined, {
-        kvUnifiedContinuityRelaxation: { reason: 'infrastructure', multiplier, expiresAt },
-      });
-      return (selected as unknown as { _lastKvUnified: { options: { continuityMultiplier?: number } } })
-        ._lastKvUnified.options.continuityMultiplier;
-    };
+    const budget = { maxTokens: 10_000, reserveForResponse: 0 };
+    const relaxed = (multiplier: number, expiresAt: number) =>
+      ({ kvUnifiedContinuityRelaxation: { reason: 'infrastructure' as const, multiplier, expiresAt } });
+    const used = () => (selected as unknown as { _lastKvUnified: { options: { continuityMultiplier?: number } } })
+      ._lastKvUnified.options.continuityMultiplier;
     const lastDate = 8_640_000_000_000_000;
-    assert.equal(await compile(0.5, lastDate), 0.5);
-    assert.equal(await compile(0.5, lastDate + 1), 0.5);
-    assert.equal(await compile(0.5, Number.MAX_SAFE_INTEGER), 0.5);
+
+    await manager.compile(budget, undefined, relaxed(0.5, lastDate));
+    assert.equal(used(), 0.5, 'the last time a Date holds is valid');
+    assert.match(lines.pop()!, /^error .* multiplier=0\.5 expiresAt=\+275760-09-13T00:00:00\.000Z/);
+
     // A multiplier of 1 needs no future expiry, so the range's other end counts too.
-    assert.equal(await compile(1, -lastDate - 1), 1);
-    assert.deepEqual(lines.map((line) => /expiresAt=(\S+)/.exec(line)?.[1]), [
-      '+275760-09-13T00:00:00.000Z',
-      '8640000000000001',
-      '9007199254740991',
-      '-8640000000000001',
-    ]);
+    for (const [multiplier, expiresAt] of [[0.5, lastDate + 1], [0.5, Number.MAX_SAFE_INTEGER], [1, -lastDate - 1]] as const) {
+      await manager.compile(budget, undefined, relaxed(multiplier, expiresAt));
+      assert.equal(used(), 1, `continuity stays at 1 for ${expiresAt}`);
+      assert.equal(lines.length, 1, `one line for ${expiresAt}: ${JSON.stringify(lines)}`);
+      assert.match(lines.pop()!, /^warn .* invalid or expired input; continuity remains at 1/);
+    }
+
+    // A dry select reads the same expiries as valid. The valid one before the
+    // rejected one shows that the multiplier read is the dry select's own.
+    for (const dry of [
+      (opts: ReturnType<typeof relaxed>) => manager.previewContext(budget, undefined, opts),
+      (opts: ReturnType<typeof relaxed>) => manager.compile(budget, undefined, { ...opts, dryRun: true }),
+    ]) {
+      await dry(relaxed(0.5, lastDate));
+      assert.equal(used(), 0.5);
+      await dry(relaxed(0.5, lastDate + 1));
+      assert.equal(used(), 1);
+    }
+    assert.deepEqual(lines, [], 'a dry select logs no line');
   } finally {
     manager.close();
     console.error = error;
+    console.warn = warn;
   }
 });
 
