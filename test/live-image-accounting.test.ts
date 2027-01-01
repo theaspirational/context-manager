@@ -440,7 +440,7 @@ describe('live image accounting', () => {
     protected override getHeadWindowEnd(): number { return 1; }
     protected override getRecentWindowStart(): number { return 2; }
     estimates(store: unknown): number[] { return this.postStripEstimates(store as never); }
-    /** The strip as `selectAdaptive` asks for it, or, with `asEstimated` false, as `selectHierarchical` does. */
+    /** The strip as both selections ask for it, or, with `asEstimated` false, as `renderAsNewest` does. */
     strip(entries: ContextEntry[], store: unknown, asEstimated = true): void {
       this.applyImageStripping(entries, store as never, { asEstimated });
     }
@@ -615,7 +615,7 @@ describe('live image accounting', () => {
     assert.equal(stateOf(entries, 'tail'), 'image');
   });
 
-  it("the strip counts only the images it sends where its caller prices them at full, as the hierarchical selection does", () => {
+  it("the strip counts only the images it sends where its caller doesn't price by the estimates", () => {
     const messages = [
       { id: 'head', sequence: 0, participant: 'User', content: [base64Image(), { type: 'text', text: 'head' }] as ContentBlock[] },
       { id: 'middle', sequence: 1, participant: 'User', content: [base64Image(), { type: 'text', text: 'middle' }] as ContentBlock[] },
@@ -633,7 +633,7 @@ describe('live image accounting', () => {
     assert.equal(stateOf(entries, 'tail'), 'image');
   });
 
-  it('the adaptive selection counts a folded message\'s image as its estimates do, and the hierarchical one counts only the images it sends', async () => {
+  it("both selections count a folded message's image as their estimates do", async () => {
     const compileFolded = async (adaptiveResolution: boolean): Promise<Array<{ content: ContentBlock[] }>> => {
       const membrane = { complete: async () => ({ stopReason: 'end_turn', content: [{ type: 'text', text: 'what came between' }], usage: { inputTokens: 10, outputTokens: 5 } }) };
       const strategy = new AutobiographicalStrategy({
@@ -656,14 +656,12 @@ describe('live image accounting', () => {
         cm.close();
       }
     };
-    const adaptive = await compileFolded(true);
-    assert.equal(stateOf(adaptive, 'middle '), 'missing', 'premise: the fold leaves the middle message out, image and all');
-    assert.equal(stateOf(adaptive, 'head'), 'stripped', "the folded message's image keeps its live slot, as the estimates count it");
-    assert.equal(stateOf(adaptive, 'tail'), 'image');
-    const hierarchical = await compileFolded(false);
-    assert.equal(stateOf(hierarchical, 'middle '), 'missing', 'premise: the fold leaves the middle message out, image and all');
-    assert.equal(stateOf(hierarchical, 'head'), 'image', 'only the images sent take live slots');
-    assert.equal(stateOf(hierarchical, 'tail'), 'image');
+    for (const adaptiveResolution of [true, false]) {
+      const messages = await compileFolded(adaptiveResolution);
+      assert.equal(stateOf(messages, 'middle '), 'missing', 'premise: the fold leaves the middle message out, image and all');
+      assert.equal(stateOf(messages, 'head'), 'stripped', "the folded message's image keeps its live slot, as the estimates count it");
+      assert.equal(stateOf(messages, 'tail'), 'image');
+    }
   });
 
   it("takes a stripped image's placeholder off the post-strip estimate at the store's price for its text", () => {

@@ -2218,7 +2218,9 @@ export interface AutobiographicalConfig {
 
   /** Maximum number of images kept "live" (sent as real image blocks) in the
    *  compiled context. Counted newest-first across the whole window; images
-   *  beyond this many are replaced with a text placeholder. Kept within
+   *  beyond this many are replaced with a text placeholder. An image in a
+   *  message that a summary stands for counts too, so fewer can be live in an
+   *  older message sent raw, such as the head window's. Kept within
    *  `imageCeiling`, so 0, the default, means up to that ceiling: stripping
    *  an image that was already sent edits the prompt mid-history, which
    *  rewrites the cache from there and invalidates the thinking after it, so

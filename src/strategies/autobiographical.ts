@@ -12417,15 +12417,13 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     // message the way the stripped render will. Raw pricing counted every
     // stripped image at full cost and evicted most of an image-era tail the
     // recent-window walk had correctly admitted (mythos: 601-message tail
-    // admitted, 228 survived eviction, 45k rendered of a 120k window).
+    // admitted, 228 survived eviction, 45k rendered of a 120k window). Both
+    // selections pass them; without them, a message costs its pruned form's
+    // price with its images whole.
     pse?: number[],
   ): { messages: number; tokens: number } {
     if (recentStart >= messages.length) return { messages: 0, tokens: 0 };
 
-    // Without estimates (the hierarchical selection), the pruned form's
-    // own, with its images whole: that selection's strip counts only the
-    // images it sends, or, with imageStripHysteresisRatio, applies that
-    // option's set, and it prices no image as the placeholder either way.
     const est = (i: number): number => pse?.[i] ?? store.estimateTokens(this.prunedForSend(store, messages[i]!));
     const accepted: number[] = [];
     let acceptedTokens = 0;
@@ -21388,6 +21386,12 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         : Math.floor(room * (1 + Math.max(0, this.config.overBudgetGraceRatio ?? 0))),
       false);
 
+    // What each raw message costs as it's sent, a stripped image as its
+    // placeholder (see postStripEstimates). Every raw site below prices by
+    // these, with what a cut changes added, and the strip at the end applies
+    // their verdicts.
+    const pse = this.postStripEstimates(store);
+
     let totalTokens = 0;
 
     // Phase 0: Head window — every message sent raw, each cut at the cap as
@@ -21403,7 +21407,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     let changeTokens = 0;
     for (const i of systemChangePositions(messages)) {
       const msg = messages[i];
-      changeTokens += store.estimateTokens(this.prunedForSend(store, msg)) + this.cappedExtra(store, msg, msgCap);
+      changeTokens += pse[i]! + this.cappedExtra(store, msg, msgCap);
     }
     if (changeTokens > graceLimit) {
       throw this.overBudgetError(budget, {
@@ -21428,11 +21432,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     for (const i of head) {
       const msg = messages[i];
       const { content, extra } = this.cappedForSend(store, msg, msgCap);
-      // The pruned form's price with its images whole: this selection's
-      // strip counts only the images it sends (#219), or, with
-      // imageStripHysteresisRatio, applies that option's set, and it prices
-      // no image as the placeholder either way.
-      const tokens = store.estimateTokens(this.prunedForSend(store, msg)) + extra;
+      const tokens = pse[i]! + extra;
       // The head is sent whole by definition: stopping it mid-window drops
       // messages no summary covers. Refuse honestly beyond grace.
       if (totalTokens + tokens > graceLimit) {
@@ -21852,7 +21852,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
           } else {
             const msg = item.msg;
             const { content, extra } = this.cappedForSend(store, msg, msgCap);
-            const tokens = store.estimateTokens(this.prunedForSend(store, msg)) + extra;
+            const tokens = pse[item.position]! + extra;
             if (totalTokens + tokens > graceLimit) {
               throw middleRefusal({
                 actual: totalTokens + tokens,
@@ -21949,9 +21949,9 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         // appear in their chronological place after the combined recall pair.
         const middleRawSorted = [...middleRaw].sort((a, b) => a.position - b.position);
         for (let mi = 0; mi < middleRawSorted.length; mi++) {
-          const { msg } = middleRawSorted[mi]!;
+          const { msg, position } = middleRawSorted[mi]!;
           const { content, extra } = this.cappedForSend(store, msg, msgCap);
-          const tokens = store.estimateTokens(this.prunedForSend(store, msg)) + extra;
+          const tokens = pse[position]! + extra;
           if (totalTokens + tokens > graceLimit) {
             // These messages are the UNCOMPRESSED middle — no summary covers
             // them (see the middleRaw construction above). Dropping them
@@ -21986,20 +21986,16 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     // on) are preserved and the oldest recent-window messages are dropped.
     // Tail eviction is loss (no summary covers the recent window) — give it
     // the grace window before it records drops and the invariant refuses.
-    const tailStats = this.emitRecentNewestFirst(entries, store, messages, effectiveRecentStart, msgCap, graceLimit, totalTokens);
+    const tailStats = this.emitRecentNewestFirst(entries, store, messages, effectiveRecentStart, msgCap, graceLimit, totalTokens, pse);
     this.rsRaw('tail', tailStats.tokens, tailStats.messages);
 
     this.assertFullCoverage(entries, messages, { headStart, headEnd, recentStart: effectiveRecentStart });
     this.assertMiddleCoverage();
     this.postProcessToolEntries(entries);
     this.keepStubsUnderRequestLimit(entries, budget, 'selection-items');
-    // Strip stale images (this path places no cache markers). Its emission
-    // priced every message at the store's full estimate of the form it sends,
-    // plus what a maxMessageTokens cut changes, which leaves its images at
-    // full price. So it priced no image as the placeholder, and the strip
-    // counts only the images it sends, or, with imageStripHysteresisRatio,
-    // applies the rule's verdicts (see applyImageStripping's asEstimated).
-    this.applyImageStripping(entries, store, { returned: true });
+    // Strip stale images (this path places no cache markers). The budget
+    // above is counted by postStripEstimates, so the strip counts as they do.
+    this.applyImageStripping(entries, store, { asEstimated: true, returned: true });
     this.rsEnd(this.rsFinish(entries, (id) => (headIds.has(id) ? 'head' : positionOf.get(id)! >= effectiveRecentStart ? 'tail' : 'middleRaw')));
     return entries;
   }
@@ -22990,21 +22986,19 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    *  both, stamped at two prices, could go out live at the higher price on
    *  the lower one's verdict.
    *  Each image's verdict then follows from the store alone, whichever
-   *  messages the layout folds or the repair moves. `selectAdaptive` asks: every budgeting site in it prices a
-   *  message by those estimates, with what a cut changes added. So does the
-   *  kv-unified cache check's rebuild of what it sends
+   *  messages the layout folds or the repair moves. So an image of a folded
+   *  message takes a live slot, and an older raw message's image, such as
+   *  the head window's, can lose its own to it.
+   *  `selectAdaptive` and `selectHierarchical` ask: every budgeting site in
+   *  them prices a raw message by those estimates, with what a cut changes
+   *  added. So does the kv-unified cache check's rebuild of what it sends
    *  (kvUnifiedKeepEntries). `renderAsNewest` needn't: it sends every
    *  message from its first to the newest, so no newer message goes unsent.
-   *  `selectHierarchical` doesn't: its emission prices
-   *  head, middle and tail at the store's full estimate of each message as
-   *  it's sent, with what a cut changes added. So it priced no image as the
-   *  placeholder, and counting images it doesn't send would only cost it
-   *  live ones. (Its recent window's start and imageStripReplay count each
-   *  stored message's images as it's sent, as the estimates do.) A caller that
-   *  prices by the estimates asks too. With `imageStripHysteresisRatio`,
-   *  every caller gets the verdicts: the rule's set is per stored message,
-   *  so counting what the entries send has nothing to add, and a tool result
-   *  pairing repair moved keeps its own message's count.
+   *  A caller that prices by the estimates asks too. With
+   *  `imageStripHysteresisRatio`, every caller gets the verdicts: the rule's
+   *  set is per stored message, so counting what the entries send has nothing
+   *  to add, and a tool result pairing repair moved keeps its own message's
+   *  count.
    *
    *  `returned`: select returns this render, so where it replaces an image
    *  the strip notes which ceiling-set limits were over, for select to
@@ -23254,7 +23248,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
 
   /**
    * Post-strip token estimate per message index (2026-07-12 tail-starvation
-   * fix). Mirrors `applyImageStripping` as `selectAdaptive` asks for it
+   * fix). Mirrors `applyImageStripping` as both selections ask for it
    * (`asEstimated`), with the same limits from resolvedImageLimits(), the
    * count and bytes within their image ceilings: an image beyond the `maxLiveImages`
    * newest (counted newest-first) or deeper than `imageStripDepthTokens` of
@@ -24928,7 +24922,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    * back). `msg` itself when
    * neither touches it. A compile
    * prices and emits every raw message from this form: postStripEstimates,
-   * cappedForSend, the hierarchical selection's raw prices. A raw replay form an edit changes is released
+   * cappedForSend. A raw replay form an edit changes is released
    * (see raw-forms.ts). The store's own message is never written: chunking
    * and compression read it. Each message's form is kept with the
    * replacements and input cap it was made for, so a later decision that
@@ -25598,11 +25592,10 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    * that pruned form (`cappedPriceExtra`). Pruning comes first, so the cap
    * never cuts a result that's replaced anyway. Each site that prices a raw
    * message as part of what a compile sends adds `extra` to the pruned
-   * form's price (postStripEstimates in the adaptive selection, the pruned
-   * form's estimate in the hierarchical one), so the message is priced as it
-   * renders: the plan's chunks, the head and tail reservations, the
-   * refusal's floor, the emission checks, the recent window's eviction walk
-   * and the render stats.
+   * form's price after the image strips (postStripEstimates), so the message
+   * is priced as it renders: the plan's chunks, the head and tail
+   * reservations, the refusal's floor, the emission checks, the recent
+   * window's eviction walk and the render stats.
    * A site that emits the message sends `content`. None of the windows' sizes
    * is measured after the cap. The head window's size and the image strip's
    * depth are measured over the stored messages (getHeadWindowEnd,
@@ -25763,12 +25756,9 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    * it, and no id the view holds comes back as null. Two kinds of message
    * differ.
    * - A message a summary covers comes back raw, while the compile sends its
-   *   summary where its plan folds it. Under the hierarchical select without
-   *   `imageStripHysteresisRatio`, its images, rendered raw, also count
-   *   toward the image limits of the messages older than it, where the
-   *   compile, sending its summary, doesn't count them. The adaptive select,
-   *   and every path under `imageStripHysteresisRatio`, count every stored
-   *   message's images, folded or not, as the render does.
+   *   summary where its plan folds it. Its images count toward the image
+   *   limits of the messages older than it either way, since both selects
+   *   count every stored message's images, folded or not.
    * - A body whose shards the compile doesn't send together. A body whose
    *   shards sit across the middle and a window, or across a reset head
    *   window's end with the history from before the reset between them,
