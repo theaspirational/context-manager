@@ -148,7 +148,7 @@ describe('ContextManager.derive', () => {
     for (const id of ['messages', 'context', 'default/window', 'mint-preimage-envelopes', 'default/autobio:summaries', 'default/autobio:resolutions', 'default/autobio:merge-quarantine']) {
       assert.ok(derivation.inherited.stateIds.includes(id), `inherits ${id}`);
     }
-    for (const id of ['default/autobio:mergeQueue', 'default/autobio:compression-refusal-quarantine-events']) {
+    for (const id of ['default/autobio:mergeQueue', 'default/autobio:compression-refusal-quarantine-events', 'default/autobio:compression-quarantine-alarm']) {
       assert.equal(derivation.inherited.stateIds.includes(id), false, `does not inherit ${id}`);
     }
     assert.equal(parent.getDerivation(), null);

@@ -242,8 +242,24 @@ Generic empty, legacy clears, other-instance clears and absent/unknown reasons
 are always neutral: zero means no held records, not debt paid. The native
 sweep also removes orphan holds, so even sweep-driven empty is not a coverage
 receipt. Existing count/keys/spans callbacks remain compatible. Release does not drive a background tick
-or call the alarm handler. Episode state is not persisted; reopen-before-first-
-alarm and the native paid-off sweep's other limitations are unchanged.
+or call the alarm handler. The native paid-off sweep's other limitations are
+unchanged.
+
+The open episode is also kept in the store, by branch and namespace, in
+`<namespace>/autobio:compression-quarantine-alarm`: `{ branch }` while it is
+open, `null` once it ends. An instance that loads the branch takes it up, so an
+alarm raised before a restart still ends with one empty callback, even when the
+quarantine was cleared before the new instance's first check. Details:
+
+- The waiver request isn't kept. An episode ends with the neutral
+  `quarantine-empty` when an earlier instance took the waiver, or when this one
+  has since loaded another branch that has an open episode.
+- If the end can't be stored, the branch's next load makes the empty callback
+  come again.
+- A fork copies the value, which names the parent's branch, so the fork reads
+  no open episode of its own from it. `derive` leaves it behind.
+- An audit-only open neither takes up an episode nor writes one.
+- A store from before this state holds no episode.
 
 ## Boundaries and related work
 

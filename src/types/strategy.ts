@@ -1914,6 +1914,8 @@ export interface AutobiographicalConfig {
    * can exhaust the context budget while raw; stale holds can remain after
    * best-effort cleanup failures, so the alarm is not proof of debt. It repeats until the
    * quarantine empties, checked only when tick runs (no independent timer).
+   * While no alarm is up, tick checks the quarantine once per interval, and
+   * at once after a load, a failed read or a new quarantine of its own.
    * Unreadable status suppresses the normal notification. Default 15 min;
    * 0 disables (tests only).
    */

@@ -626,6 +626,11 @@ Different keys cannot overwrite one another, and a stale
 tombstone cannot erase a newer exhaustion. The branch-scoped projection is
 replayed on every strategy initialization.
 
+`<namespace>/autobio:compression-quarantine-alarm`
+
+holds the repeating alarm's open episode, so that the next instance can end it
+(see [keyed compression quarantine](keyed-compression-quarantine.md)).
+
 Alert delivery is at-least-once and keyed, not exactly-once: `alert_pending` is
 durable before the structured external attempt and `alert_sent` follows it. A
 crash between those events can replay the same alert key after restart, which a

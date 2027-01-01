@@ -7,7 +7,9 @@
  * chunk back, so the projection leaves it out and names it, and a compression
  * or a clear no longer throws on it; a ledger or legacy snapshot that holds no
  * list is read as holding nothing, a checkpoint that holds none replaces what
- * came before it with nothing, and each is named.
+ * came before it with nothing, and each is named. The open episode is kept in
+ * the store, so an instance that opens it later ends it; with none open, the
+ * quarantine is read once an interval.
  */
 import { after, afterEach, before, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
@@ -509,6 +511,234 @@ describe('the compression-quarantine all-clear is said only when the quarantine 
     assert.deepEqual(counts(paid.handled), [0]);
     other.close();
     fx.manager.close();
+  });
+
+  /** The same store in a new strategy instance, as after a restart. */
+  async function reopen(name: string, config: Record<string, unknown> = {}) {
+    const strategy = new ProbeStrategy({ ...CONFIG, ...config } as never);
+    const manager = await ContextManager.open({ path: join(dir, name), strategy, membrane: refusing });
+    return { strategy, manager };
+  }
+  const EPISODE = 'default/autobio:compression-quarantine-alarm';
+  /** Two alarm checks an interval apart. */
+  const twoChecks = (strategy: ProbeStrategy) => heard(strategy, async () => {
+    await strategy.alarm();
+    later(INTERVAL);
+    await strategy.alarm();
+  });
+
+  it('ends an episode open at a reopen with one all-clear when its record is cleared before the new instance\'s first check', async () => {
+    const fx = await refused('reopened');
+    await sounding(fx.strategy);
+    fx.manager.close();
+
+    const next = await reopen('reopened');
+    await next.strategy.clearCompressionRefusalQuarantine();
+    const said = await twoChecks(next.strategy);
+    assert.deepEqual(said.lines, [ALL_CLEAR]);
+    assert.deepEqual(said.handled.map((status) => [status.count, status.clearReason]), [[0, 'quarantine-empty']]);
+    next.manager.close();
+
+    // The end is kept too: a later instance has nothing to end.
+    const last = await reopen('reopened');
+    const after = await twoChecks(last.strategy);
+    assert.deepEqual([after.lines, after.handled], [[], []]);
+    last.manager.close();
+  });
+
+  it('sounds a standing episode at the new instance\'s first check, and not again within its interval', async () => {
+    const fx = await refused('standing');
+    await sounding(fx.strategy);
+    fx.manager.close();
+    const next = await reopen('standing');
+    const first = await heard(next.strategy, async () => {
+      await next.strategy.alarm();
+      await next.strategy.alarm();
+    });
+    assert.deepEqual(counts(first.handled), [1]);
+    next.manager.close();
+  });
+
+  it('reads no episode from a store that holds none, or a value it can\'t use', async () => {
+    const fx = await refused('no-episode');
+    fx.manager.close();
+    for (const stored of [undefined, null, 'open', [], { branch: 7 }]) {
+      const next = await reopen('no-episode');
+      if (stored !== undefined) next.manager.getStore().setStateJson(EPISODE, stored);
+      next.manager.close();
+      const reader = await reopen('no-episode');
+      await reader.strategy.clearCompressionRefusalQuarantine();
+      const said = await twoChecks(reader.strategy);
+      assert.deepEqual([said.lines, said.handled], [[], []], `stored ${JSON.stringify(stored)}`);
+      reader.manager.close();
+    }
+  });
+
+  it('leaves the episode to the resident in an audit-only open, which writes none of its own', async () => {
+    const fx = await refused('audit');
+    const unsounded = await reopenAudit('audit', fx.manager);
+    assert.deepEqual(counts((await heard(unsounded.strategy, () => unsounded.strategy.alarm())).handled), [1], 'setup: it sounds');
+    assert.equal(unsounded.manager.getStore().getStateJson(EPISODE), null, 'and stores no episode');
+    unsounded.manager.close();
+
+    const resident = await reopen('audit');
+    await sounding(resident.strategy);
+    const audit = await reopenAudit('audit', resident.manager);
+    await audit.strategy.clearCompressionRefusalQuarantine();
+    const said = await twoChecks(audit.strategy);
+    assert.deepEqual([said.lines, said.handled], [[], []]);
+    audit.manager.close();
+
+    const back = await reopen('audit');
+    assert.deepEqual(counts((await twoChecks(back.strategy)).handled), [0], 'the resident still hears its all-clear');
+    back.manager.close();
+  });
+  async function reopenAudit(name: string, open: ContextManager) {
+    open.close();
+    return reopen(name, { auditOnly: true });
+  }
+
+  it('keeps each branch\'s episode on that branch: a fork doesn\'t end its parent\'s', async () => {
+    const fx = await refused('branches');
+    const home = fx.manager.currentBranch().name;
+    await sounding(fx.strategy);
+    const fork = await fx.manager.fork('forked');
+    fx.manager.close();
+
+    // On the fork no alarm has sounded, so clearing what it inherited ends nothing.
+    const next = await reopen('branches');
+    if (next.manager.currentBranch().name !== fork) await next.manager.switchBranch(fork);
+    await next.strategy.clearCompressionRefusalQuarantine();
+    const forked = await heard(next.strategy, () => next.strategy.alarm());
+    assert.ok(!forked.lines.some(allClear), forked.lines.join('\n'));
+    assert.deepEqual(forked.handled, []);
+    next.manager.close();
+
+    const other = await reopen('branches');
+    if (other.manager.currentBranch().name !== home) await other.manager.switchBranch(home);
+    await other.strategy.clearCompressionRefusalQuarantine();
+    const paid = await heard(other.strategy, () => other.strategy.alarm());
+    assert.deepEqual([paid.lines, counts(paid.handled)], [[ALL_CLEAR], [0]], "the parent's own episode ends on its branch");
+    other.manager.close();
+  });
+
+  it('stores the start and the end before the handler hears them, so a handler that switches branches hears one all-clear', async () => {
+    const fx = await refused('handler');
+    const home = fx.manager.currentBranch().name;
+    const other = fx.manager.branchAt(fx.manager.getAllMessages()[0]!.id, 'handler-other');
+    const heardWith: unknown[] = [];
+    let moving: Promise<unknown> = Promise.resolve();
+    fx.strategy.setQuarantineAlarmHandler((status) => {
+      heardWith.push([status.count, fx.store.getStateJson(EPISODE)]);
+      if (status.count === 0) moving = fx.manager.switchBranch(other);
+    });
+    await fx.strategy.alarm();
+    await fx.strategy.clearCompressionRefusalQuarantine();
+    await fx.strategy.alarm();
+    await moving;
+    assert.equal(fx.manager.currentBranch().name, other, 'setup: the handler moved the branch');
+    await fx.manager.switchBranch(home);
+    await fx.strategy.alarm();
+    assert.deepEqual(heardWith, [[1, { branch: home }], [0, null]]);
+    fx.manager.close();
+  });
+
+  it('keeps what an instance knows of its own open episode when it loads the branch again', async () => {
+    const fx = await refused('waived');
+    await sounding(fx.strategy);
+    const inspection = fx.strategy.inspectCompressionRefusalQuarantine();
+    assert.ok(inspection.status === 'ok');
+    const [record] = inspection.records;
+    const released = await fx.strategy.releaseCompressionRefusalQuarantine({
+      key: record!.key, expectedGeneration: record!.generation!, expectedBinding: inspection.binding,
+    });
+    assert.equal(released.status, 'released');
+    await fx.manager.setStrategy(fx.strategy);
+    const said = await heard(fx.strategy, () => fx.strategy.alarm());
+    assert.deepEqual(said.handled.map((status) => status.clearReason), ['operator-waiver-requested']);
+    fx.manager.close();
+  });
+
+  it('opens, and says so, when the stored episode can\'t be read', async () => {
+    const fx = await refused('unreadable-episode');
+    const get = fx.store.getStateJson.bind(fx.store);
+    fx.store.getStateJson = (id: string) => {
+      if (id === EPISODE) throw new Error('read failed (test)');
+      return get(id);
+    };
+    const next = new ProbeStrategy(CONFIG as never);
+    const loaded = await heard(next, () => fx.manager.setStrategy(next));
+    assert.ok(loaded.lines.some((line) => line.includes("the stored alarm episode couldn't be read")), loaded.lines.join('\n'));
+    assert.deepEqual(counts((await heard(next, () => next.alarm())).handled), [1], 'and the alarm sounds on what stands');
+    fx.manager.close();
+  });
+
+  it('takes up a branch\'s open episode without sounding it again before its interval', async () => {
+    const fx = await refused('hops');
+    const home = fx.manager.currentBranch().name;
+    await sounding(fx.strategy);
+    const fork = await fx.manager.fork('hop');
+    later(INTERVAL);
+    await sounding(fx.strategy);
+    const hopping = await heard(fx.strategy, async () => {
+      for (const branch of [home, fork, home]) {
+        await fx.manager.switchBranch(branch);
+        await fx.strategy.alarm();
+      }
+    });
+    assert.deepEqual([hopping.lines, hopping.handled], [[], []]);
+    fx.manager.close();
+  });
+
+  it('sounds on, and says so, when the store can\'t keep the episode', async () => {
+    const fx = await refused('unwritable');
+    const set = fx.store.setStateJson.bind(fx.store);
+    fx.store.setStateJson = (id: string, value: unknown) => {
+      if (id === EPISODE) throw new Error('write failed (test)');
+      return set(id, value);
+    };
+    const opened = await heard(fx.strategy, () => fx.strategy.alarm());
+    assert.deepEqual(counts(opened.handled), [1]);
+    assert.ok(opened.lines.some((line) => line.includes("the alarm episode's start couldn't be stored")), opened.lines.join('\n'));
+    fx.store.setStateJson = set;
+    later(INTERVAL);
+    await sounding(fx.strategy);
+    assert.deepEqual(fx.store.getStateJson(EPISODE), { branch: fx.manager.currentBranch().name }, 'the next repeat stores it');
+    fx.manager.close();
+  });
+
+  it('with no episode open, checks the quarantine once an interval, and at once after a load, a failed read or a new record', async () => {
+    const strategy = new ProbeStrategy(CONFIG as never);
+    const manager = await ContextManager.open({ path: join(dir, 'idle'), strategy, membrane: refusing });
+    for (let i = 0; i < 16; i++) manager.addMessage(i % 2 ? 'Claude' : 'User', [{ type: 'text', text: `raw-${i} ${'substantive '.repeat(12)}` }]);
+    await manager.compile();
+    const internals = strategy as unknown as { readCompressionQuarantineStatus(now?: number): unknown };
+    const read = internals.readCompressionQuarantineStatus.bind(strategy);
+    let checks = 0;
+    internals.readCompressionQuarantineStatus = (now) => { checks += 1; return read(now); };
+    const checksOf = async (times: number) => {
+      checks = 0;
+      for (let i = 0; i < times; i++) await strategy.alarm();
+      return checks;
+    };
+    assert.equal(await checksOf(3), 1, 'once within the interval');
+    later(INTERVAL);
+    assert.equal(await checksOf(3), 1, 'and once an interval on');
+    await manager.setStrategy(strategy);
+    assert.equal(await checksOf(3), 1, 'a new load is checked at once');
+    later(INTERVAL);
+    let failed = false;
+    internals.readCompressionQuarantineStatus = (now) => {
+      checks += 1;
+      if (failed) return read(now);
+      failed = true;
+      return { status: { count: 0, keys: [], spans: [], unreadable: true }, error: new Error('ledger unreadable (test)') };
+    };
+    await heard(strategy, async () => { assert.equal(await checksOf(3), 2, 'a failed read is tried again at once'); });
+
+    await strategy.run(strategy.closedChunks()[0]!, context(manager));
+    await sounding(strategy);
+    manager.close();
   });
 
   it('reports empty once through the handler without claiming a legacy clear paid debt', async () => {

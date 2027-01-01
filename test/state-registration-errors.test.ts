@@ -23,6 +23,7 @@ const stateIds = [
   'autobio:pins',
   'autobio:calibration',
   'autobio:compression-refusal-quarantine-events',
+  'autobio:compression-quarantine-alarm',
   'autobio:compression-family-progress',
   'autobio:resolutions',
   'autobio:locks',

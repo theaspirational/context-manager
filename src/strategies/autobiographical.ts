@@ -2748,6 +2748,10 @@ export class AutobiographicalStrategy implements ResettableStrategy {
   protected get compressionRefusalQuarantineLedgerStateId(): string {
     return `${this.ns}/autobio:compression-refusal-quarantine-events`;
   }
+  /** The open alarm episode (recordAlarmEpisode): `{ branch }`, or null with none open. */
+  protected get compressionQuarantineAlarmStateId(): string {
+    return `${this.ns}/autobio:compression-quarantine-alarm`;
+  }
   protected get compressionFamilyProgressStateId(): string {
     return `${this.ns}/autobio:compression-family-progress`;
   }
@@ -3391,7 +3395,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    * rebuilds from the inherited summaries, and — unless `refusals` is
    * asked for — the compression-refusal ledger, which records this
    * instance's own refusals and alerts, and the request families' ladder
-   * progress, which a family's exhaustion turns into a ledger entry. Ids
+   * progress, which a family's exhaustion turns into a ledger entry. The
+   * open alarm episode never comes along: it's the parent's to end. Ids
    * the configuration never registered are ignored by the store.
    */
   derivationManifest(namespace: string, options: DerivationManifestOptions = {}): DerivationManifest {
@@ -3646,6 +3651,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     this.dryFloorFailures.clear();
     this.namedUnlistedQuarantineState.clear();
     this.quarantineHygieneSkipLogged = false;
+    this.quarantineCheckedAt = 0;
     this.compressionDebtFailureLogged = null;
 
     // Bind to the chronicle store + namespace for persistent strategy state.
@@ -3732,6 +3738,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         this.checkMergeThreshold();
       }
       if (abortIfStale()) return;
+      this.resumeAlarmEpisode(sourceBranch.name);
 
       // Commit only after every load/migration/rebuild/queue step completed for
       // the exact store branch generation observed at entry.
@@ -4043,6 +4050,10 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       strategy: 'append_log',
       deltaSnapshotEvery: 50,
       fullSnapshotEvery: 10,
+    });
+    registerState({
+      id: this.compressionQuarantineAlarmStateId,
+      strategy: 'snapshot',
     });
     registerState({
       id: this.compressionFamilyProgressStateId,
@@ -6083,8 +6094,18 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     }
   }
 
+  /** When the open episode's alarm last sounded; 0 once it ends. */
   private quarantineAlarmLastAt = 0;
-  /** True while an alarm episode is open (alarmed and not yet all-cleared). */
+  /**
+   * When the alarm last checked the quarantine, so that with no episode open
+   * it checks once an interval. A failed read isn't a check. 0, due at once,
+   * on a new load and when this instance quarantines a chunk.
+   */
+  private quarantineCheckedAt = 0;
+  /**
+   * True while an alarm episode is open (alarmed and not yet all-cleared).
+   * The store keeps it too (recordAlarmEpisode), for the next instance to end.
+   */
   private quarantineAlarmActive = false;
   private quarantineAlarmOperatorWaived = false;
   /**
@@ -6119,6 +6140,9 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    * same-kind cooldown cannot swallow it. The alarm speaks of the quarantine
    * the strategy is reading: an episode follows the namespace and branch its
    * alarm last sounded on, and only that quarantine reading empty ends it.
+   * The store keeps the open episode on its branch, so after a restart the
+   * next instance that loads the branch ends it, even where its quarantine
+   * was cleared before that instance's first check.
    * Not called while the status can't be read (`unreadable`), or while the
    * strategy reads another branch or namespace whose quarantine is empty,
    * since neither says the episode's quarantine is; the stderr line says
@@ -6262,6 +6286,53 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     }
   }
 
+  /** Whether the store holds an open alarm episode of `branch`. A fork copies its parent's, which names the parent. */
+  private storedAlarmEpisodeOf(branch: string): boolean {
+    const stored = this.store?.getStateJson(this.compressionQuarantineAlarmStateId) as { branch?: unknown } | null | undefined;
+    return stored?.branch === branch;
+  }
+
+  /**
+   * Take up the episode an earlier instance left open on the branch being
+   * loaded, so that it ends with its all-clear here. The alarm's clock stays
+   * as it is: due at once in a new instance, and still running in one that
+   * comes from another branch whose episode is open. An audit-only open
+   * doesn't record an episode's end, so it leaves the episode to the
+   * resident. A failed read is logged, and doesn't stop the load.
+   */
+  private resumeAlarmEpisode(branch: string): void {
+    if (this.config.auditOnly) return;
+    try {
+      if (!this.storedAlarmEpisodeOf(branch)) return;
+    } catch (error) {
+      this.diag.warn("[compression-quarantine] the stored alarm episode couldn't be read, so none is taken up:", error);
+      return;
+    }
+    const held = this.quarantineAlarmScope;
+    if (this.quarantineAlarmActive && held?.ns === this.ns && held.branch === branch) return;
+    this.quarantineAlarmActive = true;
+    this.quarantineAlarmOperatorWaived = false;
+    this.quarantineAlarmScope = { ns: this.ns, branch };
+  }
+
+  /**
+   * Keep in the store whether the loaded branch's alarm episode is open.
+   * Written before the handler is called, which may move the store to another
+   * branch. A failed write is logged and the alarm goes on: a start is tried
+   * again at the alarm's next repeat, and an end that wasn't stored is said
+   * again at the branch's next load.
+   */
+  private recordAlarmEpisode(open: boolean): void {
+    if (this.config.auditOnly || !this.store) return;
+    try {
+      const branch = this.store.currentBranch().name;
+      if (this.storedAlarmEpisodeOf(branch) === open) return;
+      this.store.setStateJson(this.compressionQuarantineAlarmStateId, open ? { branch } : null);
+    } catch (error) {
+      this.diag.warn(`[compression-quarantine] the alarm episode's ${open ? 'start' : 'end'} couldn't be stored:`, error);
+    }
+  }
+
   /**
    * Repeating klaxon (2026-07-16, operator requirement): quarantined chunks
    * are a guaranteed eventual outage (raw spans accumulate until the picker
@@ -6275,9 +6346,10 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     const now = Date.now();
     // Idle path: nothing alarmed and not yet due for a check. (Entry into
     // quarantine still gets its immediate one-shot alert from
-    // emitCompressionQuarantineAlert; the klaxon picks it up within one
-    // interval and then sustains it.)
-    if (!this.quarantineAlarmActive && now - this.quarantineAlarmLastAt < interval) return;
+    // emitCompressionQuarantineAlert; the klaxon picks it up at the next
+    // tick, or within one interval where another instance recorded it, and
+    // then sustains it.)
+    if (!this.quarantineAlarmActive && now - this.quarantineCheckedAt < interval) return;
     // Best-effort stale-hold sweep before reading status; not proof of debt.
     const sweptIdentity = this.loadedBranchIdentity;
     await this.sweepPaidOffQuarantineRecords();
@@ -6296,6 +6368,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       );
       return;
     }
+    this.quarantineCheckedAt = now;
     const scope = { ns: this.ns, branch: this.store?.currentBranch().name ?? '' };
     if (status.count === 0) {
       // All-clear must travel the SAME channel the alarm did — after an
@@ -6326,6 +6399,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
             ? '[compression-quarantine] quarantine empty after operator waiver request; coverage and debt payment not established; alarm stands down'
             : '[compression-quarantine] quarantine empty; coverage and debt payment not established; alarm stands down',
         );
+        this.recordAlarmEpisode(false);
         try {
           this.onQuarantineAlarm?.({ ...status, clearReason: this.quarantineAlarmOperatorWaived ? 'operator-waiver-requested' : 'quarantine-empty' });
         } catch (error) {
@@ -6341,6 +6415,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     this.quarantineAlarmActive = true;
     this.quarantineAlarmLastAt = now;
     this.quarantineAlarmScope = scope;
+    this.recordAlarmEpisode(true);
     // Two clocks, each labelled: how long since the span's chunk closed (how
     // long it has stayed raw), and when its earliest record was made (how
     // long it has been refused).
@@ -6665,6 +6740,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         kind: 'exhausted', key: record.key, record, outcomes, created: Date.now(),
       }, source);
       exhaustion = 'written';
+      // The alarm takes up a new record at the next tick, not an interval on.
+      this.quarantineCheckedAt = 0;
       if (!this.isCompressionBranchCurrent(source)) return;
       this.appendCompressionQuarantineEvent({
         kind: 'alert_pending',
