@@ -3,7 +3,7 @@
  * sends such a mark on an earlier message, and its receipt says so in
  * `movedTo`. kv-unified's cache reference must then not count as cached what
  * comes after the message that carried the mark. Each case compiles a store,
- * accepts it with the receipt membrane gives on GPT-5.6 and later
+ * accepts it with a model of the receipt for GPT-5.6 and later
  * (_harness/responses-receipt.ts), and compares the tokens each marker counts
  * with the end of the message that carried it.
  */

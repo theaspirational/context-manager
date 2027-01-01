@@ -5,7 +5,7 @@ import type { ObservedCacheWireReceipt } from '../../src/adaptive/kv-unified-rec
 type Message = { participant: string; content: ContentBlock[]; cacheBreakpoint?: boolean };
 type Item = Record<string, unknown>;
 
-/** JSON with its keys sorted, as membrane measures and hashes a request. */
+/** JSON with its keys sorted, the form membrane measures a request in. */
 function stable(value: unknown): string {
   if (Array.isArray(value)) return `[${value.map(stable).join(',')}]`;
   if (value && typeof value === 'object') {
@@ -15,9 +15,11 @@ function stable(value: unknown): string {
 }
 
 /**
- * The wire receipt membrane gives for these messages on OpenAI Responses from
- * GPT-5.6 on, once it names where the marks went (antra-tess/membrane#315;
- * the releases this package installs don't). A text, tool call or tool result
+ * A model of the wire receipt for these messages on OpenAI Responses from
+ * GPT-5.6 on, once membrane names where the marks went (antra-tess/membrane#315;
+ * the releases this package installs don't). It doesn't call membrane: the
+ * offsets follow its measure, and the hashes are stand-ins, which kv-unified
+ * doesn't compare with anything. A text, tool call or tool result
  * is an input item, a message's mark is on its last one, and one on an
  * assistant item or a tool call goes to the last earlier item that isn't
  * either. A mark with no such item isn't sent, so the receipt leaves it out.

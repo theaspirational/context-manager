@@ -249,7 +249,9 @@ export class CacheStore {
     return { cachedTokens, cachedUnits: bestLen, ageSteps: bestStep < 0 ? -1 : this.step - bestStep };
   }
 
-  /** Record the marked prefixes of `layout` as cache entries at the current step. */
+  /** Record the marked prefixes of `layout` as cache entries at the current step.
+   *  For markers that stay where they were placed, as in a replay:
+   *  `cachedUnitIndex` isn't read, so a moved one would count in full. */
   write(layout: RenderLayout, markers: readonly CacheMarker[]): void {
     const H = prefixHashes(layout);
     for (const m of markers) {
