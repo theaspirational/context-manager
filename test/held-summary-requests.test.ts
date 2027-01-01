@@ -1236,6 +1236,60 @@ describe('a group refused alone is tried again', () => {
     await fx.close();
   });
 
+  for (const release of ['released', 'expired'] as const) {
+    it(`a try due under a compression hold is made once the hold is ${release}, with no merge landing first`, async () => {
+      const { fx, refused: [group] } = await storm(`hold-${release}`, 1);
+      let now = 0;
+      (fx.manager as unknown as { now(): number }).now = () => now;
+      fx.state.refuse = () => false;
+      const before = merges(fx);
+      fx.manager.holdCompression([group![0]!.sourceRange.first], { timeoutMs: 1000 });
+      fx.strategy.set({ compressionModel: 'another-model' });
+      await fx.ticks(3);
+      assert.deepEqual([merges(fx) - before, retries(fx)], [0, []], 'premise: the hold keeps the try back');
+      if (release === 'released') fx.manager.releaseCompression([group![0]!.sourceRange.first]);
+      else now = 2000;
+      await quietly(() => fx.manager.tick());
+      assert.deepEqual([merges(fx) - before, fx.strategy.records()], [1, []]);
+      await fx.close();
+    });
+  }
+
+  it('a try that a landing under a compression hold brought is made once the hold is released, for the model it landed on', async () => {
+    for (const model of ['same-model', 'another-model']) {
+      const fx = await Fixture.grown(`hold-landing-${model}`, {}, Autobiographical, 40);
+      const l1s = fx.inOrder(1);
+      const held = l1s.slice(4, 6);
+      fx.state.refuse = REFUSE_MERGES;
+      fx.strategy.queueMerge(2, idsOf(held));
+      await fx.ticks(2);
+      assert.deepEqual(fx.strategy.records().map((r) => r.sourceIds), [idsOf(held)], 'premise: one group is marked');
+      fx.state.refuse = () => false;
+      fx.manager.holdCompression([held[0]!.sourceRange.first]);
+      fx.strategy.queueMerge(2, idsOf(l1s.slice(2, 4)));
+      await fx.ticks(3);
+      assert.deepEqual([fx.inOrder(2).length, retries(fx)], [1, []], 'premise: a merge landed, and the hold keeps the try back');
+      fx.strategy.set({ compressionModel: model });
+      const before = merges(fx);
+      await quietly(() => fx.manager.releaseCompression([held[0]!.sourceRange.first]));
+      assert.deepEqual(retries(fx), model === 'same-model' ? [idsOf(held)] : []);
+      await fx.ticks(1);
+      assert.deepEqual([merges(fx) - before, fx.strategy.records()], [1, []]);
+      await fx.close();
+    }
+  });
+
+  it('choosing among many groups under a compression hold looks for where it starts once', async () => {
+    const { fx, refused } = await storm('hold-many', 5);
+    fx.manager.holdCompression([refused[0]![0]!.sourceRange.first]);
+    fx.strategy.set({ compressionModel: 'another-model' });
+    const strategy = fx.strategy as unknown as { holdBoundaryScans: number; queueRefusedRetry(ctx: unknown, landed: boolean): void };
+    strategy.holdBoundaryScans = 0;
+    strategy.queueRefusedRetry(fx.ctx, false);
+    assert.deepEqual([retries(fx), strategy.holdBoundaryScans], [[], 1]);
+    await fx.close();
+  });
+
   it('a try that meets an overload waits its turn again, with its group still left out', async () => {
     const { fx, refused, land } = await storm('overload', 1);
     fx.state.refuse = () => false;
@@ -1366,6 +1420,128 @@ describe('a group refused alone is tried again', () => {
       await fx.close();
     }
   });
+
+  // Two managers send the merge that waits at once; `fx` has its answer first, the other after that.
+  const sentByTwo = async (fx: Fixture, config: Record<string, unknown>, answers: readonly [() => unknown, () => unknown], between = async (): Promise<void> => {}): Promise<Fixture> => {
+    const sibling = await Fixture.beside(fx, config);
+    assert.deepEqual(sibling.strategy.queue.map((m) => m.sourceIds), fx.strategy.queue.map((m) => m.sourceIds), 'premise: both have the merge');
+    await quietly(async () => {
+      const settle = [fx, sibling].map((one) => {
+        let done!: (value: unknown) => void;
+        const response = new Promise((resolve) => { done = resolve; });
+        one.state.respond = (request) => request.kind === 'merge' ? response.then((value) => { if (value instanceof Error) throw value; return value; }) : undefined;
+        return { done, tick: one.strategy.tick(one.ctx), before: merges(one) };
+      });
+      while (merges(sibling) === 0) await new Promise((resolve) => setImmediate(resolve));
+      for (const [i, { done, tick }] of settle.entries()) {
+        done(answers[i]!());
+        await tick;
+        if (i === 0) await between();
+      }
+    });
+    for (const one of [fx, sibling]) one.state.respond = () => undefined;
+    return sibling;
+  };
+  const SAFETY = (): Error => failure({ type: 'safety', httpStatus: 400, retryable: false });
+  for (const [what, answers, tries] of [
+    ['two refusals count once', [() => answer('refusal'), () => answer('refusal')], 1],
+    ['two safety errors count once', [SAFETY, SAFETY], 1],
+    ["a policy block after a refusal uses up the model's tries", [() => answer('refusal'), POLICY_BLOCK], 3],
+    ["a refusal after a policy block leaves the model's tries used up", [POLICY_BLOCK, () => answer('refusal')], 3],
+    ['a refusal after an answer cut off counts once', [() => answer('max_tokens', [{ type: 'text', text: 'half a' }]), () => answer('refusal')], 1],
+  ] as const) {
+    it(`one try that two managers on a store sent at once: ${what}`, async () => {
+      const { fx, land } = await storm(`at-once-${what.replace(/\W+/g, '-')}`, 1);
+      fx.strategy.set({ mergeAttemptLimit: 1 });
+      fx.state.refuse = () => false;
+      await land();
+      const sibling = await sentByTwo(fx, { mergeAttemptLimit: 1 }, answers);
+      for (const one of [fx, sibling]) {
+        one.strategy.getMergeQuarantineStatus();
+        assert.deepEqual(asksOf(one).map((ask) => [ask.model, ask.tries]), [['same-model', tries]]);
+        assert.deepEqual(retries(one), []);
+      }
+      await sibling.manager.close();
+      await fx.close();
+    });
+  }
+
+  it('a first attempt for the group alone that two managers sent at once: a policy block after a refusal leaves the model no try', async () => {
+    const fx = await Fixture.grown('at-once-first', {}, Autobiographical, 40);
+    fx.strategy.queueMerge(2, idsOf(fx.inOrder(1).slice(0, 2)));
+    fx.state.refuse = REFUSE_MERGES;
+    await fx.ticks(1);
+    fx.state.refuse = () => false;
+    const sibling = await sentByTwo(fx, {}, [() => answer('refusal'), POLICY_BLOCK]);
+    fx.manager.setSystemPrompt('another prompt');
+    await fx.ticks(2);
+    assert.deepEqual([asksOf(fx).map((ask) => [ask.model, ask.tries]), merges(fx)], [[['same-model', 3]], 2]);
+    await sibling.manager.close();
+    await fx.close();
+  });
+
+  for (const [what, late, tries] of [['a refusal', () => answer('refusal'), 1], ['a policy block', POLICY_BLOCK, 3]] as const) {
+    it(`${what} that comes once the group waits for a try on another model counts for the try it answers, and leaves the other queued`, async () => {
+      const { fx, refused: [group], land } = await storm(`late-${what.replace(/\W+/g, '-')}`, 1);
+      fx.state.refuse = () => false;
+      await land();
+      const sibling = await sentByTwo(fx, {}, [() => answer('refusal'), late], async () => {
+        fx.strategy.set({ compressionModel: 'model-b' });
+        (fx.strategy as unknown as { queueRefusedRetry(ctx: unknown, landed: boolean): void }).queueRefusedRetry(fx.ctx, false);
+        assert.deepEqual(retries(fx), [idsOf(group!)], 'premise: the next try waits');
+      });
+      fx.strategy.getMergeQuarantineStatus();
+      (fx.strategy as unknown as { reconcileMergeQueue(): void }).reconcileMergeQueue();
+      assert.deepEqual([asksOf(fx).map((ask) => [ask.model, ask.tries]), retries(fx)], [[['same-model', tries]], [idsOf(group!)]]);
+      await fx.ticks(1);
+      assert.deepEqual([fx.sent.at(-1)!.model, fx.strategy.records()], ['model-b', []]);
+      await sibling.manager.close();
+      await fx.close();
+    });
+  }
+
+  for (const [what, late, tries] of [
+    ['a refusal', () => answer('refusal'), 0], ['an answer cut off', () => answer('max_tokens', [{ type: 'text', text: 'half a' }]), 0], ['a policy block', POLICY_BLOCK, 3],
+  ] as const) {
+    it(`${what} to the group's first request alone, come once its first try waits, leaves that try queued`, async () => {
+      const fx = await Fixture.grown(`late-first-${what.replace(/\W+/g, '-')}`, {}, Autobiographical, 40);
+      const group = idsOf(fx.inOrder(1).slice(0, 2));
+      fx.strategy.queueMerge(2, group);
+      fx.state.refuse = REFUSE_MERGES;
+      await fx.ticks(1);
+      const sibling = await sentByTwo(fx, {}, [() => answer('refusal'), late], async () => {
+        (fx.strategy as unknown as { queueRefusedRetry(ctx: unknown, landed: boolean): void }).queueRefusedRetry(fx.ctx, true);
+        assert.deepEqual(retries(fx), [group], 'premise: the try waits');
+      });
+      fx.strategy.getMergeQuarantineStatus();
+      (fx.strategy as unknown as { reconcileMergeQueue(): void }).reconcileMergeQueue();
+      assert.deepEqual([asksOf(fx).map((ask) => ask.tries), retries(fx)], [[tries], [group]]);
+      await sibling.manager.close();
+      await fx.close();
+    });
+  }
+
+  for (const [what, answers, tries] of [
+    ['a policy block after a refusal', [() => answer('refusal'), POLICY_BLOCK], 3],
+    ['two policy blocks', [POLICY_BLOCK, POLICY_BLOCK], 3],
+    ['two refusals', [() => answer('refusal'), () => answer('refusal')], 0],
+  ] as const) {
+    it(`a group two managers asked the compression model for alone at once, ${what}: the fallback model still has its turn, and only the model that answered is charged`, async () => {
+      const config = { compressionFallbackModel: 'other-model' };
+      const fx = await Fixture.grown(`at-once-fallback-${what.replace(/\W+/g, '-')}`, config, Autobiographical, 40);
+      fx.strategy.queueMerge(2, idsOf(fx.inOrder(1).slice(0, 2)));
+      fx.state.refuse = REFUSE_MERGES;
+      await fx.ticks(1);
+      const sibling = await sentByTwo(fx, config, answers);
+      assert.equal(fx.strategy.records().length, 0, 'the fallback model is still to be asked');
+      await fx.ticks(3);
+      assert.ok(fx.sent.some((request) => request.kind === 'merge' && request.model === 'other-model'));
+      assert.deepEqual(asksOf(fx).filter((ask) => ask.model === 'same-model').map((ask) => ask.tries), [tries]);
+      assert.ok(asksOf(fx).every((ask) => ask.model === 'same-model' || ask.tries === 0));
+      await sibling.manager.close();
+      await fx.close();
+    });
+  }
 
   it('the log says when a group starts being left out, and when a try leaves it so', async () => {
     const log = join(dir, 'marks.jsonl');

@@ -509,7 +509,12 @@ the first at most, which leaves two for after it. While the parts stay the same,
 the waits keep one spell from using up all three. A healthy group is out for
 good only if each of its three tries is refused; then another model or
 `clearMergeQuarantine` tries it again. Two managers that send the
-same try at the same moment both make the call.
+same try at the same moment both make the call, and it counts as one try: each
+takes the count from before its call. Where one of the two answers is a policy
+block, the group's tries on that model are used up, whichever comes first. An
+answer that comes once the group waits for its next try, or once the other
+manager's answer has moved a merge to `compressionFallbackModel`, is no answer
+to what waits there.
 
 Due isn't sent: with several groups due, a try can come a few landings later.
 
@@ -518,13 +523,21 @@ namespace of the store (`<namespace>/autobio:counter`), and every manager on
 the same branch and namespace reads and writes it, so the waits need no state of
 their own and hold over restarts.
 
-The hash covers the instruction as it goes out, rendered for the group's level
-and summaries, with its templates, a subclass's `getSourceMergeInstruction` and
-the reminder. So a release that rewords the built-in text, or a strategy that
-gets its own, counts as a change, and a template the group doesn't use doesn't.
-Where a pair cut from a group of three is refused, the group's record keeps the
-hash for all three: the pair's instruction can be another, as when only its two
-summaries are witnessed.
+The hash stands for what the group's next try would send first, so both sides
+of the comparison are made the same way. It covers the instruction as it goes
+out, rendered for the group's level and summaries, with its templates, a
+subclass's `getSourceMergeInstruction` and the reminder. So a release that
+rewords the built-in text, or a strategy that gets its own, counts as a change,
+and a template the group doesn't use doesn't. Where a pair cut from a group of
+three is refused, the group's record keeps the hash for all three: the pair's
+instruction can be another, as when only its two summaries are witnessed.
+
+It is rendered apart from the request, when that is sent and at each
+comparison, as a next try renders it anew. So a strategy whose instruction
+comes out different for the same group each time always counts as changed: its
+groups don't wait for more summaries between tries, and still get three at most
+on a model. The tools are the host's, also where an attempt went without them
+after answers that called a tool: the next try starts with them again.
 A line added only after an unusable answer isn't covered, nor is what
 `prepareCompressionRequest` does to a request. While a group refused alone is on
 record, a tick hashes the prompt and tools once, and renders the instruction of
@@ -560,7 +573,9 @@ by an earlier head of #553, counts as not tried yet, so its try is due at once.
 
 A tick reads the store's messages for this only when a try is due and none
 waits. Where no group that is due can be tried, as under an operator's hold, it
-looks again after the next landing or change.
+looks again after the next landing or change, or once a compression hold is
+released or times out. If a merge landed on `compressionModel` under the hold,
+and no group due after it could be tried, that landing's try is queued then.
 
 ### What later requests leave out
 
