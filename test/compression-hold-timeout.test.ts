@@ -234,7 +234,7 @@ describe('compression hold timeouts', () => {
         assert.doesNotThrow(() => m.releaseCompression([id]));
         assert.strictEqual(m.getCompressionHolds().size, 0);
         await new Promise((resolve) => setTimeout(resolve, 20));
-        assert.ok(attempts > 0, 'the failure was logged');
+        assert.strictEqual(attempts, 2, 'the value as it is, then its description');
         assert.deepStrictEqual(unhandled, [], 'no unhandled rejection');
       } finally {
         console.error = orig;
