@@ -1,6 +1,6 @@
-- `getRenderStats()` no longer describes a request that was never sent. With
-  `positionedRecallPairs: false` and `adaptiveResolution` off,
-  `ContextManager.compile` can refuse a request over `requestLimitTokens`
-  after the strategy has recorded its stats; they're now put back to what they
-  were before. Strategies hear of such a refusal through the new optional
+- With `AutobiographicalStrategy` and its subclasses, a live compile refused as
+  over `requestLimitTokens` now leaves `getRenderStats()` describing the last
+  successful live compile, or `null` before one, not the refused selection.
+  This happened with `positionedRecallPairs: false` and `adaptiveResolution`
+  off. Strategies hear of such a refusal through the new optional
   `ContextStrategy.noteRequestRefused` (#593).

@@ -659,10 +659,10 @@ export interface ContextStrategy {
 
   /**
    * `ContextManager.compile` refused the request the last committing select
-   * returned, as over `SelectOptions.requestLimitTokens`, so it isn't sent.
-   * A strategy that keeps something about the request as sent, such as its
-   * render stats, puts back what it had before that select. Not called for a
-   * dry compile, nor for a select that threw.
+   * returned, as over `SelectOptions.requestLimitTokens`. A strategy that
+   * recorded something about that request, such as its render stats, puts back
+   * what it had before that select. Not called for a dry compile, nor for a
+   * select that threw.
    */
   noteRequestRefused?(): void;
 }

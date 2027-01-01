@@ -3276,7 +3276,7 @@ export class ContextManager {
       try {
         this.refuseOverRequestLimit(opts, effectiveBudget, entries, renderStats, view, messageInjections);
       } catch (err) {
-        // The select returned, so the strategy holds this request as sent.
+        // The select returned, so the strategy has recorded this request.
         if (opts.dryRun !== true) this.strategy.noteRequestRefused?.();
         throw err;
       }
