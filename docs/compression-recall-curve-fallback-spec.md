@@ -635,6 +635,10 @@ cross-process coalescing if that boundary is bypassed. A process crash before
 exhaustion leaves no durable claim and therefore cannot suppress the family
 forever.
 
+When a host withdraws or cancels a call another instance waits on, a waiter on
+the same membrane rethrows that. A waiter on another membrane puts its chunk
+back without throwing, to ask for it on its own membrane at a later tick.
+
 At 256 events, mutation under the same branch-pinned lock appends an
 active-projection checkpoint first, then redacts the preceding event range and
 asks Chronicle to compact the state. The append-first order makes both crash

@@ -5716,6 +5716,102 @@ describe("a host's withdrawal of a compression call (CompressionWithdrawn)", () 
     fx.manager.close();
   });
 
+  /**
+   * Two managers on one store tick at once. The first's call for the first
+   * chunk fails with `errors` in turn, one a call, while the second waits on it.
+   */
+  async function tickBesideWithdrawal(errors: Error[], sameMembrane: boolean) {
+    const answer = () => response('end_turn', 'zz summary by the waiter');
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    let producerCalls = 0;
+    const waiterRequests: string[] = [];
+    const producerMembrane = {
+      complete: async () => {
+        const error = errors[producerCalls++];
+        await gate;
+        if (error) throw error;
+        return answer();
+      },
+    } as never;
+    const waiterMembrane = {
+      complete: async (request: NormalizedRequest) => { waiterRequests.push(JSON.stringify(request.messages)); return answer(); },
+    } as never;
+    const strategy = () => new ProbeStrategy({
+      compressionModel: MODEL, compressionFallbackModel: 'zz-fallback-model', targetChunkTokens: 100,
+      recentWindowTokens: 0, headWindowTokens: 0, l1HoldbackChunks: 0, autoTickOnNewMessage: false,
+      minChunkCharsForLLM: 0, mergeThreshold: 99, compressionRefusalCurveFallbacks: 0,
+    });
+    const first = await ContextManager.open({ path: freshPath(), strategy: strategy(), membrane: producerMembrane });
+    for (let i = 0; i < 12; i++) first.addMessage(i % 2 ? 'Claude' : 'User', [{ type: 'text', text: `raw-${i} ` + 'substantive '.repeat(12) }]);
+    const waiter = strategy();
+    const second = await ContextManager.open({
+      store: first.getStore(), strategy: waiter, membrane: sameMembrane ? producerMembrane : waiterMembrane,
+    });
+    const view = waiter as unknown as { compressionQueue: number[]; chunks: Chunk[] };
+    const head = () => view.chunks[view.compressionQueue[0]!]?.messages[0]?.id;
+    const joined = head();
+    assert.ok(joined !== undefined && view.compressionQueue.length >= 2, 'premise: a chunk waits behind the joined one');
+    const joins = observeInFlightJoins();
+    let ticks: Promise<PromiseSettledResult<void>[]>;
+    try {
+      ticks = Promise.allSettled([first.tick(), second.tick()]);
+      await until(() => joins.count() >= 1, "the second manager to join the first one's call");
+    } finally {
+      joins.restore();
+      release();
+    }
+    const [producerTick, waiterTick] = await ticks;
+    return {
+      producerTick: producerTick!, waiterTick: waiterTick!, second, waiter, joined, head, waiterRequests,
+      producerCalls: () => producerCalls,
+      close: () => { second.close(); first.close(); },
+    };
+  }
+
+  const policyBlock = () => Object.assign(new Error('zz blocked'), {
+    type: 'safety', retryable: false, providerErrorCode: 'cyber_policy',
+  });
+  for (const [label, errors] of [
+    ['a withdrawal', () => [new MaintenanceWithdrawnError()]],
+    ["the host's cancellation of the call", () => [Object.assign(new Error('zz cancelled'), { name: 'AbortError' })]],
+    ['a withdrawal of the fallback-model run after a policy block', () => [policyBlock(), new MaintenanceWithdrawnError()]],
+  ] as Array<[string, () => Error[]]>) {
+    it(`${label} on another membrane is not the waiting manager's: its tick resolves, and its next tick makes its own call (#391)`, async () => {
+      const thrown = errors();
+      const run = await tickBesideWithdrawal(thrown, false);
+      try {
+        assert.equal((run.producerTick as PromiseRejectedResult).reason, thrown.at(-1), 'the host that withdrew gets its own withdrawal');
+        assert.equal(run.producerCalls(), thrown.length, 'premise: every scripted call was made');
+        assert.equal(run.waiterTick.status, 'fulfilled', "the other host's tick doesn't reject");
+        assert.equal(run.head(), run.joined, 'the chunk is back at the head of the queue');
+        assert.equal((run.waiter as unknown as { compressionPause: unknown }).compressionPause, null, 'and the lane is not paused');
+        assert.deepEqual(quarantineEvents(run.second), []);
+        const before = run.waiterRequests.length;
+        await run.second.tick();
+        assert.equal(run.waiterRequests.length, before + 1, 'the next tick asks on its own membrane');
+        assert.ok(
+          run.waiter.summariesView().some((s) => s.level === 1 && s.sourceIds[0] === run.joined),
+          'and the chunk has its summary',
+        );
+      } finally {
+        run.close();
+      }
+    });
+  }
+
+  it("a withdrawal on the membrane two managers share rejects both managers' ticks", async () => {
+    const withdrawn = new MaintenanceWithdrawnError();
+    const run = await tickBesideWithdrawal([withdrawn], true);
+    try {
+      assert.equal((run.producerTick as PromiseRejectedResult).reason, withdrawn);
+      assert.equal((run.waiterTick as PromiseRejectedResult).reason, withdrawn);
+      assert.equal(run.head(), run.joined, 'the chunk is back at the head of the queue');
+    } finally {
+      run.close();
+    }
+  });
+
   it('treats an error that is only named CompressionWithdrawn, without the brand, as a failure', async () => {
     const named = Object.assign(new Error('zz not really withdrawn'), { name: 'CompressionWithdrawn' });
     const mock = flexibleMembrane([{ error: named }]);

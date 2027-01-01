@@ -1882,7 +1882,8 @@ interface CompressionInFlightResult {
    *  request family hands the chunk back to its tick (onJoinedWorkDiscarded),
    *  to start at a later scan. */
   discarded?: boolean;
-  /** The membrane the producer's failed call went through: a wait the provider stated binds that route alone. */
+  /** The membrane the producer's failed call went through: a wait the provider
+   *  stated, and a host's withdrawal or cancellation, bind that route alone. */
   membrane?: unknown;
 }
 
@@ -10433,10 +10434,11 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       if (!this.isCompressionBranchCurrent(sourceBranch)) return;
       if (joinedWorkDiscarded) {
         // The work this compression joined was thrown away, its strategy let
-        // go of, and nothing here asked the provider. The chunk goes back at
-        // the head, unless a rebuild during the wait re-decided it, and the
-        // scan goes on to the work behind it, as after a joined call's split
-        // window wait: the next scan starts the chunk through the gates above.
+        // go of or its call withdrawn by another membrane's host, and nothing
+        // here asked the provider. The chunk goes back at the head, unless a
+        // rebuild during the wait re-decided it, and the scan goes on to the
+        // work behind it, as after a joined call's split window wait: the next
+        // scan starts the chunk through the gates above.
         this.requeuePendingChunk(key, 'head', this.compressionQueueGeneration !== queueGeneration);
         continue;
       }
@@ -12508,11 +12510,11 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     // on it (endChunkFailureRuns).
     onRequestStopped?: () => void,
     // The work this compression joined was thrown away, its strategy let go
-    // of, and left no L1 and no quarantine: no call was made here, and the
-    // chunk is still to do. tick puts it back at the head of its queue,
-    // unless a rebuild during the wait decided otherwise. An override that
-    // doesn't pass it on leaves the chunk to the next rebuild, as a return
-    // that made no call does.
+    // of or its call withdrawn by another membrane's host, and left no L1 and
+    // no quarantine: no call was made here, and the chunk is still to do.
+    // tick puts it back at the head of its queue, unless a rebuild during the
+    // wait decided otherwise. An override that doesn't pass it on leaves the
+    // chunk to the next rebuild, as a return that made no call does.
     onJoinedWorkDiscarded?: () => void,
     // The chunk's request needs the host's tool definitions, which it hasn't
     // declared: no call was made.
@@ -13424,13 +13426,19 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         this.logCompressionBranchDiscard(sourceBranch, 'coalesced_wait', quarantineRecord);
         return;
       }
-      if (result.error) {
+      // A withdrawal or cancellation by the host of another membrane: this
+      // instance's host refused nothing. It ends the wait as discarded work
+      // does (below), so the chunk goes back to tick and is asked for on this
+      // instance's own route.
+      const withdrawnElsewhere = result.error !== undefined && result.membrane !== ctx.membrane &&
+        compressionFailureKind(result.error) === 'abort';
+      if (result.error && !withdrawnElsewhere) {
         // The producer's transient failure was on the very request this
         // instance would send next: take the wait the provider stated after
         // that call, counting no failure, since none of this instance's calls
         // failed. Only on the producer's route: no provider stated a wait to a
         // waiter whose membrane is another, so it takes none. Every waiter
-        // rethrows the failure, and tick puts its chunk back as after a
+        // here rethrows the failure, and tick puts its chunk back as after a
         // failure of its own: after a transient one, at the back of its queue,
         // to be asked again on its own route. A deferral made no call (the
         // producer's admission refused it, or its split rung's window had no
@@ -13481,12 +13489,13 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         return;
       }
       // Past the checks above, a producer whose strategy was let go of
-      // (detached, or reinitialized) left no L1 for this chunk, and the
-      // ledger holds no quarantine of its request family. The chunk goes
-      // back to tick, which starts it at its next scan through its own gates,
-      // from the chunk its table holds then: a rebuild during the wait may
-      // have replaced this one or withdrawn it.
-      if (result.discarded) onJoinedWorkDiscarded?.();
+      // (detached, or reinitialized), or whose call the host of another
+      // membrane withdrew, left no L1 for this chunk, and the ledger holds no
+      // quarantine of its request family. The chunk goes back to tick, which
+      // starts it at its next scan through its own gates, from the chunk its
+      // table holds then: a rebuild during the wait may have replaced this
+      // one or withdrawn it.
+      if (result.discarded || withdrawnElsewhere) onJoinedWorkDiscarded?.();
       return;
     }
 
@@ -15426,7 +15435,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       // A host's withdrawal isn't a failure: the host asked for it, so its
       // receipts say withdrawn rather than carrying an error, a moved
       // branch's included. On a current branch a coalesced waiter gets it
-      // (inFlightError) and rethrows it. On a moved branch the call
+      // (inFlightError): on the same membrane it rethrows it, and on another
+      // it puts its chunk back instead. On a moved branch the call
       // discards it, as it discards any error, so nothing is rethrown and a
       // waiter resolves.
       if (isCompressionWithdrawn(error)) logWithdrawn = true;
