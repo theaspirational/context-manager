@@ -171,15 +171,24 @@ export function attributeEntries(
       state.present.add(msg.id);
       if (!states.includes(state)) states.push(state);
     }
-    const unaltered = entry.relocatedResults?.length
-      ? carriesWithRelocated(
-        entry,
-        sourceMessages,
-        inRequest ??= new Set(entries.flatMap((e) => e.content)),
-        placedByRepair ??= new Set(entries.flatMap((e) => e.relocatedBlocks ?? [])),
-      )
-      : carries(entry.content, sourceMessages);
-    if (!unaltered) for (const state of states) state.contentOk = false;
+    // The messages of an entry pairing repair dropped are judged by what that
+    // entry recorded, as when it was still there; the entry's own, by its own.
+    const dropped = entry.relocatedFrom ?? [];
+    const droppedIds = new Set(dropped.flatMap(entrySourceIds));
+    for (const record of [entry, ...dropped]) {
+      const ids = record === entry ? undefined : new Set(entrySourceIds(record));
+      const members = sourceMessages.filter((m) => (ids ? ids.has(m.id) : !droppedIds.has(m.id)));
+      if (members.length === 0) continue;
+      const unaltered = record.relocatedResults?.length
+        ? carriesWithRelocated(
+          record,
+          members,
+          inRequest ??= new Set(entries.flatMap((e) => e.content)),
+          placedByRepair ??= new Set(entries.flatMap((e) => [e, ...(e.relocatedFrom ?? [])].flatMap((r) => r.relocatedBlocks ?? []))),
+        )
+        : carries(record.content, members);
+      if (!unaltered) for (const member of members) bodyOf(member).contentOk = false;
+    }
     entryBodies.push(states);
   }
 

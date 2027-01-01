@@ -915,8 +915,7 @@ describe("the adaptive strip applies the estimate's verdicts", () => {
       ['User', [{ type: 'tool_result', toolUseId: 'a', content: [image('AAAA', 1600), { type: 'text', text: 'result a' }] }] as unknown as ContentBlock[]],
       ['Claude', [{ type: 'text', text: 'done' }]],
     ]);
-    assert.deepEqual(r.live, ['OOOO', '', 'AAAA', '', ''], 'premise: result a moved beside result b; both images live');
-    // Everything is priced but the text the repair leaves in result a's place.
-    assert.equal(r.total + r.movedText, r.sent, `render stats ${r.total} and the repair's text ${r.movedText}, sent ${r.sent}`);
+    assert.deepEqual(r.live, ['OOOO', '', 'AAAA', ''], 'premise: result a moved beside result b; both images live');
+    assert.equal(r.total, r.sent, `render stats ${r.total}, sent ${r.sent}`);
   });
 });

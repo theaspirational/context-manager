@@ -681,7 +681,8 @@ describe('a tool result moved by repair is still carried', () => {
     const recall: ContextEntry = { index: 0, participant: 'Context Manager', sourceRelation: 'derived', content: [text('What do you remember?')] };
     const entries = await repaired([copy(a), recall, copy(m), copy(s)]);
     const forM = entries.find((e) => e.sourceMessageId === 'm')!;
-    const forS = entries.find((e) => e.sourceMessageId === 's')!;
+    // s's message follows the entry that took its result, so repair dropped its entry into that one.
+    const forS = forM.relocatedFrom!.find((e) => e.sourceMessageId === 's')!;
     assert.deepEqual([forM.relocatedResults, forS.relocatedResults], [['x'], ['x']], 'premise: repair moved m\'s result up to a, and s\'s into m');
     assert.ok(forM.content.includes(forS.relocatedBlocks![0]!), 'premise: the result placed for s sits in m\'s folded content');
     const own = forM.relocatedBlocks![0]!;

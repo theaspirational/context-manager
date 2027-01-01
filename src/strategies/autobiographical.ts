@@ -102,7 +102,7 @@ import { observeStoreBranch } from '../branch-generation.js';
 import { bodyBoundsIn, bodyEnd, bodyStart, continuesBody } from '../body-runs.js';
 import { canonicalJson } from '../canonical-json.js';
 import { isThinkingBlock, withoutThinking } from '../thinking-binding.js';
-import { releaseEditedRawForms, releaseSharedRawFormsOnMove, releaseTrailingReasoning, releaseVanishedRawForms, withoutRawForms } from '../raw-forms.js';
+import { rawFormKeys, releaseEditedRawForms, releaseSharedRawFormsOnMove, releaseTrailingReasoning, releaseVanishedRawForms, withoutRawForms } from '../raw-forms.js';
 import { CompressionWithdrawn, isCompressionWithdrawn } from '../compression-withdrawn.js';
 import { hasImage, imagePayload, imagesIn, inlineImageBytes, isImageBlock, replaceImages, strippedImageSaving } from '../inline-images.js';
 import { CAP_OMISSION_TEXT, capContent, cappedPriceExtra, cappedWhole, isCapMarker, isEmptyTextBlock } from './message-cap.js';
@@ -24630,11 +24630,15 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    *     its use is adjacent; an entry left empty is replaced with a
    *     placeholder text block.
    *
+   * Where the repair moves or stubs a result into an entry that already
+   * holds results, that cycle's results there go in their calls' order.
+   *
    * An entry holding a tool cycle of its own is judged in parts
    * (cycleParts), and its parts fold back into the one entry, with any entry
    * the repair placed between two of them in its place; a part the repair
-   * empties adds nothing, where an entry it empties gets the placeholder. The
-   * look-ahead counts an entry's parts as one entry.
+   * empties adds nothing. An entry a move leaves empty is dropped or gets a
+   * placeholder (dropMovedFrom). The look-ahead counts an entry's parts as
+   * one entry.
    *
    * Runs as a structural pass over the rendered context in BOTH render
    * paths — `selectHierarchical` (downstream of `selectL1Summaries`, so
@@ -24655,6 +24659,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     });
     if (originOf.size === 0) {
       this.repairToolPairing(entries);
+      this.dropMovedFrom(entries);
       return;
     }
     this.repairToolPairing(parts, (entry) => originOf.get(entry) ?? entry);
@@ -24681,6 +24686,42 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       if (part.relocatedBlocks?.length) open.origin.relocatedBlocks = [...(open.origin.relocatedBlocks ?? []), ...part.relocatedBlocks];
     });
     entries.splice(0, entries.length, ...folded);
+    this.dropMovedFrom(entries);
+  }
+
+  /**
+   * Reindex, and finish each entry that moving results left empty. One that
+   * directly follows an entry holding a result taken from it, under the same
+   * participant, is dropped: that entry names its message, keeps the dropped
+   * entry (`relocatedFrom`) so that the compile still reports the message as
+   * sent, and takes its cache marker. Dropping it there never newly ends the
+   * request on the agent's turn: what is left ends on a tool result, which
+   * goes out as a user turn, or on a block of the participant whose turn the
+   * placeholder was.
+   * Any other gets a placeholder: something stands between it and its result,
+   * and a request without it could end on the agent's own turn, which a model
+   * that takes no prefill refuses. The strategy can't tell which turns are
+   * the agent's: the host names the agent to the formatter.
+   */
+  private dropMovedFrom(entries: ContextEntry[]): void {
+    const namedBy = (entry: ContextEntry): MessageId[] =>
+      entry.sourceMessageIds ?? (entry.sourceMessageId !== undefined ? [entry.sourceMessageId] : []);
+    const kept: ContextEntry[] = [];
+    for (const entry of entries) {
+      // Only a move records blocks on an entry it leaves with none.
+      if (entry.content.length === 0 && entry.relocatedBlocks) {
+        const before = kept[kept.length - 1];
+        if (before?.participant === entry.participant && entry.relocatedBlocks.some((b) => before.content.includes(b))) {
+          if (entry.cacheMarker) before.cacheMarker = true;
+          (before.relocatedFrom ??= []).push(entry);
+          before.sourceMessageIds = [...namedBy(before), ...namedBy(entry)];
+          continue;
+        }
+        entry.content = [{ type: 'text', text: '[tool result moved during context repair]' }];
+      }
+      kept.push(entry);
+    }
+    entries.splice(0, entries.length, ...kept);
     for (let i = 0; i < entries.length; i++) entries[i]!.index = i;
   }
 
@@ -24731,9 +24772,12 @@ export class AutobiographicalStrategy implements ResettableStrategy {
             // This entry already carries results for the cycle — prepend the
             // relocated/stub results so all results for the preceding tool_use
             // sit together (the API wants tool_result blocks at the head of
-            // the message).
+            // the message), then put them in the calls' order, as a
+            // well-formed store would hold them.
             const last = entry.content.reduce((at, b, k) => (b.type === 'tool_result' ? k : at), -1);
-            entry.content = [...results, ...entry.content.slice(0, last + 1), ...further, ...entry.content.slice(last + 1)];
+            const merged = [...results, ...entry.content.slice(0, last + 1), ...further, ...entry.content.slice(last + 1)];
+            const cycle = [...results, ...entry.content.filter((b) => b.type === 'tool_result')];
+            this.setInCallOrder(entry, merged, cycle, [...prevUseIds]);
           } else {
             // Not a results entry at all — insert a synthetic user entry
             // between the tool_use entry and this one.
@@ -24782,6 +24826,49 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     for (let i = 0; i < entries.length; i++) entries[i].index = i;
   }
 
+  /**
+   * Set `entry`'s content to `merged`, with the blocks of `cycle`, results
+   * for `calls`, swapping places among themselves into those calls' order.
+   * Every other block stays where `merged` has it. Where that changes the
+   * order the entry's own blocks are in, its results are recorded as moved
+   * within it, so provenance looks each up rather than reading the new order
+   * as a loss. Own results that shared a raw replay form give it up where
+   * they're reordered, or the repair now has a result between them (see
+   * raw-forms.ts): a replay would send the old order, or the shared form
+   * twice.
+   */
+  private setInCallOrder(entry: ContextEntry, merged: ContentBlock[], cycle: ContentBlock[], calls: string[]): void {
+    const before = entry.content;
+    const rank = (b: ContentBlock): number => calls.indexOf((b as { toolUseId: string }).toolUseId);
+    const inOrder = [...cycle].sort((a, b) => rank(a) - rank(b));
+    const places = new Set(cycle);
+    let next = 0;
+    const content = merged.map((b) => (places.has(b) ? inOrder[next++]! : b));
+    let found = 0;
+    for (const block of content) if (block === before[found]) found++;
+    const reordered = found < before.length;
+    const own = new Set<ContentBlock>(before.filter((b) => b.type === 'tool_result'));
+    const carriers = new Map<string, number[]>();
+    content.forEach((block, at) => {
+      if (!own.has(block)) return;
+      for (const key of rawFormKeys(block)) carriers.set(key, [...(carriers.get(key) ?? []), at]);
+    });
+    const parted = new Set([...carriers]
+      .filter(([, at]) => at.length > 1 && (reordered || at.at(-1)! - at[0]! >= at.length))
+      .map(([key]) => key));
+    entry.content = content.map((block) => {
+      if (!own.has(block)) return block;
+      const sent = withoutRawForms(block, parted);
+      const from = this._storedOn.get(block) ?? entry.sourceMessageId;
+      if (sent !== block && from !== undefined) this._storedOn.set(sent, from);
+      if (reordered) {
+        (entry.relocatedResults ??= []).push((sent as { toolUseId: string }).toolUseId);
+        (entry.relocatedBlocks ??= []).push(sent);
+      }
+      return sent;
+    });
+  }
+
   /** The message a sent block is stored on, where the entry holding it can't
    *  say: each non-text block of a body's joined parts (joinParts), and each
    *  tool result pairing repair moved (moveResult), by the block it placed. */
@@ -24793,9 +24880,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    *
    *   - if the genuine result exists within a short look-ahead window after
    *     `afterIndex`, MOVE it up into position (removing it from its source
-   *     entry — replacing a now-empty entry with a placeholder, and leaving a
-   *     now-empty part of a cut message empty) so the real tool output
-   *     survives the repair;
+   *     entry; dropMovedFrom finishes one that leaves empty) so the real tool
+   *     output survives the repair;
    *   - otherwise emit a stub.
    *
    * The genuine result is the first one in the window that answers the call
@@ -24883,9 +24969,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     // A raw replay form shared with the results left behind (one
     // <function_results> holding several) is true of neither side once
     // they're apart; each gives it up (see raw-forms.ts).
-    src.content = rest.length > 0
-      ? this.releaseEdited(source, rest)
-      : unitOf(src) !== src ? [] : [{ type: 'text', text: '[tool result moved during context repair]' }];
+    // Left empty, it is dropMovedFrom's to drop or fill.
+    src.content = rest.length > 0 ? this.releaseEdited(source, rest) : [];
     // The result still reaches the request, next to its tool_use:
     // provenance credits the source body with it there.
     (src.relocatedResults ??= []).push((real as { toolUseId: string }).toolUseId);
@@ -24931,7 +25016,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    *    brings a replaced result back. Where the repair moves a batch's
    *    results (part of a batch whose results are split across messages, or
    *    all of one when a recall pair or pin comes between the calls and their
-   *    results), it sends the moved results first, in call order, so the
+   *    results), it sends that cycle's results in call order, so the
    *    render's order can differ, while still sending at most N whole.
    *  - `inputCap`: `toolUseInputMaxTokens`. A `tool_use` input over it is
    *    truncated by its own size alone (see prunedForSend).
