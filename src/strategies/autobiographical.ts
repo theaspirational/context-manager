@@ -58,7 +58,7 @@ import {
 } from './settle-summaries.js';
 import { resolveEffectiveConfig, type ConfigLayer, type EffectiveConfigReport } from '../config-provenance.js';
 import { selectKeeperL1s } from './keeper-selection.js';
-import { answeredCallIndexes, splitMixedToolMessages, stripUnpairedToolBlocks } from '../normalize-tool-messages.js';
+import { answeredCallIndexes, cleanStarts, splitMixedToolMessages, stripUnpairedToolBlocks } from '../normalize-tool-messages.js';
 import {
   hoistToolProse,
   DEFAULT_TOOL_PROSE_FIELD,
@@ -5007,7 +5007,9 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    * `capped` requests get the head marker only: recall-budget front-eviction
    * shifts the pairs on every subsequent mint, and cache writes on a shifting
    * prefix are pure waste (measured up to +42% total cost at 1h TTL). The
-   * head boundary sits before the ladder, so eviction cannot move it; with
+   * head boundary sits before the ladder, so eviction cannot move it, unless
+   * raw middle messages come before the first pair kept (the marker is then
+   * on the last of those); with
    * no head window a capped request carries no marker at all.
    * Effective ladder reuse also requires the append-stable source order
    * fix (2026-08-19); on stores minted under the older lexical order the
@@ -16407,17 +16409,19 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     // (Leaf coverage `priorSummaryMessageIds` is computed above, before
     // the head emission — shared by the head loop and the raw middle.)
 
-    for (const s of keptPriorSummaries) {
-      llmMessages.push({
-        participant: 'Context Manager',
-        content: [{ type: 'text', text: `[CM] Recall memory ${s.id}.` }],
-      });
-      // Carriers ride merge recall pairs too — see the L1 site rationale.
-      llmMessages.push({
-        participant,
-        content: this.summaryAnswerContent(s),
-      });
-    }
+    // The pairs go in among the raw middle once it is laid out (below).
+    // `rawPosition` is the store position of each message of it, by its
+    // index in llmMessages.
+    const headLength = llmMessages.length;
+    const rawPosition: number[] = [];
+    const recallPairs = keptPriorSummaries.map((s) => ({
+      position: priorStart.get(s.id)!,
+      messages: [
+        { participant: 'Context Manager', content: [{ type: 'text' as const, text: `[CM] Recall memory ${s.id}.` }] },
+        // Carriers ride merge recall pairs too — see the L1 site rationale.
+        { participant, content: this.summaryAnswerContent(s) },
+      ],
+    }));
 
     // Raw middle: any messages between the head window and the merge
     // range that aren't covered by a prior summary or the merge tree, or
@@ -16426,11 +16430,47 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     if (mergeStartIdx >= 0 && !mergeSourceOnly) {
       for (let i = headEndIdx; i < mergeStartIdx; i++) {
         const m = allMessages[i];
+        rawPosition[llmMessages.length] = i; // holds if this one is pushed, else the next overwrites it
         if (priorSummaryMessageIds.has(m.id)) continue;
         if (sourceLeafIds.has(m.id)) continue;
         if (quarantinedIds.has(m.id)) continue;
         llmMessages.push({ participant: m.participant, content: compressionInputContent(m.content) });
       }
+    }
+
+    // A retry after a refusal shows the sources themselves (section 2).
+    const refusalFallback = lastTry || (
+      normalLadder &&
+      this.mergeQueue[0]?.sourceIds === sourceIds &&
+      (this.mergeQueue[0]?.attempts ?? 0) > 0 &&
+      (this.mergeQueue[0]?.hadRefusal === true ||
+        this.mergeQueue[0]?.lastStopReason === 'refusal'));
+
+    // One sequence by source position after the head window, as an L1's
+    // request has it, so no older raw turn reads as coming after a later
+    // memory. Only where a raw result follows its call directly, as the API
+    // wants it, does no pair go between them: it goes after the result, or
+    // before the call when the result is in the target.
+    if (recallPairs.length > 0) {
+      const end = llmMessages.length;
+      const raw = [...llmMessages];
+      for (const src of refusalFallback ? [] : sources) {
+        if (src.sourceLevel === 0) raw.push(...src.sourceIds.flatMap((id) => messageById.get(id) ?? []));
+      }
+      const starts = cleanStarts(raw);
+      const has = (at: number, type: string): boolean => raw[at]!.content.some((block) => block.type === type);
+      // Several results of one call can each be a message of their own.
+      const splitsCycle = (at: number): boolean =>
+        !starts[at] && has(at, 'tool_result') && (has(at - 1, 'tool_use') || has(at - 1, 'tool_result'));
+      const places = recallPairs.map(({ position }) => {
+        let at = headLength;
+        while (at < end && rawPosition[at]! < position) at++;
+        while (at < end && splitsCycle(at)) at++;
+        while (at > headLength && splitsCycle(at)) at--;
+        return at;
+      });
+      // From the last, so the places before it stay as they are.
+      for (let i = recallPairs.length - 1; i >= 0; i--) llmMessages.splice(places[i]!, 0, ...recallPairs[i]!.messages);
     }
 
     // ---- 2. TARGET: expand sources one level deeper ----
@@ -16452,12 +16492,6 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     // First attempts stay byte-identical (KV/behavior stability); bounded
     // fidelity loss only on the degraded retry, and the summaries shown are
     // the agent's own words, so nothing is falsified.
-    const refusalFallback = lastTry || (
-      normalLadder &&
-      this.mergeQueue[0]?.sourceIds === sourceIds &&
-      (this.mergeQueue[0]?.attempts ?? 0) > 0 &&
-      (this.mergeQueue[0]?.hadRefusal === true ||
-        this.mergeQueue[0]?.lastStopReason === 'refusal'));
     const alone = refusalFallback && llmMessages.length === 0;
     if (queued) this.mergesAskedAlone.delete(queued);
     if (refusalFallback) {
@@ -16493,10 +16527,12 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         }
       } else {
         // Source is L2+; its sourceIds point to summaries one level
-        // below. Emit each as a recall pair.
-        for (const childId of src.sourceIds) {
-          const child = summariesById.get(childId);
-          if (!child) continue;
+        // below. Emit each as a recall pair, in store order: an older
+        // version could list them in another (mergeLeafLineageProblem).
+        const children = src.sourceIds.flatMap((id) => summariesById.get(id) ?? []);
+        const childStart = new Map(children.map((child) => [child.id, this.summaryStartInStore(child, positionOf, summariesById)]));
+        children.sort((a, b) => childStart.get(a.id)! - childStart.get(b.id)!);
+        for (const child of children) {
           llmMessages.push({
             participant: 'Context Manager',
             content: [{ type: 'text', text: `[CM] Recall memory ${child.id}.` }],
