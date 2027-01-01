@@ -99,6 +99,33 @@ improvement bound, epsilon, pass count, and roundoff allowance.
 They have no Pareto `propagation` statistics. This is a proof of the exact
 hysteresis policy, not an assertion that bucketed Pareto labels are exhaustive.
 
+## Reading a decline
+
+A compile whose certificate declined says why: `certificateDeclined=` on its
+`[plan-vs-actual]` line, the same field in the compile's
+`renderStats.planVsActual`, and `KvUnifiedStrategy`'s
+`lastTimings.certificateDeclined`. It is absent where the certificate held or
+is off. A compile that is refused logs no such line, so only the timings have
+its reason. Latent-demand solves run certificates of their own, which aren't
+reported.
+
+| Reason | What declined |
+| --- | --- |
+| `no-presentation` | No accepted layout to carry: a first compile, or none accepted yet. |
+| `no-epsilon` | `adoptEpsilon` is absent, 0 or not a finite number above 0, and no change penalty raises it. |
+| `invalid-budget` | The token wall is negative or not finite. |
+| `constraint-conflict` | The pins and locks on a leaf leave it no level. The solve itself then refuses. |
+| `carried-level` | A leaf no longer allows its accepted level (a pin, a lock or the head or tail window changed, or its summary is gone), or the representation there has changed. |
+| `carried-cut` | Each accepted level is allowed, but no cut of today's forest keeps them all, or none does with the new leaves' own constraints. |
+| `over-budget` | The carried layout, with what is new since, doesn't fit the token wall. |
+| `too-large` | Ownership depth, context storage or the number of extensions passed its cap. Many new leaves that can fold pass the last one only until they are accepted. |
+| `carried-churn` | Keeping the layout has a cache or continuity cost. |
+| `bound` | The proof ran and couldn't rule out a cut better by more than `adoptEpsilon`. |
+
+The first reason met is the one reported. `no-presentation`, `over-budget` and
+an occasional `carried-level` are ordinary. The same reason on every quiet turn
+means the certificate costs its time and never saves the full solve.
+
 ## Validation and reproduction
 
 The new test file checks all carried cuts across 100 deterministic varied small

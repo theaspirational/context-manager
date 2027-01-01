@@ -3,11 +3,18 @@ import assert from 'node:assert/strict';
 import { MockChronicle } from './harness.js';
 import type { PickerInputs } from '../../src/adaptive/picker.js';
 import { CanonicalSummaryForest } from '../../src/adaptive/kv-unified.js';
-import { certifyCarriedLayout } from '../../src/adaptive/kv-unified-certificate.js';
+import { certifyCarriedLayout, type CertificateDecline } from '../../src/adaptive/kv-unified-certificate.js';
 import { ExactKvUnifiedPolicySolver, type AcceptedPresentationReference, type ExactPolicySolveOptions } from '../../src/adaptive/kv-unified-policy.js';
 import { ParetoKvUnifiedPolicySolver } from '../../src/adaptive/kv-unified-pareto.js';
 import { SummaryTree } from '../../src/adaptive/summary-tree.js';
 import { renderLayout } from '../../src/adaptive/render-offsets.js';
+
+/** The reason the certificate gives for declining; fails if it certifies. */
+function declined(...[inputs, forest, options]: [PickerInputs, CanonicalSummaryForest, ExactPolicySolveOptions]): CertificateDecline[] {
+  const reasons: CertificateDecline[] = [];
+  assert.equal(certifyCarriedLayout(inputs, forest, options, (reason) => reasons.push(reason)), null);
+  return reasons;
+}
 
 const key = (f: ReadonlyMap<string, number>) => JSON.stringify([...f].sort());
 const inputsFor = (c: MockChronicle): PickerInputs => ({ chunks: c.chunks, summaries: c.summaries,
@@ -105,7 +112,7 @@ test('certificate context, extension and ownership-depth caps decline conservati
   assert.ok(boundary); assert.equal(boundary.candidates.length, 256, 'exact extension cap is inclusive');
   ext.addChunk({ id: 'a8', rawTokens: 30 }); ext.addChunk({ id: 'b8', rawTokens: 30 }); ext.produceL1(['a8', 'b8']);
   inputs = inputsFor(ext); forest = new CanonicalSummaryForest(inputs);
-  assert.equal(certifyCarriedLayout(inputs, forest, { maxTokens: 10000, adoptEpsilon: 1e6, presentation: before }), null, '512 extensions exceed 256 cap');
+  assert.deepEqual(declined(inputs, forest, { maxTokens: 10000, adoptEpsilon: 1e6, presentation: before }), ['too-large'], '512 extensions exceed 256 cap');
   const capped = new MockChronicle({ recallPairTokens: 10 });
   for (let i = 0; i < 60; i++) { capped.addChunk({ id: `c${i}`, rawTokens: 30 }); capped.chunks[i].pinLevel = i + 1; }
   let upper = capped.produceL1(capped.chunks.map(c => c.id));
@@ -113,12 +120,12 @@ test('certificate context, extension and ownership-depth caps decline conservati
   inputs = inputsFor(capped); forest = new CanonicalSummaryForest(inputs);
   assert.equal(forest.constraintConflicts.length, 0);
   assert.equal(forest.tokensForFrontier(new Map(capped.chunks.map(c => [c.id, c.pinLevel!]))), 600);
-  assert.equal(certifyCarriedLayout(inputs, forest, { maxTokens: 10000, adoptEpsilon: 1e6,
-    presentation: presentation(inputs, new Map(capped.chunks.map(c => [c.id, c.pinLevel!]))) }), null, 'quadratic hole contexts exceed cap');
+  assert.deepEqual(declined(inputs, forest, { maxTokens: 10000, adoptEpsilon: 1e6,
+    presentation: presentation(inputs, new Map(capped.chunks.map(c => [c.id, c.pinLevel!]))) }), ['too-large'], 'quadratic hole contexts exceed cap');
   const deep = new MockChronicle(); deep.addChunk({ id: 'deep', rawTokens: 30 }); upper = deep.produceL1(['deep']);
   for (let level = 2; level <= 257; level++) upper = deep.produceUpper(level, [upper.id]);
   inputs = inputsFor(deep); forest = new CanonicalSummaryForest(inputs);
-  assert.equal(certifyCarriedLayout(inputs, forest, { maxTokens: 10000, adoptEpsilon: 1e6, presentation: presentation(inputs, new Map()) }), null);
+  assert.deepEqual(declined(inputs, forest, { maxTokens: 10000, adoptEpsilon: 1e6, presentation: presentation(inputs, new Map()) }), ['too-large']);
 });
 
 for (const [name, depth, width, longId] of [

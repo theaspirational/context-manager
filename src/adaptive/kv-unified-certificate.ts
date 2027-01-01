@@ -31,6 +31,27 @@ export interface HysteresisCertificate {
   readonly rewriteFloor?: number;
 }
 
+/** Why the certificate declined, so that the full solver ran:
+ *
+ * - `no-presentation`: no accepted layout to carry (a blank-slate solve);
+ * - `no-epsilon`: `adoptEpsilon` is absent, 0 or not a finite number above 0;
+ * - `invalid-budget`: the token wall is negative or not finite;
+ * - `constraint-conflict`: the pins and locks on a leaf leave it no level;
+ * - `carried-level`: a leaf no longer allows its accepted level, or the
+ *   representation there has changed;
+ * - `carried-cut`: each level is allowed, but no cut of today's forest, new
+ *   leaves included, keeps them all;
+ * - `over-budget`: the carried layout, with what is new since, doesn't fit
+ *   the token wall;
+ * - `too-large`: a cap on ownership depth, context storage or extensions;
+ * - `carried-churn`: keeping the layout has a cache or continuity cost;
+ * - `bound`: the proof ran, and a better cut by more than `adoptEpsilon`
+ *   couldn't be ruled out. */
+export type CertificateDecline =
+  | 'no-presentation' | 'no-epsilon' | 'invalid-budget' | 'constraint-conflict'
+  | 'carried-level' | 'carried-cut' | 'over-budget' | 'too-large'
+  | 'carried-churn' | 'bound';
+
 export type CertifiedPolicyResult = Extract<ExactPolicySolveResult, { feasible: true }> & {
   readonly certificate: HysteresisCertificate;
 };
@@ -402,21 +423,29 @@ function buildDag(
  * to the existing solver. Internal holes use the canonical select-participants
  * plus expand-holes recurrence. Excessive context/extension graphs and nonzero
  * carried cache churn decline; no eligibility or adoption rule is relaxed.
+ *
+ * Returns null when it declines, after telling `onDecline` why.
  */
 export function certifyCarriedLayout(
   inputs: PickerInputs,
   forest: CanonicalSummaryForest,
   options: ExactPolicySolveOptions,
+  onDecline?: (reason: CertificateDecline) => void,
 ): CertifiedPolicyResult | null {
+  const decline = (reason: CertificateDecline): null => {
+    onDecline?.(reason);
+    return null;
+  };
   const epsilon = options.adoptEpsilon ?? 0;
-  if (!options.presentation || !Number.isFinite(epsilon) || epsilon <= 0 ||
-      !Number.isFinite(options.maxTokens) || options.maxTokens < 0 ||
-      forest.constraintConflicts.length > 0) return null;
+  if (!options.presentation) return decline('no-presentation');
+  if (!Number.isFinite(epsilon) || epsilon <= 0) return decline('no-epsilon');
+  if (!Number.isFinite(options.maxTokens) || options.maxTokens < 0) return decline('invalid-budget');
+  if (forest.constraintConflicts.length > 0) return decline('constraint-conflict');
   const policy = normalizePolicy(options.policy);
   const leaves = forest.orderedLeaves();
   // Bound recursive context construction independently of the node-count cap.
   // Decline deep ownership chains before entering the recursive compiler.
-  if (leaves.some((leaf) => leaf.summaryIds.length > 256)) return null;
+  if (leaves.some((leaf) => leaf.summaryIds.length > 256)) return decline('too-large');
   const chunks = forest.builtFrom(inputs) ? forest.orderedChunks() : orderedChunks(inputs.chunks);
   const n = leaves.length;
   const newest = n > 0 ? chunks[n - 1].sequence : 0;
@@ -451,12 +480,12 @@ export function certifyCarriedLayout(
       continue;
     }
     if (previous) {
-      if (!leaf.allowedLevels.includes(previous.level)) return null;
-      if (leaf.repHashes[leaf.availableLevels.indexOf(previous.level)] !== previous.repHash) return null;
+      if (!leaf.allowedLevels.includes(previous.level)) return decline('carried-level');
+      if (leaf.repHashes[leaf.availableLevels.indexOf(previous.level)] !== previous.repHash) return decline('carried-level');
       fixedLevel[i] = previous.level;
       fixedCount++;
     } else {
-      if (!leaf.allowedLevels.includes(0) && leaf.allowedLevels.length === 0) return null;
+      if (!leaf.allowedLevels.includes(0) && leaf.allowedLevels.length === 0) return decline('carried-level');
       fixedLevel[i] = -1;
     }
   }
@@ -466,7 +495,7 @@ export function certifyCarriedLayout(
   // derived from the same build and no owned leaf changed. Fidelity is
   // relative to the newest leaf and is refreshed below every compile.
   const dag = reuseDag(options.reuse?.certificate, forest, leaves) ?? buildDag(forest, leaves, inputs, options.reuse?.certificate);
-  if (dag === null) return null;
+  if (dag === null) return decline('too-large');
   dag.fixed = { leaves: checkedLeaves, previous: checkedPrevious, level: fixedLevel };
   if (options.reuse) options.reuse.certificate = dag;
   const { nodes, roots } = dag;
@@ -527,7 +556,7 @@ export function certifyCarriedLayout(
   let extensions: Uint32Array[];
   if (fixedCount === n) {
     // Exactly one matching frontier, or none.
-    if (!rootsMatch) return null;
+    if (!rootsMatch) return decline('carried-cut');
     extensions = [Uint32Array.from(fixedLevel)];
   } else if (freeAreRootLeaves && rootsMatch) {
     // Every free leaf is an ownerless root that allows raw: each has exactly
@@ -597,7 +626,7 @@ export function certifyCarriedLayout(
       return result;
     };
     const combined = combineChildren(roots);
-    if (combined === null) return null;
+    if (combined === null) return decline('too-large');
     extensions = combined.map((assignment) => {
       const levels = new Uint32Array(n);
       for (const [id, level] of assignment) levels[forest.leaf(id)!.index] = level;
@@ -607,7 +636,7 @@ export function certifyCarriedLayout(
   const candidates = extensions
     .map((levels) => ({ levels, renderedTokens: forest.tokensForLevels(levels) }))
     .filter((candidate) => candidate.renderedTokens <= options.maxTokens);
-  if (candidates.length === 0) return null;
+  if (candidates.length === 0) return decline(extensions.length === 0 ? 'carried-cut' : 'over-budget');
   const witness = candidates.reduce((best, candidate) => candidate.renderedTokens < best.renderedTokens ? candidate : best);
 
   // Score through the same terminal evaluator the solver uses. It computes
@@ -629,7 +658,7 @@ export function certifyCarriedLayout(
   // by construction; churn must be zero too, else the global floors are not
   // proven zero and this single-family scoring could renormalize.
   if (!scored.feasible || scored.selected.continuityLoss !== 0 ||
-      scored.candidates.some((candidate) => candidate.cacheChurn !== 0)) return null;
+      scored.candidates.some((candidate) => candidate.cacheChurn !== 0)) return decline('carried-churn');
   const renderedTokens = scored.selected.renderedTokens;
   // Both true floors are now exactly zero. Scoring this one candidate cannot
   // renormalize either penalty or hide a floor witness.
@@ -744,5 +773,5 @@ export function certifyCarriedLayout(
     if (next === tangentAt) break;
     tangentAt = next;
   }
-  return null;
+  return decline('bound');
 }

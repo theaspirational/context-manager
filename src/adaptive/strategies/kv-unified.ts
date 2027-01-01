@@ -16,6 +16,7 @@ import {
 import { ExactKvUnifiedPolicySolver, frontierSignature, normalizeContinuityMultiplier, normalizePolicy, policyScore, type KvUnifiedWelfarePolicy } from '../kv-unified-policy.js';
 
 import type { KvUnifiedReuse } from '../kv-unified-reuse.js';
+import type { CertificateDecline } from '../kv-unified-certificate.js';
 import type { SubtreeSolveStats } from '../kv-unified-subtree.js';
 export type { KvUnifiedReuse } from '../kv-unified-reuse.js';
 
@@ -81,6 +82,9 @@ export interface KvUnifiedTimings {
   readonly forestMs: number;
   readonly forestDerived: boolean;
   readonly certificateMs: number;
+  /** Why the live solve's certificate declined, so that the full solver ran.
+   * Absent when it proved the carried layout or is off. */
+  readonly certificateDeclined?: CertificateDecline;
   readonly baseSolveMs: number;
   readonly demandMs: number;
   readonly demandSolves: number;
@@ -231,6 +235,7 @@ export class KvUnifiedStrategy implements FoldingSolver {
     this.signature = undefined;
     this.timings = {
       forestMs: t1 - t0, forestDerived: forest.derived, certificateMs: solver.lastCertificateMs, baseSolveMs: t2 - t1,
+      ...(solver.lastCertificateDeclined ? { certificateDeclined: solver.lastCertificateDeclined } : {}),
       demandMs: 0, demandSolves: 0, ...(solver.lastSubtreeStats ? { subtree: solver.lastSubtreeStats } : {}),
       ...(live ? { ceiling: { live, whatIfs: 0, gate: false, joint: false } } : {}),
     };

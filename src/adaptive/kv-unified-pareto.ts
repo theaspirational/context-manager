@@ -1,7 +1,7 @@
 import type { ChunkId } from './folding-strategy.js';
 import type { PickerInputs } from './picker.js';
 import { tailUnits } from './render-offsets.js';
-import { certifyCarriedLayout, type HysteresisCertificate } from './kv-unified-certificate.js';
+import { certifyCarriedLayout, type CertificateDecline, type HysteresisCertificate } from './kv-unified-certificate.js';
 import { TerminalPolicyEvaluator } from './kv-unified-terminal.js';
 import { PackedDagSolver } from './kv-unified-packed.js';
 import { SubtreeMemoSolver, type SubtreeSolveStats } from './kv-unified-subtree.js';
@@ -132,6 +132,9 @@ export class ParetoKvUnifiedPolicySolver {
   private bufferGapEmissions = false;
   /** Wall time of the last certificate attempt, succeeded or not. */
   lastCertificateMs = 0;
+  /** Why the last solve's certificate declined; null when it proved the
+   * carried layout or didn't run. */
+  lastCertificateDeclined: CertificateDecline | null = null;
   /** Set when the last solve ran the subtree-memoized engine; null when
    * another engine (or the certificate) decided. */
   lastSubtreeStats: SubtreeSolveStats | null = null;
@@ -161,11 +164,13 @@ export class ParetoKvUnifiedPolicySolver {
     options = { ...options };
     this.summaryMetricCache = new WeakMap();
     this.lastSubtreeStats = null;
+    this.lastCertificateDeclined = null;
     const internalHoles = this.forest.hasInternalProtectedHoles();
     const gapBearingOwnership = this.forest.gapBearingSummaryIds.length > 0;
     if (options.hysteresisCertificate) {
       const started = performance.now();
-      const certified = certifyCarriedLayout(this.inputs, this.forest, options);
+      const certified = certifyCarriedLayout(this.inputs, this.forest, options,
+        (reason) => { this.lastCertificateDeclined = reason; });
       this.lastCertificateMs = performance.now() - started;
       if (certified) return certified;
     }

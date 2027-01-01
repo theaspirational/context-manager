@@ -9,6 +9,7 @@ import { renderLayout } from '../../src/adaptive/render-offsets.js';
 import type { PickerInputs } from '../../src/adaptive/picker.js';
 import { MockChronicle, seededPolicyFixture } from './harness.js';
 import type { KvUnifiedReuse } from '../../src/adaptive/kv-unified-reuse.js';
+import { KvUnifiedStrategy } from '../../src/adaptive/strategies/kv-unified.js';
 
 function fixture(gaps = false): PickerInputs {
   const chronicle = new MockChronicle({ recallPairTokens: 55 });
@@ -294,4 +295,59 @@ test('a reused graph certifies as a fresh one does after leaf salience changes',
   assertCertifiedAlike(warm, cold, 'certified warm and cold alike');
   assertSameSelection(warm, cold, 'warm against cold');
   assertSameSelection(warm, full, 'warm against full');
+});
+
+test('the timings name the gate that declined, and nothing where the certificate held or is off (#250)', () => {
+  const inputs = fixture();
+  const forest = new CanonicalSummaryForest(inputs);
+  const base = { presentation: presentation(forest), adoptEpsilon: 2000, hysteresisCertificate: true };
+  const declined = (options: Partial<ParetoSolveOptions>, maxTokens = 400, solved = inputs) => {
+    const strategy = new KvUnifiedStrategy({ ...base, ...options });
+    const solve = () => strategy.solve(solved, { totalBudget: maxTokens, targetBudget: maxTokens, slack: 0 });
+    // The timings are there for a solve that then refuses its constraints, too.
+    if (solved.chunks.some((chunk) => chunk.lockedByAgent)) assert.throws(solve, /constraints are infeasible/);
+    else solve();
+    return strategy.lastTimings!.certificateDeclined;
+  };
+  const withLeaf = (leaf: { level: number; repHash: string }) => {
+    const leaves = new Map(base.presentation.leaves);
+    leaves.set('c0', { ...leaf, lastChangedSeq: 0 });
+    return { presentation: { currentSeq: 3, leaves } };
+  };
+  const edited = (edit: Partial<PickerInputs['chunks'][number]>): PickerInputs =>
+    ({ ...inputs, chunks: inputs.chunks.map((chunk, i) => i === 0 ? { ...chunk, ...edit } : chunk) });
+
+  assert.equal(declined({}), undefined, 'the certificate held');
+  assert.equal(declined({ hysteresisCertificate: false, presentation: undefined }), undefined, 'the certificate is off');
+  assert.equal(declined({ presentation: undefined }), 'no-presentation');
+  for (const adoptEpsilon of [undefined, 0, NaN]) assert.equal(declined({ adoptEpsilon }), 'no-epsilon', `${adoptEpsilon}`);
+  assert.equal(declined({}, -1), 'invalid-budget');
+  assert.equal(declined({}, 400, edited({ lockedByAgent: true, pinLevel: 1 })), 'constraint-conflict', 'locked raw and pinned at L1');
+  assert.equal(declined({}, 400, edited({ pinLevel: 1 })), 'carried-level', 'a pin moved the leaf off its accepted level');
+  assert.equal(declined(withLeaf({ level: 0, repHash: 'raw:stale' })), 'carried-level', 'the representation changed');
+  const mixed = presentation(forest, new Map([['c0', 1]]));
+  assert.equal(declined({ presentation: mixed }), 'carried-cut', 'half of an L1 folded, half raw');
+  // The same with a leaf the receipt doesn't hold: no extension matches.
+  const extendable = { currentSeq: 3, leaves: new Map(mixed.leaves) };
+  extendable.leaves.delete('c3');
+  assert.equal(declined({ presentation: extendable }), 'carried-cut');
+  assert.equal(declined({}, 250), 'over-budget');
+  const layout = renderLayout(inputs, new SummaryTree(inputs), new Map());
+  assert.equal(declined({ currentImmutablePrefixHash: 'same',
+    cache: { immutablePrefixHash: 'same', layout, markers: [] } }), 'carried-churn');
+  assert.equal(declined({ adoptEpsilon: Number.MIN_VALUE }), 'bound');
+});
+
+test('a solver used again forgets why its last certificate declined', () => {
+  const inputs = fixture();
+  const forest = new CanonicalSummaryForest(inputs);
+  const solver = new ParetoKvUnifiedPolicySolver(inputs, forest);
+  const options = { maxTokens: 400, adoptEpsilon: 2000, hysteresisCertificate: true };
+  solver.solve(options);
+  assert.equal(solver.lastCertificateDeclined, 'no-presentation');
+  solver.solve({ ...options, presentation: presentation(forest) });
+  assert.equal(solver.lastCertificateDeclined, null);
+  solver.solve(options);
+  solver.solve({ ...options, hysteresisCertificate: false });
+  assert.equal(solver.lastCertificateDeclined, null);
 });

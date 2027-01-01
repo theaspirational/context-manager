@@ -1016,6 +1016,42 @@ test('messages= counts the strategy view under a strategy with its own chunker',
   manager.close();
 });
 
+test('the plan-vs-actual line and its stats name why the certificate declined, and say nothing where it held (#250)', async () => {
+  const compile = async (kvUnified: Record<string, unknown>) => {
+    const selected = strategy({ kvUnified });
+    const stats: (string | undefined)[] = [];
+    const lines = await planVsActualLines(async () => {
+      const manager = await ContextManager.open({ path: STORE, strategy: selected });
+      const budget = { maxTokens: 10_000, reserveForResponse: 0 };
+      const turn = async (from: number, to: number) => {
+        for (let i = from; i < to; i++) manager.addMessage(i % 2 ? 'assistant' : 'user', [{ type: 'text', text: `turn ${i} ` + 'word '.repeat(30) }]);
+        await manager.compile(budget, undefined, { kvUnifiedImmutablePrefixHash: 'immutable-v1' });
+        stats.push(manager.getRenderStats()!.planVsActual!.certificateDeclined);
+      };
+      await turn(0, 12);
+      selected.beginKvUnifiedSubmission({ submissionId: 's1', requestHash: 'wire1', layoutHash: 'layout1' });
+      const markerCount = (selected as unknown as { kvUnifiedPendingMarkerUnitIndices: number[] }).kvUnifiedPendingMarkerUnitIndices.length;
+      selected.reportKvUnifiedAccepted({
+        submissionId: 's1',
+        acceptedAt: 1,
+        wireReceipt: {
+          requestHash: 'wire1',
+          markers: Array.from({ length: markerCount }, (_, ordinal) => ({ ordinal, prefixHash: `prefix-${ordinal}`, estimatedOffset: ordinal + 1 })),
+        },
+      });
+      await turn(12, 13);
+      manager.close();
+    });
+    rmSync(STORE, { recursive: true, force: true });
+    const logged = lines.map((line) => / certificateDeclined=(\S+)/.exec(line)?.[1]);
+    assert.deepEqual(logged, stats, `the line and the stats agree: ${lines.join('\n')}`);
+    return logged;
+  };
+  assert.deepEqual(await compile({ ...KV_UNIFIED, adoptEpsilon: 50 }), ['no-presentation', undefined], 'the append is certified');
+  assert.deepEqual(await compile({ ...KV_UNIFIED, adoptEpsilon: 1e-12 }), ['no-presentation', 'bound']);
+  assert.deepEqual(await compile({ ...KV_UNIFIED, adoptEpsilon: 50, hysteresisCertificate: false }), [undefined, undefined], 'off');
+});
+
 /** The [plan-vs-actual] lines logged while `fn` runs, read through a stand-in
  *  console: the line goes to console.error, or to console.warn with an overrun
  *  note when the emitter overruns the plan. Lines opening with a tag in
@@ -1063,7 +1099,7 @@ test('a kv-stable compile after a preview that solved with kv-unified logs no so
     manager.close();
   }, ['[picker-config-drift]']);
   assert.equal(lines.length, 2, `one line for each compile: ${JSON.stringify(lines)}`);
-  assert.match(lines[0]!, new RegExp(PVA_OPENING + String.raw` solver=kv-unified messages=3 compileMs=\d+ solveMs=\d+` + PVA_FLOOR + ' dryRun=true' + PVA_OVERRUN),
+  assert.match(lines[0]!, new RegExp(PVA_OPENING + String.raw` solver=kv-unified messages=3 compileMs=\d+ solveMs=\d+ certificateDeclined=no-presentation` + PVA_FLOOR + ' dryRun=true' + PVA_OVERRUN),
     'premise: the preview solved with kv-unified');
   assert.match(lines[1]!, new RegExp(PVA_OPENING + String.raw` solver=kv-stable messages=3 compileMs=\d+` + PVA_FLOOR + PVA_OVERRUN), 'the live kv-stable compile');
 });
@@ -1103,7 +1139,7 @@ test('a preview marks its plan-vs-actual line and its own stats dryRun, and a dr
   });
   assert.equal(preview!.stats?.planVsActual?.dryRun, true, "the preview's own stats are marked");
   assert.equal(lines.length, 3, `one line for each compile: ${JSON.stringify(lines)}`);
-  assert.match(lines[2]!, new RegExp(PVA_OPENING + String.raw` solver=kv-unified messages=3 compileMs=\d+ solveMs=\d+` + PVA_FLOOR + ' dryRun=true' + PVA_OVERRUN),
+  assert.match(lines[2]!, new RegExp(PVA_OPENING + String.raw` solver=kv-unified messages=3 compileMs=\d+ solveMs=\d+ certificateDeclined=no-presentation` + PVA_FLOOR + ' dryRun=true' + PVA_OVERRUN),
     "the preview's line");
 });
 

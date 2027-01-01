@@ -12233,6 +12233,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       // not added again here.
       const kt = m?.solver === 'kv-unified' ? this._lastKvUnified?.lastTimings : null;
       const solveMs = kt ? Math.round(kt.forestMs + kt.baseSolveMs + kt.demandMs) : undefined;
+      // Why that solve's certificate sent it to the full solver (#250).
+      const certificateDeclined = kt?.certificateDeclined;
       // What the label ceiling stopped in that solve (#252).
       const ceiling = ceilingMark(kt?.ceiling);
       // What a change of layout was priced at in dropped thinking (kv-unified's thinkingLambda).
@@ -12252,6 +12254,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         messages,
         compileMs,
         ...(solveMs !== undefined ? { solveMs } : {}),
+        ...(certificateDeclined ? { certificateDeclined } : {}),
         ...(ceiling ? { ceiling } : {}),
         ...(changePenalty > 0 ? { changePenalty } : {}),
         ...(dryRun ? { dryRun: true as const } : {}),
@@ -12266,6 +12269,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         ` (${pct >= 0 ? '+' : ''}${pct.toFixed(1)}%) budgetMet=${m?.budgetMet} exhausted=${m?.exhausted}` +
         ` moves=${m?.moves} solver=${m?.solver} messages=${messages} compileMs=${compileMs}` +
         (solveMs !== undefined ? ` solveMs=${solveMs}` : '') +
+        (certificateDeclined ? ` certificateDeclined=${certificateDeclined}` : '') +
         (ceiling ? ` ceiling=${ceiling}` : '') +
         (changePenalty > 0 ? ` changePenalty=${changePenalty}` : '') +
         (floor ? ` floor=${floor.floorTokens} hardBudget=${floor.hardBudget} queuedRelief=${queuedRelief}` : '') +

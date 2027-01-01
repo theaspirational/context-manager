@@ -3,6 +3,7 @@ import type { JsStore } from '@animalabs/chronicle';
 import type { Membrane, ContentBlock, NormalizedRequest, ToolDefinition } from '@animalabs/membrane';
 import type { StoredMessage, MessageId, Sequence } from './message.js';
 import type { FoldDiff } from '../adaptive/fold-diff.js';
+import type { CertificateDecline } from '../adaptive/kv-unified-certificate.js';
 import type {
   ContextEntry,
   TokenBudget,
@@ -1528,6 +1529,13 @@ export interface RenderStats {
      *  latent-demand ranking of the compile's final pick inside `compileMs`,
      *  in whole ms (`solveMs=`). */
     solveMs?: number;
+    /** Under `foldingStrategy: 'kv-unified'` only, where the hysteresis
+     *  certificate couldn't keep the accepted layout in the compile's final
+     *  pick, so the full solver ran: which of its conditions failed, `bound`
+     *  where the proof itself did (`certificateDeclined=`). Absent where the
+     *  certificate held or is off. See
+     *  `docs/kv-unified-hysteresis-certificate.md`. */
+    certificateDeclined?: CertificateDecline;
     /** Under `foldingStrategy: 'kv-unified'` only, where the label ceiling
      *  stopped a search in the compile's final pick (#252): `live` where the
      *  compile took the minimum-token cut, `joint` where the joint
