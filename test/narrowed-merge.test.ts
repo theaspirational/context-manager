@@ -732,7 +732,7 @@ describe('compressionMergeSplitFallback: what is no refusal narrows nothing', ()
       }
       await settle(g.fx);
       assert.deepEqual({ merged: merged(g), held: held(g) }, { merged: [[4, 5, 6]], held: [[1, 2, 3]] });
-      assert.equal(tried, { "a provider's policy block": 1, 'a safety error': 1 + 1 }[what] ?? 2 + 2, 'after its attempts, and after those of one more try once the other half landed');
+      assert.equal(tried, { "a provider's policy block": 1, 'a safety error': 1 + 1, 'a rejected request': 1 + 1 }[what] ?? 2 + 2, 'after its attempts, and after those of one more try once the other half landed');
       await g.fx.close();
     });
   }

@@ -1295,6 +1295,8 @@ class MergeDispositionRejection extends Error {
   refusalCategory?: string;
   /** Nothing was sent: the model is blocked for the merge (executeMerge). No attempt is counted, and no request hash is kept. */
   notSent?: boolean;
+  /** Nothing was sent: the request would be the one the provider rejected (RejectedMergeRequest). It counts as an attempt rejected the same way. */
+  repeated?: boolean;
   /** The fallback model is held for long (fallbackModelHeldUntil): its attempts end here, as its one-shot rung's do. */
   fallbackHeld?: boolean;
 
@@ -1354,6 +1356,9 @@ interface MergeQuarantineRecord {
   narrowed?: boolean;
   quarantinedAt: number;
 }
+
+/** The request a provider last rejected as a request (context_length, invalid_request, safety, unsupported): its hash, and the error's type. */
+interface RejectedMergeRequest { hash: string; errorType: string }
 
 // docs/compression-recall-curve-fallback-spec.md#trying-a-refused-group-again
 interface MergeAsk { model: string; parts: string; tries: number; landed?: boolean; at?: number }
@@ -2652,6 +2657,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
   protected mergeQueue: Array<{ level: SummaryLevel; sourceIds: string[]; attempts?: number; lastStopReason?: string; lastOutcome?: string; hadRefusal?: boolean; hadNonRefusal?: boolean; hadSafety?: boolean; refusedAlone?: boolean; triedAlone?: MergeAsk[]; fallbackModel?: boolean; blockedModel?: string; refusedRun?: string; again?: MergeAsk }> = [];
 
   private readonly mergesAskedAlone = new WeakMap<object, { ask: MergeAsk; runParts?: string }>();
+  /** By queue entry, in memory: after a restart the request is sent once more, as the provider's route may have been repaired. */
+  private readonly rejectedMergeRequests = new WeakMap<object, RejectedMergeRequest>();
   private noRetryFor?: string;
 
   /**
@@ -8900,8 +8907,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     this.writeMergeQueue(queue.map((item, i) => i === at ? updated : item));
     this.store?.sync();
     this.diag.warn(
-      `[autobiographical] L${updated.level} merge attempt ${updated.attempts}/${limit} rejected ` +
-        `(${rejection.outcome}${rejection.stopReason ? `, stop=${rejection.stopReason}` : ''}) — ` +
+      `[autobiographical] L${updated.level} merge attempt ${updated.attempts}/${limit} ` +
+        `${rejection.repeated ? 'not sent, its request being the one already rejected' : 'rejected'} (${rejection.outcome}${rejection.stopReason ? `, stop=${rejection.stopReason}` : ''}) — ` +
         `entry retained for retry${this.refusedMergeAsksAlone(updated) ? ', its sources alone' : ''}`,
     );
   }
@@ -10608,9 +10615,11 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         // path below has no attempt accounting — a hot retry loop (opus4
         // 2026-08-03: 442 context_length 400s at ~6s intervals, 2.7GB of
         // full-payload error logs). Route it through the same bounded
-        // attempts/quarantine policy as disposition rejections; the merge
+        // attempts/quarantine policy as disposition rejections. The merge
         // prompt halves its recall budget per attempt (see executeMerge),
-        // so each retry is a genuinely smaller request. The rule keys on the
+        // which makes a retry smaller only where there is history to cut. An
+        // attempt whose request would be the rejected one again is counted
+        // without being sent (RejectedMergeRequest). The rule keys on the
         // errorType, not on the membrane's retryable flag: everything else
         // (429, network, timeout, credentials, quota) pauses the lane.
         const membraneType = (error as { type?: unknown; retryable?: unknown }) ?? {};
@@ -10659,8 +10668,9 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         // 2026-08-06: 514 consecutive merge 500s across a week-long episode)
         // fails while other compression lands on its route and model, and at
         // COMPRESSION_PERSISTENT_FAILURES it goes through the
-        // bounded rejection policy, whose retries shrink the recall budget,
-        // giving the provider a genuinely different request. In an outage
+        // bounded rejection policy, whose retries shrink the recall budget
+        // where there is history to cut. They are sent even where they can't
+        // differ: this failure doesn't say the request was at fault. In an outage
         // nothing lands, so nothing is counted. A deferral by the caller's
         // provider admission made no call: it counts nothing and adds no
         // backoff, and the lane waits only on the admission's recheck
@@ -16368,8 +16378,9 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     // "189583 + 16000 > 200000" — after a lineage wipe returned 97 summaries
     // to the frontier and the prior-recall set ballooned). Halving the
     // recall budget per attempt makes each bounded retry (see the
-    // non-retryable branch in the tick catch) MEANINGFULLY smaller, so the
-    // pair converges instead of looping. attempts lives on the persisted
+    // non-retryable branch in the tick catch) MEANINGFULLY smaller while
+    // there is history to cut, so the pair converges instead of looping; a
+    // retry that comes out the same isn't sent. attempts lives on the persisted
     // queue entry; reference-equality on sourceIds scopes this to the
     // queue-driven path.
     const configuredRecallBudget = mergeSourceOnly ? 0 : (this.config.compressionRecallBudgetTokens ?? 100_000);
@@ -16766,6 +16777,18 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     try {
       // Request preparation may have run a host hook since the entry check.
       if (!mergeStillCurrent('its request is not sent')) return false;
+      // The provider rejected this very request on an earlier attempt and
+      // would again. A later attempt can still differ (less history, the
+      // sources alone, another model or token limit), so this one is counted
+      // as rejected the same way, unsent, and the attempts go on. Work an
+      // operator runs (externalWork) asks no provider.
+      const rejected = this.externalWork || !queued ? undefined : this.rejectedMergeRequests.get(queued);
+      if (rejected && rejected.hash === sha256Json(dispatchRequest)) {
+        const repeat = new MergeDispositionRejection(targetLevel, 'provider_error', rejected.hash, undefined, rejected.errorType);
+        repeat.repeated = true;
+        repeat.message = `L${targetLevel} merge not sent: the provider already rejected this request (${rejected.errorType})`;
+        throw repeat;
+      }
       let response: NormalizedResponse;
       try {
         sends++;
@@ -16989,6 +17012,13 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         this.diag.warn(`[autobiographical] ${error.message}; the merge stays queued until the hold is released`);
       } else if (!(error instanceof MergeDispositionRejection) && !withdrawn) {
         this.diag.error(`Failed to merge summaries into L${targetLevel}: ${describeCompressionFailure(error)}`);
+      }
+      // Kept for the entry, so an attempt that would repeat this request
+      // isn't sent. The request as first dispatched: a copy stripped of its
+      // reasoning is made from it again.
+      const errorType = compressionErrorType(error);
+      if (queued && errorType !== undefined && compressionFailureKind(error) === 'rejection' && !isCompressionPolicyBlock(error)) {
+        this.rejectedMergeRequests.set(queued, { hash: sha256Json(dispatchRequest), errorType });
       }
       if (withdrawn) logWithdrawn = true;
       else logError = boundFailureLogText(error instanceof Error ? error.message : String(error));

@@ -229,14 +229,14 @@ describe('a summary a merge-quarantine record holds, and the requests after it',
     return again;
   };
 
-  for (const [what, respond] of [
+  for (const [what, respond, calls = 2] of [
     ['cut off', CUT_SHORT],
     ['empty', () => answer('end_turn')],
     ['a tool call', () => answer('tool_use', [{ type: 'tool_use', id: 't', name: 'think', input: {} }])],
-    ['an error over the request length', TOO_LONG],
+    ['an error over the request length', TOO_LONG, 1], // the second attempt's request is the same, so it isn't sent
   ] as const) {
     it(`a merge that only ever ended in an answer that is ${what} says nothing about its text: every later request recalls its summaries`, async () => {
-      const { fx, l1s, said } = await endedBy(`unrefused-${what.replace(/\W+/g, '-')}`, {}, [respond, respond]);
+      const { fx, l1s, said } = await endedBy(`unrefused-${what.replace(/\W+/g, '-')}`, { mergeAttemptLimit: 2 }, Array(calls).fill(respond));
       assert.equal(said, false, 'the quarantine line claims nothing is left out');
       assertCarried(await fx.nextChunkRequest(), l1s, "the chunk's request");
       const before = fx.sent.length;

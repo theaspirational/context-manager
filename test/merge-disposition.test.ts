@@ -1324,3 +1324,121 @@ describe('merge lane: answers, holds and landings', () => {
     await fx.manager.close();
   });
 });
+
+describe('a merge request the provider rejected is not sent again', () => {
+  after(cleanup);
+
+  const rejected = (type: string): Error => Object.assign(new Error(`zz ${type}`), { type, retryable: false, httpStatus: 400 });
+  const settle = async (fx: Fixture): Promise<void> => {
+    for (let i = 0; i < 10 && fx.strategy.mergeQueueView().length > 0; i++) await fx.strategy.tick(ctx(fx.manager));
+  };
+  const text = (call: unknown): string => JSON.stringify((call as { messages: unknown }).messages);
+
+  for (const options of [{}, { compressionMergeSourceOnly: true }]) {
+    for (const type of ['context_length', 'invalid_request', 'unsupported']) {
+      it(`${type}, with no history to cut (${JSON.stringify(options)}): one call, then quarantine`, async () => {
+        const mock = scripted([{ error: rejected(type) }]);
+        const fx = await fixture(mock.membrane, options);
+        await settle(fx);
+        assert.equal(mock.calls.length, 1);
+        const [record] = fx.strategy.getMergeQuarantineStatus().records;
+        assert.deepEqual(record?.sourceIds, fx.sourceIds);
+        assert.equal(record?.attempts, 5, 'the attempts not sent are counted');
+        assert.equal(record?.lastErrorType, type);
+        await fx.manager.close();
+      });
+    }
+  }
+
+  it('safety: the second call is the last attempt, for the summaries themselves', async () => {
+    const mock = scripted([{ error: rejected('safety') }]);
+    const fx = await fixture(mock.membrane, { compressionMergeSourceOnly: true });
+    await settle(fx);
+    assert.equal(mock.calls.length, 2);
+    assert.ok(text(mock.calls[0]).includes('raw-0'));
+    assert.ok(!text(mock.calls[1]).includes('raw-0') && text(mock.calls[1]).includes('authored L1-100'));
+    assert.equal(fx.strategy.getMergeQuarantineStatus().records[0]?.refusedAlone, true);
+    await fx.manager.close();
+  });
+
+  it('a retry with less history is sent, one that cuts nothing more is not, and the sources alone still are', async () => {
+    const mock = scripted([{ error: rejected('context_length') }]);
+    const fx = await fixture(mock.membrane, {
+      compressionRecallBudgetTokens: 40_000, compressionMergeSourceOnlyFallback: true,
+    }, freshPath(), false);
+    const ids = fx.manager.getAllMessages().map((m) => m.id);
+    const seed = (id: string, tokens: number, ...rows: number[]): void => fx.strategy.seed({
+      id, level: 1, content: `authored ${id}`, tokens, sourceLevel: 0, sourceIds: rows.map((row) => ids[row]!),
+      sourceRange: { first: ids[rows[0]!]!, last: ids[rows.at(-1)!]! }, created: 1,
+    });
+    for (const row of [0, 1, 2]) seed(`L1-${row}`, 6_000, row);
+    seed('L1-100', 20, 4, 5);
+    seed('L1-101', 20, 6, 7);
+    fx.strategy.qMerge(2, ['L1-100', 'L1-101']);
+    for (let i = 0; i < 5; i++) await fx.strategy.tick(ctx(fx.manager));
+    // Budgets 40,000, 20,000, 10,000, 8,000 recall three summaries, three, one, one; the last attempt recalls none.
+    const recalled = mock.calls.map((call) => [0, 1, 2].filter((row) => text(call).includes(`authored L1-${row}"`)).length);
+    assert.deepEqual(recalled, [3, 1, 0]);
+    assert.equal(fx.strategy.getMergeQuarantineStatus().count, 1);
+    await fx.manager.close();
+  });
+
+  for (const [what, change, landsOn] of [
+    ['token limit', { compressionMaxTokens: 4096 }, MODEL],
+    ['model', { compressionModel: 'zz-model-b' }, 'zz-model-b'],
+  ] as const) {
+    it(`a changed ${what} makes it another request, which is sent`, async () => {
+      const mock = scripted([{ error: rejected('invalid_request') }, { stop: 'end_turn', text: 'merged' }]);
+      const fx = await fixture(mock.membrane, { compressionMergeSourceOnly: true });
+      await fx.strategy.tick(ctx(fx.manager));
+      Object.assign((fx.strategy as unknown as { config: object }).config, change);
+      await fx.strategy.tick(ctx(fx.manager));
+      assert.equal(mock.calls.length, 2);
+      assert.equal(fx.strategy.summariesView().find((s) => s.level === 2)?.provenance?.model, landsOn);
+      await fx.manager.close();
+    });
+  }
+
+  it('after a reopen it is sent once more, since the route may have been repaired', async () => {
+    const path = freshPath();
+    const mock = scripted([{ error: rejected('context_length') }]);
+    const fx = await fixture(mock.membrane, {}, path);
+    await fx.strategy.tick(ctx(fx.manager));
+    await fx.manager.close();
+    const strategy = new Probe({
+      compressionModel: MODEL, hierarchical: true, targetChunkTokens: 100_000, recentWindowTokens: 0,
+      headWindowTokens: 0, autoTickOnNewMessage: false, mergeThreshold: 99, quarantineAlarmIntervalMs: 0,
+    });
+    const manager = await ContextManager.open({ path, strategy, membrane: mock.membrane });
+    await settle({ ...fx, manager, strategy });
+    assert.equal(mock.calls.length, 2);
+    assert.equal(strategy.getMergeQuarantineStatus().count, 1);
+    await manager.close();
+  });
+
+  it('a network error says nothing about the request: the same one is sent again', async () => {
+    const network = Object.assign(new Error('zz network down'), { type: 'network', retryable: true });
+    const mock = scripted([{ error: network }, { error: network }, { stop: 'end_turn', text: 'merged' }]);
+    const fx = await fixture(mock.membrane, { compressionMergeSourceOnly: true });
+    const lane = fx.strategy as unknown as { compressionPause: { backoffUntil: number } };
+    for (let i = 0; i < 2; i++) {
+      await assert.rejects(() => fx.strategy.tick(ctx(fx.manager)), /zz network down/);
+      lane.compressionPause.backoffUntil = 0;
+    }
+    await fx.strategy.tick(ctx(fx.manager));
+    assert.deepEqual(mock.calls, [mock.calls[0], mock.calls[0], mock.calls[0]]);
+    assert.ok(fx.strategy.summariesView().some((s) => s.level === 2));
+    await fx.manager.close();
+  });
+
+  it('an operator can still export the merge and supply its text', async () => {
+    const mock = scripted([{ error: rejected('context_length') }]);
+    const fx = await fixture(mock.membrane);
+    await fx.strategy.tick(ctx(fx.manager));
+    const { item } = await fx.manager.exportMemoryRequest({ level: 2 });
+    const { applied } = await fx.manager.importExternalMemory(item, 'an operator merge', { by: 'operator' }, { apply: true });
+    assert.equal(applied, true);
+    assert.equal(mock.calls.length, 1);
+    await fx.manager.close();
+  });
+});

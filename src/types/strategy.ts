@@ -2430,7 +2430,11 @@ export interface AutobiographicalConfig {
    * persisted counter on the merge-queue entry; when the counter reaches
    * this limit the merge is dequeued into the durable merge quarantine
    * (never silently retried in a loop, never canonized). A provider's policy
-   * block ends the attempts sooner (`compressionFallbackModel`). With
+   * block ends the attempts sooner (`compressionFallbackModel`). An attempt
+   * whose request would be the same as the one the provider last rejected with
+   * an error about the request (too long, invalid, unsafe, unsupported), as
+   * where there is no history left to cut from it, counts without being sent
+   * (after a restart it is sent once more). With
    * `compressionMergeSplitFallback`, a group refused at the limit is tried in
    * smaller parts as well. Default: 5.
    *
@@ -2854,7 +2858,8 @@ export interface AutobiographicalConfig {
    * an ordinary provider error, and its ladder ended after the canonical and
    * source-only-final requests. For a merge, `mergeAttemptLimit` counts its
    * rejected attempts on the fallback, not its sends. Each run of the
-   * merge sends its request and, if the transport rejects the reasoning it
+   * merge sends its request (unless it was already rejected, see
+   * `mergeAttemptLimit`) and, if the transport rejects the reasoning it
    * carries, that request once more without it. A transient provider failure
    * (a 529, a timeout) pauses the lane, and the same request is sent again on
    * a later tick; it counts a rejected attempt only if it persists on that

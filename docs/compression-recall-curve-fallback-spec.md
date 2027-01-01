@@ -222,7 +222,8 @@ on any ladder.
 Without this handling the same `invalid_request` was an ordinary provider
 error, and its ladder ended after the canonical and source-only-final
 requests. For a merge, `mergeAttemptLimit` counts its rejected attempts on the
-fallback, not its sends. Each run of the merge sends its request and, if the
+fallback, not its sends. Each run of the merge sends its request (unless that
+request was already rejected, see Asking for a refused merge alone) and, if the
 transport rejects the reasoning it carries, that request once more without it.
 A transient provider failure (a 529, a timeout) pauses the lane, and the same
 request is sent again on a later tick; it counts a rejected attempt only if it
@@ -379,6 +380,15 @@ earlier ones met.
 An attempt that had nothing before its group shows the same where it sends the
 summaries themselves, as each retry of a refused merge does. One refused so is
 marked at once, and its later attempts stay as they were.
+
+An attempt whose request would be the one the provider last rejected with a
+request-attributable error (`context_length`, `invalid_request`, `safety`,
+`unsupported`) is counted as rejected the same way, and not sent: it would fail
+again. The requests themselves are compared, so an attempt with less history,
+for the sources alone, or on another model or token limit still goes out. The
+rejected request's hash is kept in memory (`rejectedMergeRequests`), so after a
+restart it is sent once more. A refusal by the model, an unusable answer or a
+transient failure stops no resend.
 
 A provider's policy block ends the blocked model's attempts, and that model is
 not asked again for the sources alone: the promise not to send it the merge
@@ -538,7 +548,9 @@ one where the group had its three, it is dropped unsent.
 - An outage or an overload keeps it queued, as any merge, and counts for
   nothing.
 - An answer cut off or empty, or another error, counts toward
-  `mergeAttemptLimit`; then the mark stands and the try is spent.
+  `mergeAttemptLimit`; then the mark stands and the try is spent. After an
+  error about the request, the attempts left count unsent, as above, since a
+  try's request has no history to cut.
 
 A try counts for the model that was last asked in it, not for the one it was
 queued for. A policy block uses up the group's tries on the model it came from,

@@ -325,8 +325,8 @@ describe('compression lifecycle: the ladder and its options', () => {
       await drain(manager);
       assert.deepEqual(
         rejected,
-        [[small, older, newest], [older, newest], [newest], [newest], [newest]],
-        'budgets of 32,000, 16,000 and 8,000, then the 8,000 floor twice, over earlier merges of 300, 7,800 and 7,800 tokens, oldest first',
+        [[small, older, newest], [older, newest], [newest]],
+        'budgets of 32,000, 16,000 and 8,000 (at the floor the request stays the same, so it is not sent again), over earlier merges of 300, 7,800 and 7,800 tokens, oldest first',
       );
       manager.close();
     });
