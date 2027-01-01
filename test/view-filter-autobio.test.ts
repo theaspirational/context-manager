@@ -2,7 +2,7 @@
  * `viewFilter` under the AutobiographicalStrategy — the resident's actual
  * memory machinery (review on #54, Anarchid majors 4/5).
  *
- * Two pins:
+ * Three pins:
  *
  *  1. The LIVE path is clean. With a filter installed, hidden messages never
  *     reach the summarizer's payloads, never appear in compiled output, and
@@ -18,6 +18,9 @@
  *     operation, not a filter. This pin exists so the limitation is a
  *     deliberate, visible contract rather than an unstated one; a future
  *     invalidation feature would update it knowingly.
+ *
+ *  3. A merged summary whose end messages a later filter hides keeps its
+ *     recall-curve fallback, and its header names messages still visible (#368).
  */
 import { describe, it, after } from 'node:test';
 import assert from 'node:assert';
@@ -159,5 +162,60 @@ describe('viewFilter under AutobiographicalStrategy', () => {
       'but a summary written from them does — the filter is not retroactive over derived memory',
     );
     await open2.close();
+  });
+
+  it('hiding the end messages of a merged summary keeps its fallback, and its header names messages still visible (#368)', async () => {
+    const path = freshPath();
+    const calls: string[] = [];
+    let refuse = false;
+    const membrane = {
+      complete: async (request: { messages: ApiMessage[] }) => {
+        calls.push(compiledText(request));
+        return refuse
+          ? { stopReason: 'refusal', content: [], usage: {} }
+          : { stopReason: 'end_turn', content: [t(`memory-${calls.length}`)], usage: {} };
+      },
+    };
+    const open = (viewFilter?: (m: { id: string }) => boolean) => ContextManager.open({
+      path,
+      strategy: new AutobiographicalStrategy({
+        compressionModel: 'test-compression-model',
+        targetChunkTokens: 50,
+        headWindowTokens: 0,
+        recentWindowTokens: 0,
+        l1HoldbackChunks: 0,
+        minChunkCharsForLLM: 0,
+        mergeThreshold: 2,
+        autoTickOnNewMessage: false,
+        recallHeaderTemplate: '{id} covers {first}..{last}',
+      }),
+      membrane: membrane as never,
+      viewFilter,
+    });
+    const add = (manager: ContextManager, from: number, to: number) => Array.from({ length: to - from }, (_, i) =>
+      manager.addMessage(i % 2 ? 'agent' : 'user', [t(`raw-${from + i} ` + 'word '.repeat(30))]));
+
+    // Two chunks, folded into memory-1 and memory-2, and those into memory-3.
+    const before = await open();
+    const ids = add(before, 0, 8);
+    await drain(before);
+    assert.equal(calls.length, 3, 'precondition: two summaries and their merge');
+    await before.close();
+
+    const hidden = new Set([ids[0]!, ids[7]!]);
+    const after = await open((m) => !hidden.has(m.id));
+    assert.match(compiledText(await after.compile()), new RegExp(`L2-\\d+ covers ${ids[1]}\\.\\.${ids[6]}`));
+
+    refuse = true;
+    calls.length = 0;
+    add(after, 8, 12);
+    for (let i = 0; i < 20 && calls.length < 2; i++) await after.tick();
+    assert.deepEqual(
+      calls.map((call) => call.match(/memory-\d/g)),
+      [['memory-3'], ['memory-1', 'memory-2']],
+      'the refused request is tried again with the merged summary shown as the two under it',
+    );
+    assert.ok(!calls.some((call) => /raw-[07] /.test(call)), 'no request carries a hidden message');
+    await after.close();
   });
 });
