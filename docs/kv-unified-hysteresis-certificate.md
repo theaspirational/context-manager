@@ -8,7 +8,10 @@ The certificate avoids Pareto label propagation when the existing
 `adoptEpsilon` rule provably selects the unchanged accepted presentation. A
 strategy built from a recipe has it on unless the recipe's `kvUnified` block
 says `hysteresisCertificate: false`, which runs the full solver on every
-compile. At the solver level (`ParetoSolveOptions`) the flag is still opt-in:
+compile. The proof needs a tolerance above 0, so at `adoptEpsilon: 0` the
+certificate declines every compile and the full solver runs, unless
+`thinkingLambda` adds a change cost to the tolerance.
+At the solver level (`ParetoSolveOptions`) the flag is still opt-in:
 an absent flag means off. A turn the certificate cannot prove (a changed
 ownership chain, pins or locks, cache churn, a forced budget transition, or
 one of the caps below) declines to the full solver and pays the proof's cost

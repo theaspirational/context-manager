@@ -20768,7 +20768,9 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       const configured = this.config.kvUnified;
       if (!configured) {
         throw new Error(
-          'foldingStrategy "kv-unified" requires a complete kvUnified configuration; live defaults are forbidden',
+          'foldingStrategy "kv-unified" requires a kvUnified configuration with every required field set; ' +
+            'only optional fields have defaults, such as policy.ageBandSteps (4), ' +
+            'hysteresisCertificate (true) and latentDemandMode ("joint")',
         );
       }
       this.refreshMergeQuarantine();
@@ -20781,8 +20783,11 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         // The certified hysteresis exit is on unless the recipe says
         // `hysteresisCertificate: false`. It only skips the full solve when it
         // proves the carried layout is the policy's choice, and declines to
-        // the full solver otherwise, so the default changes solve time, not
-        // the eligibility, adoption or fallback rules.
+        // the full solver otherwise, so the default leaves the eligibility,
+        // adoption and fallback rules as they are. A certified result proves
+        // the hysteresis policy, not identity with the bucketed solver's pick.
+        // The proof needs a tolerance above 0: at `adoptEpsilon: 0` it
+        // declines, unless a change cost (`changePenalty`, below) adds to it.
         hysteresisCertificate: configured.hysteresisCertificate ?? true,
         reuse: this.kvUnifiedReuse,
         continuityMultiplier: this.kvUnifiedContinuityMultiplier(continuityRelaxation),

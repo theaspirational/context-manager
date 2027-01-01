@@ -109,7 +109,9 @@ export type ParetoSolveOptions = ExactPolicySolveOptions & {
   /** `auto` (absent) and `subtree` run the subtree-memoized engine, `dag`
    * the packed DAG engine; `leaf` is the exact reference path. */
   engine?: 'auto' | 'leaf' | 'dag' | 'subtree';
-  /** Opt-in prototype: prove the hysteresis selection before propagating labels. */
+  /** Prove the hysteresis selection before propagating labels, which takes an
+   * `adoptEpsilon` above 0. Absent is off here; a strategy built from a recipe
+   * turns it on unless its `kvUnified` block says `false`. */
   hysteresisCertificate?: boolean;
   /** Diagnostic reference path; the normal DAG path uses packed storage. */
   storage?: 'packed' | 'objects';

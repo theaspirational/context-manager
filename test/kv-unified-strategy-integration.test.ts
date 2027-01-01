@@ -981,7 +981,8 @@ test('the hysteresis certificate is on unless the recipe says false', async () =
     rmSync(STORE, { recursive: true, force: true });
     return result;
   };
-  // Epsilon 0 can never be proven: the bound subtracts a roundoff allowance.
+  // The certificate declines at a tolerance of 0 (`epsilon <= 0`), and these
+  // compiles price no change that would add to it, so set one above 0.
   const byDefault = await certified({ ...KV_UNIFIED, adoptEpsilon: 50 });
   assert.equal(byDefault.certificate, true, 'no key: the append is certified');
   assert.ok(byDefault.certificateMs > 0, 'no key: the certificate ran');
@@ -1289,7 +1290,11 @@ test('kv-unified with no kvUnified configuration is refused by name', async () =
   });
   const manager = await ContextManager.open({ path: STORE, strategy: unconfigured });
   manager.addMessage('user', [{ type: 'text', text: 'fail closed' }]);
-  await assert.rejects(manager.compile(BUDGET), /requires a complete kvUnified configuration; live defaults are forbidden/);
+  await assert.rejects(manager.compile(BUDGET), {
+    message: 'foldingStrategy "kv-unified" requires a kvUnified configuration with every required field set; '
+      + 'only optional fields have defaults, such as policy.ageBandSteps (4), '
+      + 'hysteresisCertificate (true) and latentDemandMode ("joint")',
+  });
   manager.close();
 });
 

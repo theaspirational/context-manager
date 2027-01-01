@@ -13,8 +13,7 @@ forced transitions, warm-cache cases, or protected holes.
 This change accelerates the general solver. Every benchmark below disables
 `hysteresisCertificate`. No policy weights, budget wall, bucket sizes,
 adoption threshold, continuity multiplier, or label ceiling were relaxed.
-There is no solve deadline. No live runtime or resident configuration has
-been changed.
+There is no solve deadline.
 
 ## Implementation
 

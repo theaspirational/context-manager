@@ -1838,7 +1838,9 @@ export interface KvUnifiedConfig {
    * skip label propagation. Proves the exact hysteresis policy; it does not
    * guarantee identity with every bucketed approximate solve. On unless set
    * to `false`; the solver itself treats an absent flag as off, the strategy
-   * built from a recipe fills in `true`.
+   * built from a recipe fills in `true`. The proof needs a tolerance above 0:
+   * at `adoptEpsilon: 0` the certificate declines every compile, so the full
+   * solver runs, unless `thinkingLambda` adds a change cost to the tolerance.
    */
   hysteresisCertificate?: boolean;
   /**
@@ -3075,8 +3077,11 @@ export interface AutobiographicalConfig {
    */
   foldingStrategy?: 'flat-profile' | 'oldest-first' | 'kv-stable' | 'kv-unified';
 
-  /** Explicit, fail-closed kv-unified policy. Every field is required when
-   * foldingStrategy is `kv-unified`; there are no live defaults. */
+  /** Explicit, fail-closed kv-unified policy. The block is required when
+   * foldingStrategy is `kv-unified`, and so is each of its fields that isn't
+   * optional. Optional fields have defaults: for one, a strategy built from
+   * a recipe reads an absent `policy.ageBandSteps` as 4,
+   * `hysteresisCertificate` as true and `latentDemandMode` as 'joint'. */
   kvUnified?: KvUnifiedConfig;
 
   /**

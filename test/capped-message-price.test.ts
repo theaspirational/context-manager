@@ -648,7 +648,7 @@ describe('a capped message whose image the strip replaces is priced with that im
 });
 
 describe('kv-unified prices a capped tail message as it renders', () => {
-  // The integration tests' recipe (kv-unified refuses live defaults).
+  // The integration tests' recipe (kv-unified has no default block).
   const kvUnified = {
     policy: {
       alpha: 0.7, budgetLowRatio: 0.5, budgetHighRatio: 0.9, budgetUnderLambda: 10, budgetOverLambda: 10,
