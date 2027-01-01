@@ -307,7 +307,9 @@ describe('the carry rule, in the merge check', () => {
   });
 
   it('carries nothing below a merge threshold of 2, where no merge lands', () => {
-    const p = new Probe({ carryStrandedSummaries: true, mergeThreshold: 1 }).lay(RAGGED);
+    const p = new Probe({ carryStrandedSummaries: true }).lay(RAGGED);
+    // The constructor refuses such a threshold (#285), so it is set afterwards.
+    (p as unknown as { config: { mergeThreshold: number } }).config.mergeThreshold = 1;
     p.check();
     assert.deepEqual(p.carriedFrom('s'), []);
   });

@@ -41,6 +41,14 @@
 import { ContextManager, AutobiographicalStrategy } from '../src/index.js';
 import { flagValue, positionalArg, runsFromArgs, runsLine, RUN_VALUE_FLAGS, RUNS_USAGE } from './run-flags.js';
 
+/** The audit reads a store by the settings its resident ran with, a merge
+ *  threshold below 2 among them, which the constructor refuses (#285). */
+class AuditStrategy extends AutobiographicalStrategy {
+  readAtMergeThreshold(threshold: number): void {
+    this.config.mergeThreshold = threshold;
+  }
+}
+
 async function main(): Promise<void> {
   const args = process.argv.slice(2);
   const usage = 'Usage: audit-topology <store-path> [--namespace <ns>] [--json] [--carry-preview[=drain]]\n' +
@@ -64,18 +72,18 @@ async function main(): Promise<void> {
     console.error(`--carry-preview takes no value, or drain; got ${previewAs}`);
     process.exit(1);
   }
-  const strategy = new AutobiographicalStrategy({
+  const strategy = new AuditStrategy({
     adaptiveResolution: true,
     hierarchical: true,
     autoTickOnNewMessage: false,
     topologyPolicy: 'report',
     auditOnly: true,
-    mergeThreshold: runs.mergeThreshold,
     mergeMaxSourceSpanMessages: runs.mergeMaxSourceSpanMessages,
     mergeHoldSummaryIds: runs.mergeHoldSummaryIds,
     speculativeProduction: runs.speculativeProduction,
     carryStrandedSummaries: runs.carryStrandedSummaries,
   });
+  strategy.readAtMergeThreshold(runs.mergeThreshold);
   const membrane = { complete: async () => ({ content: [{ type: 'text', text: '[audit]' }] }) };
   const manager = await ContextManager.open({
     path: storePath, strategy, membrane: membrane as never, ...(namespace ? { namespace } : {}),

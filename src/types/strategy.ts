@@ -2422,8 +2422,9 @@ export interface AutobiographicalConfig {
    * can be that leave none of it alone; one whose hole a retried chunk or
    * merge will fill grows as the newest does. A demand from the picker
    * queues one of these groups too, a growing run's shorter rest included.
-   * Below 2, the merge check queues the oldest run's first `mergeThreshold`
-   * and a demand the longest in-range run's, which the merge refuses (#285).
+   * A whole number of at least 2: the strategy's constructor and
+   * `previewContext` throw a `TypeError` for any other value (#285). Unset
+   * takes the default.
    */
   mergeThreshold?: number;
   /**

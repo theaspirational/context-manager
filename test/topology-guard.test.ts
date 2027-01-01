@@ -241,7 +241,9 @@ describe('a crossed merge is refused at mint time', () => {
 
   test('at mergeThreshold 0 the empty group is refused once, and its record stands, holding the threshold pass back (#285)', async () => {
     const membrane = { complete: async () => ({ stopReason: 'end_turn', content: [{ type: 'text', text: 'merged' }] }) };
-    const { manager, p, ids: all, ctx } = await openProbe(STORES[9], membrane, 40, 0);
+    const { manager, p, ids: all, ctx } = await openProbe(STORES[9], membrane);
+    // The constructor refuses 0 (#285), so it is set afterwards.
+    (p as unknown as { config: { mergeThreshold: number } }).config.mergeThreshold = 0;
     const s = real(all);
     p.setChunks([s(0, 9), s(10, 19)]);
     p.setSummaries([l1r('a', s(0, 9)), l1r('b', s(10, 19))]);

@@ -315,12 +315,24 @@ class CompressionQuarantineUnreadableError extends Error {
 }
 
 /**
+ * Refuses a `mergeThreshold` that isn't a whole number of at least 2. Below 2
+ * a merge group holds fewer than two summaries: it is queued, refused as
+ * crossed, and getCompressionDebt() reads critical (#285). Unset (undefined or
+ * null) takes the default.
+ */
+function validateMergeThreshold(value: unknown): void {
+  if (value == null || (Number.isInteger(value) && (value as number) >= 2)) return;
+  const got = typeof value === 'string' ? JSON.stringify(value) : String(value);
+  throw new TypeError(`mergeThreshold must be a whole number of at least 2, got ${got}`);
+}
+
+/**
  * A merge record stands while every source is still present and unpaid.
  * A carry preserves the same memory, so a chain consisting only of carries
  * does not by itself resolve an authorization refusal. Queue admission
  * (which supplies no outcome) still requires actually unparented sources.
- * A record of no sources stands: it is the refusal of the empty group that
- * mergeThreshold 0 queues (#285).
+ * A record of no sources stands: it is the refusal of the empty group that a
+ * mergeThreshold of 0, accepted by earlier releases, queued (#285).
  */
 function mergeRecordStands(
   record: Pick<MergeQuarantineRecord, 'sourceIds'> & Partial<Pick<MergeQuarantineRecord, 'lastOutcome'>>,
@@ -2918,6 +2930,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     if (this.config.witnessedInstruction && this.config.compressionInstructions?.templates?.witnessedChunk !== undefined) {
       throw new TypeError('Conflicting witnessed instruction configuration');
     }
+    validateMergeThreshold(this.config.mergeThreshold);
     this.configProvenance = resolved.provenance;
     this.unreportedEffectiveConfig = this.config.logEffectiveConfig ? resolved : null;
     // The solver committed to at construction. buildPicker compares the live
@@ -3280,6 +3293,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
             Object.entries(overrides).filter(([, v]) => v !== undefined && v !== null),
           )
         : undefined;
+      // A restart would refuse it, so a preview does too.
+      validateMergeThreshold(cleaned?.mergeThreshold);
       if (cleaned && Object.keys(cleaned).length > 0) {
         this.config = { ...savedConfig, ...cleaned };
         // Both memoize config-derived values, so a swapped config must not see
