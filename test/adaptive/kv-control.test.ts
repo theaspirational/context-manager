@@ -58,6 +58,17 @@ test('under budget → pure append: no folds, zero perturbation, full cache', ()
   }
 });
 
+test('a turn that only un-folds, because the raw zone moved past a group it cut through, is a fold event', () => {
+  // Turn 12 folds with the raw zone (10–12) cutting through the group 6–11. At
+  // turn 13 chunk 10 has left the zone still raw, so every cut un-folds 6–9,
+  // and that cut is held in the [LW, HW] band.
+  const ch = buildChronicleWithChain({ chunkCount: 14, tokensPerChunk: 1000, mergeThreshold: 6, recallPairTokens: 200 });
+  const r = replayControlled(inputsOf(ch), { ...BASE, budgetTokens: 12_000, lowWatermark: 5_000, attendedWindowTokens: 3_000 });
+  assert.deepEqual(r.steps.slice(12).map((s) => s.renderedTokens), [3_400, 8_200], 'premise: 6–9 folded, then raw again');
+  assert.deepEqual(r.steps.filter((s) => s.folded).map((s) => s.now), [12, 13]);
+  assert.equal(r.foldEvents, 2);
+});
+
 test('flat zone and pins are never folded', () => {
   const ch = buildChronicleWithChain({ chunkCount: 90, tokensPerChunk: 1000, mergeThreshold: 6, recallPairTokens: 200 });
   // Pin a deep-old chunk that the controller would otherwise fold.
