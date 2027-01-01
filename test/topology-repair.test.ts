@@ -131,6 +131,57 @@ describe('planTopologyRepair', () => {
     assert.equal(detachOnly.remaining.length, 0);
   });
 
+  describe('a parent pointer stored as null counts as none', () => {
+    type Pointers = { parentId?: string | null; mergedInto?: string | null };
+    const nulls: Pointers[] = [{ parentId: null }, { mergedInto: null }, { parentId: null, mergedInto: null }];
+    /** The plan as it reads, whichever way a summary without a parent is stored. */
+    const plain = (plan: ReturnType<typeof planTopologyRepair>) => ({
+      ...plan,
+      result: { ...plan.result, summaries: plan.result.summaries.map((s) => Object.fromEntries(Object.entries(s).filter(([, value]) => value !== null))) },
+    });
+    /** Plans `summaries` with the pointers of `roots` absent, and checks that it is the same plan with them null. */
+    const samePlan = (summaries: RepairSummary[], records: RepairRecord[], roots: string[], n: number, mode: 'compact' | 'rebuild') => {
+      const absent = planTopologyRepair({ summaries, records, messages: msgs(n) }, { mode });
+      for (const pointers of nulls) {
+        const stored = summaries.map((s) => (roots.includes(s.id) ? { ...s, ...pointers } as RepairSummary : s));
+        const plan = planTopologyRepair({ summaries: stored, records, messages: msgs(n) }, { mode });
+        assert.deepEqual(plain(plan), plain(absent), JSON.stringify(pointers));
+      }
+      return absent;
+    };
+
+    test('#95 shape: the unlanded neighbours are adopted, and the plan needs no settling again (#344)', () => {
+      const under = [0, 2, 3, 4, 6];
+      const summaries = [
+        ...[0, 1, 2, 3, 4, 5, 6].map((i) => l1(`L1-${i}`, i * 10, i * 10 + 9, under.includes(i) ? 'L2-x' : undefined)),
+        up('L2-x', 2, under.map((i) => `L1-${i}`), 0, 69),
+      ];
+      const records = [0, 1, 2, 3, 4, 5, 6].map((i) => rec(`c-${i}`, i * 10, i * 10 + 9, `L1-${i}`));
+      const plan = samePlan(summaries, records, ['L1-1', 'L1-5', 'L2-x'], 70, 'compact');
+      assert.deepEqual(plan.adopted.map((a) => a.id).sort(), ['L1-1', 'L1-5']);
+      assert.equal(plan.detached.length, 0);
+      assert.equal(plan.resettled.line, undefined);
+      samePlan(summaries, records, ['L1-1', 'L1-5', 'L2-x'], 70, 'rebuild');
+    });
+
+    test('a fragment of a crossed root goes to the same neighbour', () => {
+      // L2-x, a root, also lists L1-4, which lies between L2-b (under L3) and L2-c (a root). The hole's owners have
+      // a parent, so L1-4 is re-homed: a root has no parent to share with either neighbour, and the first one stored takes it.
+      const summaries = [
+        ...[0, 1, 2, 3, 4, 5, 6, 7, 8].map((i) => l1(`L1-${i}`, i * 10, i * 10 + 9, ['L2-a', 'L2-a', 'L2-b', 'L2-b', 'L2-x', 'L2-c', 'L2-c', 'L2-x', 'L2-x'][i])),
+        up('L2-a', 2, ['L1-0', 'L1-1'], 0, 19, 'L3'),
+        up('L2-b', 2, ['L1-2', 'L1-3'], 20, 39, 'L3'),
+        up('L2-c', 2, ['L1-5', 'L1-6'], 50, 69),
+        up('L2-x', 2, ['L1-4', 'L1-7', 'L1-8'], 40, 89),
+        up('L3', 3, ['L2-a', 'L2-b'], 0, 39),
+      ];
+      const records = [0, 1, 2, 3, 4, 5, 6, 7, 8].map((i) => rec(`c-${i}`, i * 10, i * 10 + 9, `L1-${i}`));
+      const plan = samePlan(summaries, records, ['L2-c', 'L2-x', 'L3'], 90, 'compact');
+      assert.deepEqual(plan.rehomed.map((r) => `${r.id}>${r.into}`), ['L1-4>L2-b']);
+      assert.equal(plan.remaining.length, 0);
+    });
+  });
+
   test('a small hole deep inside a tower is closed by adopting its owner downward', () => {
     // L3 over L2-a (L1-0..L1-2) and L2-b (L1-4..L1-6); L1-3 is an unmerged root
     // sitting between them. The L3 (and only the L3) is crossed.

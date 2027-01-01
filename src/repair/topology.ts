@@ -262,7 +262,8 @@ interface View {
   leaves: (s: RepairSummary) => string[];
 }
 
-const parentOf = (s: RepairSummary): string | undefined => s.mergedInto ?? s.parentId;
+/** The summary `s` names as its parent. A pointer stored as null names none, as the loader reads it (`settleStoredSummaries`). */
+const parentOf = (s: RepairSummary): string | undefined => s.mergedInto ?? s.parentId ?? undefined;
 /**
  * A parent written with one source, the summary it carries up a level (`carriedFrom`): whole as it stands, where a merge left with one
  * source is not. One this repair gives a second source keeps the mark and is no carry while it has both (merge-runs.ts carriesItsSource).
@@ -270,7 +271,9 @@ const parentOf = (s: RepairSummary): string | undefined => s.mergedInto ?? s.par
 const carries = (s: RepairSummary): boolean => carriesItsSource(s);
 const setParent = (s: RepairSummary, id: string | undefined): void => {
   if (id === undefined) { delete s.mergedInto; delete s.parentId; return; }
-  if ('parentId' in s && s.mergedInto === undefined) s.parentId = id; else s.mergedInto = id;
+  // Always in `mergedInto`, where settling puts it: a plan that leaves it to `parentId` alone is settled again, and printed as a fault.
+  if (s.parentId != null) s.parentId = id;
+  s.mergedInto = id;
 };
 
 export function listedPositions(inputs: Pick<RepairInputs, 'messages'>): Map<string, number> {
