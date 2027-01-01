@@ -4,8 +4,9 @@ export const RUNS_USAGE =
   '    --merge-threshold <n>        mergeThreshold (6)\n' +
   '    --merge-max-span <n>         mergeMaxSourceSpanMessages (1500)\n' +
   '    --merge-hold <id,id,…>       mergeHoldSummaryIds (none)\n' +
-  '    --no-speculative-production  for a resident without adaptive resolution: its merge check reads L1 and L2 only\n' +
-  '                                 (speculativeProduction off; adaptive residents, connectome-host\'s default, have it on)\n' +
+  '    --no-speculative-production  for a resident with speculativeProduction off: its merge check reads L1 and L2 only\n' +
+  '                                 (off by default without adaptive resolution; adaptive residents,\n' +
+  '                                 connectome-host\'s default, have it on unless their recipe turns it off)\n' +
   '    --carry-stranded-summaries   for a resident with carryStrandedSummaries set: its merge check carries a summary\n' +
   '                                 no merge can take up a level (off unless given)';
 

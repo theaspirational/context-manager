@@ -412,17 +412,19 @@ This is the spec's archive write.
 
 L_k summaries for `k > 1` come from two complementary paths in V1:
 
-- **Speculative bottom-up pre-producer** (`config.speculativeProduction`,
-  default-on under `adaptiveResolution`): when a new L_k lands, if N
-  siblings now share a (would-be) L_{k+1} parent, the pre-producer
-  enqueues the L_{k+1} merge immediately. Walks all levels recursively so
-  the chain climbs as far as the source counts justify. Past
-  `maxSpeculativeL1s` unmerged L1s, L1 production ahead of it waits while
-  an L1 merge is queued, to keep cost-sensitive deployments honest.
+- **Speculative bottom-up pre-producer** (the merge check): when a new L_k
+  lands, if N siblings now share a (would-be) L_{k+1} parent, it enqueues
+  the L_{k+1} merge immediately. It always does so into L2 and L3.
+  `config.speculativeProduction` (default-on under `adaptiveResolution`)
+  makes it walk all levels, so the chain climbs as far as the source counts
+  justify (§7.2). Separately, past `maxSpeculativeL1s` unmerged L1s, L1
+  production ahead of it waits while an L1 merge is queued, to keep
+  cost-sensitive deployments honest.
 - **Reactive on `produce` op** (§3.8): if the picker requests an L_n the
   pre-producer hasn't reached yet (either because the deployment opted
   out, or because the speculation cap held it back), `handleProducedOps`
-  enqueues the merge so the next `tick()` makes it.
+  enqueues the merge so the next `tick()` makes it. Solvers differ in what
+  they request (§7.2).
 
 Both paths feed the same `mergeQueue`. Idempotency on `sourceHash` means
 the worst case for a duplicate enqueue is a no-op merge, not a divergent
@@ -589,7 +591,16 @@ These were debated during the rev-2 revision and are now locked unless implement
 
 1. **Slack default = 10%.** `compressionSlackRatio: 0.1`. Configurable. Conservative enough to leave headroom for small turn-over-turn fluctuations. Re-tune from real workload data after a few weeks of running.
 
-2. **Speculative production: background pre-producer, default-on.** When a new L_k summary lands, if N siblings exist that would share an L_{k+1} parent, the pre-producer enqueues the L_{k+1} summary immediately. Bottom-up, bounded, idempotent on `sourceHash`. Avoids first-fold latency at the cost of LLM tokens that may not be used. Disable via `config.speculativeProduction: false` for cost-sensitive deployments.
+2. **Speculative production: background pre-producer, default-on.** When a new L_k summary lands, if N siblings exist that would share an L_{k+1} parent, the pre-producer enqueues the L_{k+1} summary immediately. Bottom-up, bounded, idempotent on `sourceHash`. Avoids first-fold latency at the cost of LLM tokens that may not be used.
+
+   `config.speculativeProduction: false` narrows this; it does not turn it off. L1 compression and the merges into L2 and L3 still run ahead of need. Only L4 and above wait for a `produce` op, so the saving is small: at the default `mergeThreshold` (6), an L4 built from full groups stands for 216 L1s. What a compile gets by asking depends on the solver:
+
+   - `flat-profile` makes one request per compile, and can spend it on an L1 for messages still waiting for their chunk to close. A compile over budget then stays refused until that chunk closes.
+   - `oldest-first` requests only over the oldest messages. After one L4 there it requests an L5, which one L4 can't make.
+   - `kv-stable` requests L1s only, so nothing above L3 is built.
+   - `kv-unified` requests the merges it expects to free tokens (over budget, none where `pressureMergeMaxCandidates` is 0). A compile over budget is refused until they have run.
+
+   So the default stays on (#25). Turn it off only where the history will fit the budget with nothing folded deeper than L3.
 
 3. **`lockedByAgent` programmatic API in V1: set-only.**
    `AutobiographicalStrategy` exposes `lockChunk(id)` / `unlockChunk(id)`

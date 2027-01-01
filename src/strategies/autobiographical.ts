@@ -15834,9 +15834,9 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    * naturally cascades: 6 L1s → 1 L2; 6 L2s → 1 L3; 6 L3s → 1 L4; ...
    *
    * Only fires when `config.speculativeProduction` is true. Default true
-   * for adaptiveResolution=true, false otherwise. The non-speculative path
-   * (above) preserves the original L1→L2→L3 behavior for non-adaptive
-   * deployments.
+   * for adaptiveResolution=true, false otherwise. With it false, the path
+   * above still merges into L2 and L3 ahead of need; see the setting's doc
+   * in types/strategy.ts for what that leaves to a compile's requests.
    */
   protected checkMergeThresholdRecursive(): void {
     this.requireBranchMutation('checkMergeThresholdRecursive');

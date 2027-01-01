@@ -3108,10 +3108,30 @@ export interface AutobiographicalConfig {
   compressionSlackRatio?: number;
 
   /**
-   * Enable bottom-up speculative pre-production of higher-level summaries.
-   * When a new L_k summary is produced, if N siblings exist that would share
-   * an L_{k+1} parent, the L_{k+1} is enqueued for production immediately
-   * (no picker request needed). Default true when adaptiveResolution is on.
+   * Queue merges into L4 and above as soon as their sources are ready, without
+   * waiting for a compile to ask. L1 compression and the merges into L2 and L3
+   * run ahead of need whether this is on or off. Default true when
+   * adaptiveResolution is on, otherwise off.
+   *
+   * Cost: the summarizer calls that write L4 and above, some of which no
+   * compile may use. They are few: at the default mergeThreshold (6), an L4
+   * built from full groups stands for 216 L1s.
+   *
+   * Turn it off only where the history will fit the budget with nothing folded
+   * deeper than L3. Past that, a compile has to ask for what it needs, and
+   * what it gets depends on `foldingStrategy`:
+   *   - 'flat-profile' (default) asks for one summary per compile, and can
+   *     spend that on an L1 for messages still waiting for their chunk to
+   *     close. A compile over budget then stays refused until that
+   *     chunk closes.
+   *   - 'oldest-first' only asks for a summary over the oldest messages: after
+   *     one L4 there it asks for an L5, which one L4 can't make.
+   *   - 'kv-stable' asks for L1s only, so nothing above L3 is built.
+   *   - 'kv-unified' asks for the merges it expects to free tokens (over
+   *     budget, none where `pressureMergeMaxCandidates` is 0). A compile over
+   *     budget is refused (OverBudgetError) until they have run.
+   * With `carryStrandedSummaries`, off also means that only L1s are carried.
+   * Without adaptiveResolution no compile asks, so off means nothing above L3.
    */
   speculativeProduction?: boolean;
 
