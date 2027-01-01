@@ -70,7 +70,7 @@ export const KNOWN_FAILURES: readonly KnownFailure[] = [
   },
   {
     issue: '#457', kind: 'a compile is refused because its recent window starts among the results of a call', modes: FOLDING,
-    shownBy: inStore('autobiographical/hierarchical', [apart(3, 88, 3)]),
+    shownBy: inStore('knowledge/hierarchical', [apart(3, 88, 3)]),
   },
   {
     issue: '#457', kind: 'a compile is refused because its newest message, larger than the recent window, is folded', modes: ADAPTIVE,

@@ -11026,12 +11026,69 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     // are its own, and the compile's stay as they were.
     const outer = this.heldCommits;
     this.heldCommits = null;
+    this.windowFromCall = false;
     this.selects++;
     try {
       return this.selectOnce(store, budget, opts);
+    } catch (err) {
+      const entries = this.selectFromCall(store, budget, opts, err);
+      if (!entries) throw err;
+      return entries;
     } finally {
       this.heldCommits = outer;
     }
+  }
+
+  /** Set while selectFromCall starts the recent window at the calls: for a compile, or for a preview. */
+  private windowFromCall: 'compile' | 'preview' | false = false;
+  /** Whether the recent window last read starts among the results of a call (callBefore). */
+  private windowAmongResults = false;
+
+  /**
+   * The select made again after a refusal, for a recent window that starts on
+   * a later one of a message's results, each stored as its own message (#565).
+   * The tail then drops its leading results (emitRecentNewestFirst), and the
+   * compile is refused for them at any budget. Here the window starts at the
+   * calls instead (callBefore). Undefined where the first refusal stands: the
+   * window doesn't start so, this is refused too, or a listener selected in
+   * the middle of it.
+   *
+   * It runs dry, so the chunks, the queues and the saved levels stay as the
+   * refused select left them, and no summary depends on it. Calibration takes
+   * no sample of a compile sent so: the estimate kept is an earlier one's.
+   * Left refused:
+   * - Under kv-unified, whose receipts record the layout sent: a dry select
+   *   drafts none.
+   * - Without chunk records (KnowledgeStrategy), where each rebuild cuts the
+   *   chunks anew, so the moved window would cut them elsewhere.
+   */
+  protected selectFromCall(
+    store: MessageStoreView, budget: TokenBudget, opts: SelectOptions | undefined, refusal: unknown,
+  ): ContextEntry[] | undefined {
+    if (!(refusal instanceof OverBudgetError || refusal instanceof UncoveredDropError)) return undefined;
+    if (!this.chunkPersistenceEnabled || (this.config.adaptiveResolution && this.config.foldingStrategy === 'kv-unified')) return undefined;
+    if (!this.windowAmongResults) return undefined;
+    const preview = this._lastPreview;
+    const selects = this.selects;
+    let entries: ContextEntry[] | undefined;
+    this.windowFromCall = opts?.dryRun === true ? 'preview' : 'compile';
+    try {
+      entries = this.selectOnce(store, budget, { ...opts, dryRun: true });
+    } catch {
+      // The first refusal stands.
+    } finally {
+      this.windowFromCall = false;
+    }
+    // A listener's select in the middle of this one has left its own mode and pricing.
+    if (!entries || this.selects !== selects) {
+      this._lastPreview = preview;
+      return undefined;
+    }
+    if (opts?.dryRun !== true) {
+      this._lastRenderStats = this._lastSelectStats;
+      this._calibrationArmed = false;
+    }
+    return entries;
   }
 
   private selectOnce(store: MessageStoreView, budget: TokenBudget, opts?: SelectOptions): ContextEntry[] {
@@ -11300,6 +11357,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     }
     restore();
     this._lastPreview = undefined;
+    // selectFromCall doesn't send a window's messages twice: the refusal before it stands.
+    if (this.windowFromCall) throw new Error(failed);
     const entries = run('take', dryRun);
     if (!dryRun) {
       this._acrossFallbacks++;
@@ -12379,8 +12438,9 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       const changePenalty = m?.solver === 'kv-unified' ? Math.round(this.kvUnifiedChangePenalty) : 0;
       const messages = this._selectMessages;
       // Dry runs and previews log the line too, and skip work a live compile
-      // does, so a journal reader must be able to drop them.
-      const dryRun = this._dryRunSelect;
+      // does, so a journal reader must be able to drop them. A compile
+      // selectFromCall makes is sent, so it isn't one of them.
+      const dryRun = this._dryRunSelect && this.windowFromCall !== 'compile';
       r.planVsActual = {
         planned,
         actual,
@@ -23976,7 +24036,30 @@ export class AutobiographicalStrategy implements ResettableStrategy {
   }
 
   protected getRecentWindowStart(store: MessageStoreView): number {
-    return this.clampRecentStartToHolds(store, this.getUnheldRecentWindowStart(store));
+    const start = this.clampRecentStartToHolds(store, this.getUnheldRecentWindowStart(store));
+    const call = this.callBefore(store, start);
+    this.windowAmongResults = call !== undefined;
+    return this.windowFromCall ? call ?? start : start;
+  }
+
+  /**
+   * Where the message that made the calls starts, for a `start` on a later one
+   * of their results, each stored as its own message. Undefined anywhere else,
+   * and where that message didn't make every call the results up to `start`
+   * answer: those would be blanked as orphans, without a refusal.
+   */
+  private callBefore(store: MessageStoreView, start: number): number | undefined {
+    const messages = store.getAll();
+    const isResult = (m: StoredMessage | undefined): boolean => m !== undefined && this.hasToolResult(m) && !this.hasToolUse(m);
+    if (!isResult(messages[start])) return undefined;
+    let call = start - 1;
+    while (isResult(messages[call])) call--;
+    if (call < 0) return undefined;
+    // Ingress puts a split message's calls on its first shard (chunkIngressMessage).
+    call = bodyStart((k) => messages[k], call);
+    const calls = new Set(messages[call].content.flatMap((b) => (b.type === 'tool_use' ? [b.id] : [])));
+    const passed = messages.slice(call, start + 1).flatMap((m) => m.content);
+    return passed.every((b) => b.type !== 'tool_result' || calls.has(b.toolUseId)) ? call : undefined;
   }
 
   /**
@@ -25880,6 +25963,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       lastFrontierTokens: this.lastFrontierTokens,
       transitionBlocked: this.transitionBlocked,
       lastRenderStats: this._lastRenderStats,
+      uncoveredSite: this._uncoveredSite,
+      uncoveredDiag: this._uncoveredDiag,
       lastCompileEstimate: this._lastCompileEstimate,
       lastCompileInjected: this._lastCompileInjected,
       calibrationArmed: this._calibrationArmed,
@@ -25912,6 +25997,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       this.lastFrontierTokens = saved.lastFrontierTokens;
       this.transitionBlocked = saved.transitionBlocked;
       this._lastRenderStats = saved.lastRenderStats;
+      this._uncoveredSite = saved.uncoveredSite;
+      this._uncoveredDiag = saved.uncoveredDiag;
       this._lastCompileEstimate = saved.lastCompileEstimate;
       this._lastCompileInjected = saved.lastCompileInjected;
       this._calibrationArmed = saved.calibrationArmed;
