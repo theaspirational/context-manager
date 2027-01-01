@@ -7,6 +7,8 @@
   empty is dropped where it directly follows the one that took its results,
   under the same participant, and the compiled message lists it among its
   sources.
+  - Where one message makes several calls with the same id, the further
+    results gathered for that id still go in the order they came.
   - Any other message a move leaves empty still gets the placeholder, such as
     one with a message or a recall pair between it and its call.
   - Where this changes the request, cached prefixes past the first change

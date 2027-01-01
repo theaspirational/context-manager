@@ -122,6 +122,11 @@ for (const select of Object.keys(selects) as Array<keyof typeof selects>) {
       assert.deepEqual(named(compiled, ids), ['0', '1', '2 + 3', '4']);
     });
 
+    it('a stub for a result the store doesn\'t hold goes in its call\'s place', async () => {
+      const { compiled } = await compileOf(select, [asked, ['Claude', [call('q1'), call('q2')]], ['User', [result('q1')]], done]);
+      assert.deepEqual(shape(compiled).slice(2), ['User: result q1, result q2', 'Claude: All done.']);
+    });
+
     it('a message between the two results stays after both, with the placeholder where the second was', async () => {
       const { compiled, ids } = await compileOf(select, [
         asked,
@@ -173,32 +178,44 @@ for (const select of Object.keys(selects) as Array<keyof typeof selects>) {
       assert.equal(roles(compiled, 'Claude').at(-1), 'user');
     });
 
-    it('a result message is judged by itself: an image stripped from another one it is sent with doesn\'t mark it incomplete', async () => {
-      const shot = (id: string, data: string): ContentBlock => result(id, {
-        content: [{ type: 'image', source: { type: 'base64', mediaType: 'image/png', data } }],
+    for (const [which, later, judged] of [
+      ['the first', false, '2 incomplete + 3'],
+      ['both, for a newer image', true, '2 incomplete + 3 incomplete'],
+    ] as const) {
+      it(`each result message is judged by itself where images are stripped from ${which}`, async () => {
+        const image = (data: string): ContentBlock => ({ type: 'image', source: { type: 'base64', mediaType: 'image/png', data } } as ContentBlock);
+        const shot = (id: string, data: string): ContentBlock => result(id, { content: [image(data)] });
+        const stored: Stored = [
+          asked,
+          ['Claude', [call('q1'), call('q2')]],
+          ['User', [shot('q1', 'AAAA')]],
+          ['User', [shot('q2', 'BBBB')]],
+          done,
+        ];
+        if (later) stored.push(['User', [image('CCCC')]]);
+        const { compiled, ids } = await compileOf(select, stored, { maxLiveImages: 1 });
+        const sent = JSON.stringify(compiled.messages);
+        assert.deepEqual([sent.includes('AAAA'), sent.includes('BBBB')], [false, !later], 'premise: the older images are stripped');
+        assert.deepEqual(named(compiled, ids)[2], judged);
       });
-      const { compiled, ids } = await compileOf(select, [
-        asked,
-        ['Claude', [call('q1'), call('q2')]],
-        ['User', [shot('q1', 'AAAA')]],
-        ['User', [shot('q2', 'BBBB')]],
-        done,
-      ], { maxLiveImages: 1 });
-      assert.ok(!JSON.stringify(compiled.messages).includes('AAAA'), 'premise: the older image is stripped');
-      assert.deepEqual(named(compiled, ids)[2], '2 incomplete + 3');
-    });
+    }
 
-    it('results that shared a raw replay form give it up where the new order parts them', async () => {
-      const raw = { rawXml: '<function_results>q1 and q3</function_results>' };
-      const { compiled, ids } = await compileOf(select, [
-        asked,
-        ['Claude', [call('q1'), call('q2'), call('q3')]],
-        ['User', [result('q1', raw), result('q3', raw)]],
-        ['User', [result('q2')]],
-        done,
-      ]);
-      assert.deepEqual(compiled.messages[2]!.content, [result('q1'), result('q2'), result('q3')]);
-      assert.deepEqual(named(compiled, ids)[2], '2 + 3');
-    });
+    for (const [how, first, second] of [
+      ['parts them', ['q1', 'q3'], 'q2'],
+      ['turns them round', ['q2', 'q1'], 'q3'],
+    ] as const) {
+      it(`results that shared a raw replay form give it up where the new order ${how}`, async () => {
+        const raw = { rawXml: '<function_results>two results</function_results>' };
+        const { compiled, ids } = await compileOf(select, [
+          asked,
+          ['Claude', [call('q1'), call('q2'), call('q3')]],
+          ['User', first.map((id) => result(id, raw))],
+          ['User', [result(second)]],
+          done,
+        ]);
+        assert.deepEqual(compiled.messages[2]!.content, [result('q1'), result('q2'), result('q3')]);
+        assert.deepEqual(named(compiled, ids)[2], '2 + 3');
+      });
+    }
   });
 }

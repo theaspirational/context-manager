@@ -24631,7 +24631,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    *     placeholder text block.
    *
    * Where the repair moves or stubs a result into an entry that already
-   * holds results, that cycle's results there go in their calls' order.
+   * holds results, that cycle's results there go in their calls' order; the
+   * further results gathered for a reused id keep the order they came in.
    *
    * An entry holding a tool cycle of its own is judged in parts
    * (cycleParts), and its parts fold back into the one entry, with any entry
@@ -24699,9 +24700,10 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    * goes out as a user turn, or on a block of the participant whose turn the
    * placeholder was.
    * Any other gets a placeholder: something stands between it and its result,
-   * and a request without it could end on the agent's own turn, which a model
-   * that takes no prefill refuses. The strategy can't tell which turns are
-   * the agent's: the host names the agent to the formatter.
+   * or another participant's message holds that result, and a request without
+   * it could end on the agent's own turn, which a model that takes no prefill
+   * refuses. The strategy can't tell which turns are the agent's: the host
+   * names the agent to the formatter.
    */
   private dropMovedFrom(entries: ContextEntry[]): void {
     const namedBy = (entry: ContextEntry): MessageId[] =>
@@ -25016,8 +25018,9 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    *    brings a replaced result back. Where the repair moves a batch's
    *    results (part of a batch whose results are split across messages, or
    *    all of one when a recall pair or pin comes between the calls and their
-   *    results), it sends that cycle's results in call order, so the
-   *    render's order can differ, while still sending at most N whole.
+   *    results), it sends that cycle's results in call order (a reused id's
+   *    further results aside), so the render's order can differ, while still
+   *    sending at most N whole.
    *  - `inputCap`: `toolUseInputMaxTokens`. A `tool_use` input over it is
    *    truncated by its own size alone (see prunedForSend).
    * Memoized per listing and per the two settings, a map of limits by its
