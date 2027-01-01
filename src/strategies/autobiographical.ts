@@ -11037,6 +11037,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       const mergeView: MergeOfferView = {};
       const adaptive = (dry: boolean): ContextEntry[] =>
         this.selectAdaptive(store, budget, dry === dryRun ? opts : { ...opts, dryRun: dry }, mergeView);
+      const prevCacheKeys = this._prevCacheKeys;
       try {
         return this.withRoomForStubs(() => this.selectByWindowRule(store, adaptive, dryRun));
       } catch (err) {
@@ -11050,6 +11051,9 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         // recorded mustn't stand in for a retry that refuses before recording
         // its own (previewContext reads _lastPreview).
         this._lastPreview = undefined;
+        // Nor may its markers: the retry's compare with the last request
+        // returned.
+        this._prevCacheKeys = prevCacheKeys;
         return this.withRoomForStubs(() => this.selectByWindowRule(store, adaptive, dryRun));
       } finally {
         // The last solver is retained for timings, not its durable offer view.
@@ -11068,6 +11072,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       pricing.stubReserve = undefined;
       pricing.stubTokens = undefined;
     }
+    const prevCacheKeys = this._prevCacheKeys;
     try {
       return select();
     } catch (err) {
@@ -11078,6 +11083,9 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       pricing.stubReserve = stubs;
       pricing.stubTokens = undefined;
       this._lastPreview = undefined;
+      // The stubs are counted after the markers are placed, so the refused
+      // attempt has recorded its own keys as the last request's.
+      this._prevCacheKeys = prevCacheKeys;
       try {
         return select();
       } catch (retryErr) {
@@ -19703,8 +19711,9 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    * Per-entry cache identities (participant + content bytes) of the last
    * request this strategy returned, used to find the measured stable-prefix
    * boundary, which the fold diff also reports. A select that throws puts the
-   * previous ones back (select). In-memory only: after a restart the first
-   * compile falls back to seam placement.
+   * previous ones back (select), and one that runs again after a refused
+   * attempt puts them back first (selectPath, withRoomForStubs). In-memory
+   * only: after a restart the first compile falls back to seam placement.
    */
   protected _prevCacheKeys?: string[];
 
