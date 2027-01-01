@@ -1197,6 +1197,42 @@ test('a dry select logs no continuity-relaxation line, and a committing compile 
   }
 });
 
+test('a continuity relaxation that expires past the range of a Date applies, and its line gives the number (#348)', async () => {
+  const lines: string[] = [];
+  const { error } = console;
+  console.error = (...args: unknown[]) => {
+    if (typeof args[0] === 'string' && args[0].startsWith('[kv-continuity-relaxation]')) lines.push(args[0]);
+    else error(...args);
+  };
+  const selected = strategy();
+  const manager = await ContextManager.open({ path: STORE, strategy: selected });
+  try {
+    manager.addMessage('user', [{ type: 'text', text: 'hello' }]);
+    const compile = async (multiplier: number, expiresAt: number) => {
+      await manager.compile({ maxTokens: 10_000, reserveForResponse: 0 }, undefined, {
+        kvUnifiedContinuityRelaxation: { reason: 'infrastructure', multiplier, expiresAt },
+      });
+      return (selected as unknown as { _lastKvUnified: { options: { continuityMultiplier?: number } } })
+        ._lastKvUnified.options.continuityMultiplier;
+    };
+    const lastDate = 8_640_000_000_000_000;
+    assert.equal(await compile(0.5, lastDate), 0.5);
+    assert.equal(await compile(0.5, lastDate + 1), 0.5);
+    assert.equal(await compile(0.5, Number.MAX_SAFE_INTEGER), 0.5);
+    // A multiplier of 1 needs no future expiry, so the range's other end counts too.
+    assert.equal(await compile(1, -lastDate - 1), 1);
+    assert.deepEqual(lines.map((line) => /expiresAt=(\S+)/.exec(line)?.[1]), [
+      '+275760-09-13T00:00:00.000Z',
+      '8640000000000001',
+      '9007199254740991',
+      '-8640000000000001',
+    ]);
+  } finally {
+    manager.close();
+    console.error = error;
+  }
+});
+
 const BUDGET = { maxTokens: 10_000, reserveForResponse: 0 };
 const PREFIX = { kvUnifiedImmutablePrefixHash: 'immutable-v1' };
 const NO_DRAFT = /No kv-unified presentation draft is available for submission/;

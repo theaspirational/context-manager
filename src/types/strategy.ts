@@ -884,7 +884,9 @@ export interface SelectOptions {
   /** Audited, expiring continuity relaxation for disruptive transitions.
    * Invalid or expired values fail closed to normal continuity weight. A
    * committing select logs the relaxation it applies, or that it rejected
-   * one; a dry select logs neither, since a dry run isn't the live state. */
+   * one; a dry select logs neither, since a dry run isn't the live state.
+   * `expiresAt` is in epoch milliseconds: any finite time still to come is
+   * valid, and the log line gives one past a Date's range as the number. */
   kvUnifiedContinuityRelaxation?: {
     reason: 'surgery' | 'budget-transition' | 'infrastructure';
     multiplier: number;
