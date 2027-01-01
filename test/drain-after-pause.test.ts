@@ -16,6 +16,8 @@ import { join } from 'node:path';
 import { JsStore } from '@animalabs/chronicle';
 import { ContextManager, AutobiographicalStrategy } from '../src/index.js';
 
+const held = () => Object.assign(new Error('zz held'), { type: 'rate_limit', retryable: true, providerAdmission: 'deferred' });
+
 const rateLimited = (retryAfterMs?: number) =>
   Object.assign(new Error('zz rate limited'), { type: 'rate_limit', httpStatus: 429, retryable: true, ...(retryAfterMs !== undefined ? { retryAfterMs } : {}) });
 
@@ -24,8 +26,8 @@ async function settle(): Promise<void> {
   for (let i = 0; i < 50; i++) await new Promise((resolve) => setImmediate(resolve));
 }
 
-/** A manager whose provider throws each of `failures` in turn (a promise, once it resolves), then answers. */
-async function open(t: TestContext, failures: unknown[], options: { auto?: boolean } = {}) {
+/** A manager whose provider throws each of `failures` in turn (a promise, once it resolves; it answers for null), then answers. */
+async function open(t: TestContext, failures: unknown[], options: { auto?: boolean; merges?: boolean } = {}) {
   const logged: string[] = [];
   t.mock.method(console, 'error', (...args: unknown[]) => { logged.push(args.map(String).join(' ')); });
   t.mock.method(console, 'warn', (...args: unknown[]) => { logged.push(args.map(String).join(' ')); });
@@ -38,7 +40,8 @@ async function open(t: TestContext, failures: unknown[], options: { auto?: boole
     recentWindowTokens: 0,
     minChunkCharsForLLM: 0,
     l1HoldbackChunks: 0,
-    hierarchical: false,
+    hierarchical: options.merges ?? false,
+    mergeThreshold: 2,
     autoTickOnNewMessage: options.auto ?? true,
   });
   const left = [...failures];
@@ -46,7 +49,8 @@ async function open(t: TestContext, failures: unknown[], options: { auto?: boole
   const membrane = {
     complete: async () => {
       calls.push(Date.now());
-      if (left.length > 0) throw await left.shift();
+      const failure = await left.shift();
+      if (failure) throw failure;
       return { stopReason: 'end_turn', content: [{ type: 'text', text: 'A summary of the chunk.' }] };
     },
   };
@@ -209,7 +213,6 @@ describe('the background drain after a pause of the lane', () => {
   });
 
   it('logs a provider admission\'s hold once, however often it asks again', async (t) => {
-    const held = () => Object.assign(new Error('zz held'), { type: 'rate_limit', retryable: true, providerAdmission: 'deferred' });
     const fx = await pausedDrain(t, held(), held(), held());
     await fx.pass(30_000);
     await fx.pass(30_000);
@@ -217,6 +220,21 @@ describe('the background drain after a pause of the lane', () => {
     assert.equal(fx.logged.filter((line) => line.includes('zz held')).length, 1, fx.logged.join('\n'));
     await fx.pass(30_000);
     assert.equal(fx.queued(), 0);
+  });
+
+  it('logs the hold of a merge once too', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1_000_000 });
+    // Two chunks are summarized, then their merge is held.
+    const fx = await open(t, [null, null, held(), held(), held()], { merges: true });
+    fx.add(8);
+    await fx.pass(0);
+    assert.deepEqual([fx.calls.length, fx.queued()], [3, 0], 'premise: both chunks are summarized, and the merge was tried');
+    await fx.pass(30_000);
+    await fx.pass(30_000);
+    assert.equal(fx.calls.length, 5, 'premise: it asked again twice');
+    assert.equal(fx.logged.filter((line) => line.includes('zz held')).length, 1, fx.logged.join('\n'));
+    await fx.pass(30_000);
+    assert.equal(fx.calls.length, 6, 'the merge goes on');
   });
 
   it('does nothing after the strategy is let go of', (t) => endsQuietly(t, (fx) => {

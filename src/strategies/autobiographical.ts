@@ -10260,10 +10260,11 @@ export class AutobiographicalStrategy implements ResettableStrategy {
   }
 
   /**
-   * Run `resume`, the background drain's next tick, at `until`, the end of
-   * the lane's pause. One timer at a time: a later pause, or a release of
-   * this one, sets it anew. It doesn't keep the process alive, and it goes
-   * with the generation (endGeneration).
+   * Run `resume`, the background drain's next tick, at `until`: the end of
+   * the lane's pause, or, while another tick is in flight, the time to look
+   * again. One timer at a time: a later pause, or a release of this one, sets
+   * it anew. It doesn't keep the process alive, and it goes with the
+   * generation (endGeneration).
    */
   private resumeDrainAt(until: number, resume: () => void): void {
     this.forgetDrainAfterPause();
@@ -17073,9 +17074,10 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       const withdrawn = compressionFailureKind(error) === 'abort';
       // Disposition rejections already warned + receipted above — don't
       // double-log them as crashes; tick() consumes them for retry policy.
+      // A provider admission's hold is no failure: tick()'s pause warns of it, once.
       if (error instanceof MergeHoldDiscard) {
         this.diag.warn(`[autobiographical] ${error.message}; the merge stays queued until the hold is released`);
-      } else if (!(error instanceof MergeDispositionRejection) && !withdrawn) {
+      } else if (!(error instanceof MergeDispositionRejection) && !withdrawn && !isAdmissionDeferral(error)) {
         this.diag.error(`Failed to merge summaries into L${targetLevel}: ${describeCompressionFailure(error)}`);
       }
       if (withdrawn) logWithdrawn = true;
