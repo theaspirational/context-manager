@@ -5717,18 +5717,22 @@ describe("a host's withdrawal of a compression call (CompressionWithdrawn)", () 
   });
 
   /**
-   * Two managers on one store tick at once. The first's call for the first
+   * Two managers on one store tick beside each other. The first's call for the first
    * chunk fails with `errors` in turn, one a call, while the second waits on it.
+   * With `exporting`, that manager runs an operator's export of the chunk in
+   * place of its tick.
    */
-  async function tickBesideWithdrawal(errors: Error[], sameMembrane: boolean) {
+  async function tickBesideWithdrawal(errors: Error[], sameMembrane: boolean, exporting?: 'producer' | 'waiter') {
     const answer = () => response('end_turn', 'zz summary by the waiter');
     let release!: () => void;
     const gate = new Promise<void>((resolve) => { release = resolve; });
     let producerCalls = 0;
+    let callOut = false;
     const waiterRequests: string[] = [];
     const producerMembrane = {
       complete: async () => {
         const error = errors[producerCalls++];
+        callOut = true;
         await gate;
         if (error) throw error;
         return answer();
@@ -5742,7 +5746,12 @@ describe("a host's withdrawal of a compression call (CompressionWithdrawn)", () 
       recentWindowTokens: 0, headWindowTokens: 0, l1HoldbackChunks: 0, autoTickOnNewMessage: false,
       minChunkCharsForLLM: 0, mergeThreshold: 99, compressionRefusalCurveFallbacks: 0,
     });
-    const first = await ContextManager.open({ path: freshPath(), strategy: strategy(), membrane: producerMembrane });
+    const producer = strategy();
+    // An export's stand-in for the provider answers at once: hold it as the producer's membrane is held.
+    const external = producer as unknown as { runExternalWork(work: unknown, ctx: unknown, by: unknown, complete: (request: unknown) => Promise<unknown>): Promise<void> };
+    const runExternalWork = external.runExternalWork.bind(producer);
+    external.runExternalWork = (work, ctx, by, complete) => runExternalWork(work, ctx, by, async (request) => { callOut = true; await gate; return complete(request); });
+    const first = await ContextManager.open({ path: freshPath(), strategy: producer, membrane: producerMembrane });
     for (let i = 0; i < 12; i++) first.addMessage(i % 2 ? 'Claude' : 'User', [{ type: 'text', text: `raw-${i} ` + 'substantive '.repeat(12) }]);
     const waiter = strategy();
     const second = await ContextManager.open({
@@ -5752,10 +5761,16 @@ describe("a host's withdrawal of a compression call (CompressionWithdrawn)", () 
     const head = () => view.chunks[view.compressionQueue[0]!]?.messages[0]?.id;
     const joined = head();
     assert.ok(joined !== undefined && view.compressionQueue.length >= 2, 'premise: a chunk waits behind the joined one');
+    const chunkRecordId = view.chunks[view.compressionQueue[0]!]!.recordId!;
+    const start = (manager: ContextManager, role: 'producer' | 'waiter'): Promise<unknown> =>
+      exporting === role ? manager.exportMemoryRequest({ chunkRecordId }) : manager.tick();
     const joins = observeInFlightJoins();
-    let ticks: Promise<PromiseSettledResult<void>[]>;
+    let ticks: Promise<PromiseSettledResult<unknown>[]>;
     try {
-      ticks = Promise.allSettled([first.tick(), second.tick()]);
+      const producing = start(first, 'producer');
+      producing.catch(() => {});
+      await until(() => callOut, "the first manager's call");
+      ticks = Promise.allSettled([producing, start(second, 'waiter')]);
       await until(() => joins.count() >= 1, "the second manager to join the first one's call");
     } finally {
       joins.restore();
@@ -5775,6 +5790,7 @@ describe("a host's withdrawal of a compression call (CompressionWithdrawn)", () 
   for (const [label, errors] of [
     ['a withdrawal', () => [new MaintenanceWithdrawnError()]],
     ["the host's cancellation of the call", () => [Object.assign(new Error('zz cancelled'), { name: 'AbortError' })]],
+    ["membrane's own cancellation error", () => [abortError()]],
     ['a withdrawal of the fallback-model run after a policy block', () => [policyBlock(), new MaintenanceWithdrawnError()]],
   ] as Array<[string, () => Error[]]>) {
     it(`${label} on another membrane is not the waiting manager's: its tick resolves, and its next tick makes its own call (#391)`, async () => {
@@ -5799,6 +5815,36 @@ describe("a host's withdrawal of a compression call (CompressionWithdrawn)", () 
       }
     });
   }
+
+  it("an operator's export on one manager doesn't reject the tick of another that waits on it", async () => {
+    const run = await tickBesideWithdrawal([], false, 'producer');
+    try {
+      assert.equal(run.producerTick.status, 'fulfilled', 'the operator gets the request');
+      assert.equal(run.waiterTick.status, 'fulfilled', "the waiting manager's tick doesn't reject");
+      assert.equal(run.head(), run.joined, 'the chunk is back at the head of the queue');
+    } finally {
+      run.close();
+    }
+  });
+
+  it("an operator's export that waits on a call cancelled elsewhere ends with that cancellation", async () => {
+    const cancelled = abortError();
+    const run = await tickBesideWithdrawal([cancelled], false, 'waiter');
+    try {
+      assert.equal((run.waiterTick as PromiseRejectedResult).reason, cancelled);
+    } finally {
+      run.close();
+    }
+  });
+
+  it("an operator's export that waits on a call withdrawn elsewhere says no request was made", async () => {
+    const run = await tickBesideWithdrawal([new MaintenanceWithdrawnError()], false, 'waiter');
+    try {
+      assert.match(String((run.waiterTick as PromiseRejectedResult).reason), /the strategy made no request for this work/);
+    } finally {
+      run.close();
+    }
+  });
 
   it("a withdrawal on the membrane two managers share rejects both managers' ticks", async () => {
     const withdrawn = new MaintenanceWithdrawnError();

@@ -23,9 +23,10 @@
  * back.
  *
  * A strategy waiting on another one's call for the same chunk rethrows that
- * call's withdrawal only when both run on the same membrane. On another
- * membrane, whose host withdrew nothing, it puts its chunk back without
- * throwing, and a later `tick` asks for it on its own membrane.
+ * call's withdrawal only when both run on the same membrane object (a host
+ * that wraps the membrane separately for each manager gives them different
+ * ones). On another membrane, whose host withdrew nothing, it puts its chunk
+ * back without throwing, and a later `tick` asks for it on its own membrane.
  *
  * The same membrane can end a call already out. The strategy passes each call
  * a signal of its own, which it aborts when it lets go of the call's work; a

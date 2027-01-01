@@ -13429,9 +13429,10 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       // A withdrawal or cancellation by the host of another membrane: this
       // instance's host refused nothing. It ends the wait as discarded work
       // does (below), so the chunk goes back to tick and is asked for on this
-      // instance's own route.
+      // instance's own route. Work an operator runs (externalWork) has no tick
+      // to hand the chunk to: it ends with the error, as on one membrane.
       const withdrawnElsewhere = result.error !== undefined && result.membrane !== ctx.membrane &&
-        compressionFailureKind(result.error) === 'abort';
+        !this.externalWork && compressionFailureKind(result.error) === 'abort';
       if (result.error && !withdrawnElsewhere) {
         // The producer's transient failure was on the very request this
         // instance would send next: take the wait the provider stated after

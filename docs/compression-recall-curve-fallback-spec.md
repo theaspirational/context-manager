@@ -626,6 +626,10 @@ Different keys cannot overwrite one another, and a stale
 tombstone cannot erase a newer exhaustion. The branch-scoped projection is
 replayed on every strategy initialization.
 
+When a host withdraws or cancels a call another instance waits on, a waiter on
+the same membrane rethrows that. A waiter on another membrane puts its chunk
+back without throwing, to ask for it on its own membrane at a later tick.
+
 Alert delivery is at-least-once and keyed, not exactly-once: `alert_pending` is
 durable before the structured external attempt and `alert_sent` follows it. A
 crash between those events can replay the same alert key after restart, which a
@@ -634,10 +638,6 @@ the in-flight registry itself is process-local, so it does not promise
 cross-process coalescing if that boundary is bypassed. A process crash before
 exhaustion leaves no durable claim and therefore cannot suppress the family
 forever.
-
-When a host withdraws or cancels a call another instance waits on, a waiter on
-the same membrane rethrows that. A waiter on another membrane puts its chunk
-back without throwing, to ask for it on its own membrane at a later tick.
 
 At 256 events, mutation under the same branch-pinned lock appends an
 active-projection checkpoint first, then redacts the preceding event range and
