@@ -3,4 +3,5 @@
   budget by themselves, or together with the head and recent windows and the
   system changes, so a host doesn't wait for compression that can't make the
   compile fit (#401). `previewContext` says the same. The hierarchical path
-  is unchanged, and so is what a compile sends and when it refuses.
+  (the default) is unchanged, and so is what a compile sends and when it
+  refuses.
