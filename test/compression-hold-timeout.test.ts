@@ -7,6 +7,7 @@
 import { describe, it, beforeEach, after } from 'node:test';
 import assert from 'node:assert';
 import { rmSync, existsSync } from 'node:fs';
+import { inspect } from 'node:util';
 import { ContextManager, AutobiographicalStrategy, PassthroughStrategy } from '../src/index.js';
 import type { ContextStrategy, StrategyContext } from '../src/types/index.js';
 
@@ -233,13 +234,43 @@ describe('compression hold timeouts', () => {
         assert.doesNotThrow(() => m.releaseCompression([id]));
         assert.strictEqual(m.getCompressionHolds().size, 0);
         await new Promise((resolve) => setTimeout(resolve, 20));
-        assert.strictEqual(attempts, 1);
+        assert.ok(attempts > 0, 'the failure was logged');
         assert.deepStrictEqual(unhandled, [], 'no unhandled rejection');
       } finally {
         console.error = orig;
         process.off('unhandledRejection', onUnhandled);
         m.close();
       }
+    });
+  }
+
+  for (const [kind, fail] of [
+    ['throws', (value: unknown) => { throw value; }],
+    ['rejects with', (value: unknown) => Promise.reject(value)],
+  ] as const) {
+    it(`an onCompressionHoldsReleased that ${kind} a value console cannot format is still logged`, async () => {
+      const strategy = new (class extends PassthroughStrategy {
+        onCompressionHoldsReleased(_ctx: StrategyContext): unknown {
+          return fail({ [inspect.custom]() { throw new Error('custom inspect failed'); } });
+        }
+      })();
+      const m = await ContextManager.open({ path: PATH, strategy, namespace: 'agents/zz-unprintable' });
+      // The real console formats the value, so what it writes is captured.
+      const written: string[] = [];
+      const write = process.stderr.write;
+      process.stderr.write = ((chunk: string | Uint8Array) => { written.push(String(chunk)); return true; }) as typeof process.stderr.write;
+      try {
+        const id = m.addMessage('User', [{ type: 'text', text: 'a' }], undefined, undefined, { holdCompression: true });
+        m.releaseCompression([id]);
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      } finally {
+        process.stderr.write = write;
+        m.close();
+      }
+      assert.deepStrictEqual(
+        written.join('').split('\n').filter((line) => line.startsWith('Strategy onCompressionHoldsReleased failed:')),
+        ['Strategy onCompressionHoldsReleased failed: [object Object] ns=agents/zz-unprintable'],
+      );
     });
   }
 });

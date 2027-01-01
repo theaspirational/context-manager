@@ -1661,7 +1661,7 @@ export class ContextManager {
     // Holds are already gone; the strategy's next rebuild (addMessage,
     // compile) re-queues the work.
     const failed = terminalCatch((err: unknown) =>
-      this.diag.error('Strategy onCompressionHoldsReleased failed:', err));
+      logThrown('Strategy onCompressionHoldsReleased failed:', err, this.diag));
     try {
       // The hook is synchronous by contract. A promise or other thenable one
       // returns anyway isn't awaited, and its rejection is logged rather than
@@ -3844,8 +3844,9 @@ export class ContextManager {
     // close() still closes the store.
     const failed = terminalCatch((err: unknown) => {
       let name = '<unavailable>';
-      try { name = strategy.name; } catch { /* diagnostic only */ }
-      this.diag.error('Strategy detach failed:', name, err);
+      try { name = String(strategy.name); } catch { /* diagnostic only */ }
+      // A format string, since the error follows it: a '%' in the name is doubled.
+      logThrown(`Strategy detach failed: ${name.replaceAll('%', '%%')}`, err, this.diag);
     });
     try {
       // detach() is synchronous by contract. A promise or other thenable one

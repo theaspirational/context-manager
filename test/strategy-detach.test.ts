@@ -14,9 +14,11 @@ import { describe, it, beforeEach, after } from 'node:test';
 import assert from 'node:assert';
 import { rmSync, existsSync, readFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
+import { inspect } from 'node:util';
 import { JsStore } from '@animalabs/chronicle';
 import { Membrane, MembraneError, MockAdapter, abortError } from '@animalabs/membrane';
 import { ContextManager, AutobiographicalStrategy, PassthroughStrategy, CompressionWithdrawn } from '../src/index.js';
+import type { ContextStrategy } from '../src/index.js';
 
 const TEST_STORE_PATH = './test-strategy-detach';
 const SUMMARIES = 'default/autobio:summaries';
@@ -489,11 +491,49 @@ describe('a manager detaches the strategy it lets go of (#209)', () => {
       manager.addMessage('User', [{ type: 'text', text: 'still works' }]);
       manager.close();
       assert.strictEqual(manager.getStore().isClosed(), true, 'close() closed the store it owns');
-      assert.strictEqual(errors.filter((args) => args[0] === 'Strategy detach failed: ns=agents/zz-throwing').length, 2, 'each failed detach is logged, naming its namespace');
+      assert.strictEqual(errors.filter((args) => args[0] === 'Strategy detach failed: passthrough ns=agents/zz-throwing').length, 2, 'each failed detach is logged, naming its strategy and namespace');
     } finally {
       console.error = realError;
     }
   });
+
+  for (const [kind, fail] of [
+    ['throws', (value: unknown) => { throw value; }],
+    ['rejects with', (value: unknown) => Promise.reject(value)],
+  ] as const) {
+    it(`a detach() that ${kind} a value console cannot format is still logged, and the manager still lets go`, async () => {
+      // A '%' in the name must print as itself, not as a format directive.
+      const unprintable = (name: string) => Object.assign(new PassthroughStrategy(), {
+        name,
+        detach: () => fail({ [inspect.custom]() { throw new Error('custom inspect failed'); } }),
+      }) as ContextStrategy;
+      const unhandled = watchUnhandled();
+      // The real console formats the value, so what it writes is captured.
+      const written: string[] = [];
+      const write = process.stderr.write;
+      process.stderr.write = ((chunk: string | Uint8Array) => { written.push(String(chunk)); return true; }) as typeof process.stderr.write;
+      try {
+        const manager = await ContextManager.open({ path: TEST_STORE_PATH, strategy: unprintable('zz-%s-first'), namespace: 'agents/zz-unprintable' });
+        const replacement = unprintable('zz-%s-second');
+        await manager.setStrategy(replacement);
+        assert.strictEqual(manager.getStrategy(), replacement);
+        manager.close();
+        assert.strictEqual(manager.getStore().isClosed(), true, 'close() closed the store it owns');
+        await settle(20);
+      } finally {
+        process.stderr.write = write;
+        unhandled.restore();
+      }
+      assert.deepStrictEqual(unhandled.seen, [], 'no unhandled rejection');
+      assert.deepStrictEqual(
+        written.join('').split('\n').filter((line) => line.startsWith('Strategy detach failed:')),
+        [
+          'Strategy detach failed: zz-%s-first [object Object] ns=agents/zz-unprintable',
+          'Strategy detach failed: zz-%s-second [object Object] ns=agents/zz-unprintable',
+        ],
+      );
+    });
+  }
 
   it('a drain tick armed before the store\'s branch moved stops instead of throwing from its timer', async () => {
     const store = JsStore.openOrCreate({ path: TEST_STORE_PATH });
@@ -845,7 +885,7 @@ describe('a manager detaches the strategy it lets go of (#209)', () => {
       });
       assert.deepStrictEqual(unhandled.seen, [], 'no unhandled rejection');
       assert.ok(
-        errors.some((args) => args[0] === 'Strategy detach failed: ns=agents/zz-async' && args[1] === 'passthrough' && String(args[2]).includes('async detach failed')),
+        errors.some((args) => args[0] === 'Strategy detach failed: passthrough ns=agents/zz-async' && String(args[1]).includes('async detach failed')),
         'the rejection is logged with the strategy\'s name and the manager\'s namespace',
       );
     } finally {
@@ -1186,7 +1226,7 @@ describe('a manager detaches the strategy it lets go of (#209)', () => {
       });
       assert.deepStrictEqual(unhandled.seen, [], 'no unhandled rejection');
       assert.ok(
-        errors.some((args) => args[0] === 'Strategy detach failed: ns=agents/zz-thenable' && args[1] === 'passthrough' && String(args[2]).includes('thenable detach failed')),
+        errors.some((args) => args[0] === 'Strategy detach failed: passthrough ns=agents/zz-thenable' && String(args[1]).includes('thenable detach failed')),
         "the rejection is logged with the strategy's name and the manager's namespace",
       );
     } finally {
