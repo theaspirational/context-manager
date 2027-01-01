@@ -92,6 +92,8 @@ export interface StrategySnapshot {
   chunks: ReadonlyArray<ChunkSnapshot>;
   compressionQueueLength: number;
   heldMerges: ReadonlyArray<ReadonlyArray<string>>;
+  /** No merge runs, because kv-unified refuses the summaries (#96). */
+  mergesHeld: boolean;
 }
 
 export interface Windows { headStart: number; headEnd: number; recentStart: number }
@@ -185,6 +187,7 @@ interface StrategyInternals {
   }>;
   compressionQueue: ReadonlyArray<number>;
   mergeQuarantine: ReadonlyMap<string, { sourceIds: ReadonlyArray<string> }>;
+  forestRejected: boolean;
   getHeadWindowStartIndex(store: MessageStoreView): number;
   getHeadWindowEnd(store: MessageStoreView): number;
   getRecentWindowStart(store: MessageStoreView): number;
@@ -256,6 +259,7 @@ export function snapshotStrategy(strategy: ContextStrategy): StrategySnapshot {
     summaries,
     compressionQueueLength: queueLength(strategy),
     heldMerges: [...(s.mergeQuarantine?.values() ?? [])].map((record) => [...record.sourceIds]),
+    mergesHeld: s.forestRejected === true,
   };
 }
 

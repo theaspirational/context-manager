@@ -1,7 +1,7 @@
 - While `kv-unified` refuses the stored summaries, `AutobiographicalStrategy`
-  and `KnowledgeStrategy` no longer pay for merges (#96). Every compile throws
+  and `KnowledgeStrategy` no longer pay for merges (#96). Compiles throw
   `CanonicalForestError` then, so the agent doesn't answer, but each `tick()`
-  went on calling the model for merges that no compile could show.
+  went on calling the model for merges, which don't mend that.
   - Once a live compile is refused, queued merges wait. Chunks are still
     compressed, also past `maxSpeculativeL1s`, since the merge that would
     bring the count back down is one of those that wait.

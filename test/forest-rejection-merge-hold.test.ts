@@ -18,6 +18,7 @@ import { CanonicalForestError, OverBudgetError } from '../src/adaptive/index.js'
 import { AutobiographicalStrategy } from '../src/strategies/autobiographical.js';
 import type { SummaryEntry } from '../src/types/strategy.js';
 import { FOLDING_MODES } from './_harness/folding-modes.js';
+import { snapshotStrategy } from './_harness/strategy-runner.js';
 
 const KV_UNIFIED = FOLDING_MODES.find(([name]) => name === 'kv-unified')![1].kvUnified as Record<string, unknown>;
 const ROOMY = { maxTokens: 100_000, reserveForResponse: 0 };
@@ -51,7 +52,7 @@ async function logged(work: () => Promise<unknown>): Promise<string[]> {
   return lines;
 }
 
-const rejections = (lines: string[]): string[] => lines.filter((line) => line.includes('[kv-unified] no compile can succeed'));
+const rejections = (lines: string[]): string[] => lines.filter((line) => line.includes('[kv-unified] a live compile refused'));
 
 describe('merges while kv-unified refuses the stored summaries', () => {
   let root: string;
@@ -131,6 +132,7 @@ describe('merges while kv-unified refuses the stored summaries', () => {
     assert.ok(calls.length > 0 && calls.every((call) => call === 'chunk'), `only chunks were sent: ${calls}`);
     assert.equal(strategy.chunksQueued(), 0);
     assert.ok(strategy.merges() > 0, 'the merge still waits');
+    assert.equal(snapshotStrategy(strategy).mergesHeld, true, 'the sweep sees the hold');
     assert.equal(manager.isReady(), true, 'a host that ticks until ready ends');
     assert.equal(rejections(lines).length, 1, lines.join('\n'));
     assert.match(rejections(lines)[0]!, /L2-across/);
@@ -200,6 +202,7 @@ describe('merges while kv-unified refuses the stored summaries', () => {
       await assert.rejects(manager.compile(ROOMY), REFUSED);
       strategy.preserveGaps(true);
       await assert.rejects(manager.compile({ maxTokens: 500, reserveForResponse: 0 }), OverBudgetError);
+      assert.equal(snapshotStrategy(strategy).mergesHeld, false);
       await tick(manager);
     });
     assert.deepEqual(calls, ['merge']);
@@ -210,10 +213,11 @@ describe('merges while kv-unified refuses the stored summaries', () => {
     // L2-across reaches out of the head window, so a compile plans without it
     // first. The solver takes that, and only the budget refuses it; the plan
     // with every summary, tried next, is the one whose refusal is thrown.
-    const { manager } = await damaged('window-edge', { headWindowTokens: 700 });
+    const { manager, strategy } = await damaged('window-edge', { headWindowTokens: 700 });
     const tight = { maxTokens: 2_300, reserveForResponse: 0 };
     await logged(async () => {
       await assert.rejects(manager.compile(tight), REFUSED);
+      assert.equal(snapshotStrategy(strategy).mergesHeld, false);
       for (let i = 0; i < 20 && !manager.isReady(); i++) await manager.tick();
       assert.ok(calls.includes('merge'));
       await manager.compile(tight);
@@ -229,6 +233,7 @@ describe('merges while kv-unified refuses the stored summaries', () => {
       assert.deepEqual(calls, []);
       strategy.branch('other');
       await manager.switchBranch('other');
+      assert.equal(snapshotStrategy(strategy).mergesHeld, false);
       await tick(manager);
       assert.deepEqual(calls, ['merge']);
       await assert.rejects(manager.compile(ROOMY), REFUSED);

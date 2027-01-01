@@ -10165,7 +10165,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     // gate merges, otherwise exceeding the cap (e.g. after a manual backfill)
     // permanently deadlocks the drain: too many unmerged L1s trips the cap,
     // which blocks the very merges that would bring the count back down.
-    // Merges held while no compile can succeed (forestRejected) are no work.
+    // Merges held while kv-unified refuses the summaries (forestRejected) are no work.
     const hasMerges = this.mergesRun() && this.mergeQueue.length > 0;
     const hasCompression = this.compressionQueue.length > 0;
     if (!hasCompression && !hasMerges) return;
@@ -10298,9 +10298,9 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     const more = ids.length > FOREST_REJECTION_ID_LIMIT ? ` and ${ids.length - FOREST_REJECTION_ID_LIMIT} more` : '';
     const gaps = error.issues.some((issue) => issue.code === 'non-contiguous-ownership');
     this.diag.error(
-      `[kv-unified] no compile can succeed on the stored summaries: ${error.message}. ` +
+      `[kv-unified] a live compile refused the stored summaries: ${error.message}. ` +
         `${ids.length > 0 ? `Summaries: ${named}${more}. ` : ''}` +
-        `Merges are held until a compile succeeds; chunks are still compressed.` +
+        `Merges are held until a live compile's solver accepts the summaries, or a branch is loaded; chunks are still compressed.` +
         `${gaps ? ' kvUnified.preserveGapBearingSummaries: true compiles with summaries that have gaps.' : ''}`,
     );
   }
@@ -10587,7 +10587,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     // only after the merge succeeds; on failure, the queue keeps its entry
     // and the next tick() retries it.
     // None runs while kv-unified refuses the summaries (forestRejected): the
-    // queue stands as it is until a compile succeeds.
+    // queue stands as it is until a compile's solver accepts them.
     if (this.mergesRun() && this.mergeQueue.length > 0) {
       this.refreshHeadMergeRetry();
       const merge = this.mergeQueue[0];

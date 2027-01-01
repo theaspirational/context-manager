@@ -1,10 +1,12 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 
+import { CanonicalForestError } from '../src/adaptive/index.js';
 import { KNOWN_FAILURES } from './_harness/sweep-known-failures.js';
 import type { WatchedCall, WatchedTurn } from './_harness/strategy-runner.js';
 import { commandFor, DRAIN_STEPS, generateStore, MODES, runStore, sweepSeed } from './_harness/sweep.js';
-import { SUMMARIZER_LIMIT } from './_harness/sweep-view.js';
+import { everyLaterChunkCompresses } from './_harness/sweep-compression.js';
+import { StoreView, SUMMARIZER_LIMIT } from './_harness/sweep-view.js';
 
 const SEEDS = [10, 13, 17, 19, 32];
 
@@ -55,6 +57,29 @@ describe('invariant sweep over generated stores', () => {
       return { found, requests: turns.map((turn) => [turn.rawRequest, turn.compressionsThisTurn]) };
     };
     assert.deepEqual(await run(), await run());
+  });
+
+  it('summaries left unmerged are allowed only while merges are held, and no compile has succeeded since', () => {
+    const reported = (mergesHeld: boolean, outcome: Partial<WatchedTurn>): boolean => {
+      const ids = ['a', 'b', 'c'];
+      const snapshot = {
+        chunks: ids.map((id) => ({ messageIds: [id], compressed: true })), compressionQueueLength: 0, heldMerges: [], mergesHeld,
+        summaries: ids.map((id) => ({ id: `L1-${id}`, level: 1, sourceIds: [id], sourceRange: { first: id, last: id }, content: '' })),
+      };
+      const turn = {
+        stored: ids.map((id) => ({ id, content: [{ type: 'text', text: id }] })), storedTokens: [1, 1, 1], snapshot, idleBeforeCompile: snapshot,
+        windows: { headStart: 0, headEnd: 0, recentStart: 3 }, pins: [], compressionsThisTurn: [], compiled: null, drainCutOff: false, ...outcome,
+      } as unknown as WatchedTurn;
+      const view = new StoreView({ mode: 'autobiographical/kv-unified', budget: 1_500 });
+      return [0, 1, 2].map((turnIndex) => {
+        view.take({ ...turn, turnIndex }, []);
+        return everyLaterChunkCompresses(view, false);
+      }).at(-1)!.some(({ kind }) => kind === 'summaries side by side are never merged');
+    };
+    const refused = { compileThrew: new CanonicalForestError([]) };
+    assert.equal(reported(true, refused), false);
+    assert.equal(reported(false, refused), true);
+    assert.equal(reported(true, { compiled: {} as WatchedTurn['compiled'] }), true);
   });
 
   for (const { issue, kind, modes, shownBy } of KNOWN_FAILURES) {
