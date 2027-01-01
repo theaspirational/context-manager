@@ -132,10 +132,24 @@ describe('a branch deleted and made again under its name directly in Chronicle',
   it('isn\'t served from the state loaded on the old one, until the strategy is initialized again', async () => {
     await fixture(compressing(), async ({ manager, store, strategy }) => {
       await manager.fork('reused');
-      strategy.getStats();
+      seed(manager);
+      await manager.compile();
+      const [chunk] = stored(store, CHUNKS) as Array<{ id: string }>;
+      const { item } = await manager.exportMemoryRequest({ chunkRecordId: chunk!.id });
       recreate(store);
-      assert.throws(() => strategy.getStats(), /requires reinitialization for the current branch generation/);
+      const sequence = store.currentSequence();
+      const refused = /requires reinitialization for the current branch generation/;
+      await assert.rejects(
+        async () => manager.importExternalMemory(item, 'Written for the old branch.', { by: 'operator' }, { apply: true }),
+        refused,
+      );
+      await assert.rejects(manager.compile(), refused);
+      await assert.rejects(manager.tick(), refused);
+      assert.throws(() => strategy.getStats(), refused);
+      assert.equal(store.currentSequence(), sequence, 'nothing is written');
       await manager.setStrategy(strategy);
+      await manager.compile();
+      await manager.tick();
       strategy.getStats();
     });
   });
