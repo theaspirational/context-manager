@@ -595,10 +595,10 @@ These were debated during the rev-2 revision and are now locked unless implement
 
    `config.speculativeProduction: false` narrows this; it does not turn it off. L1 compression and the merges into L2 and L3 still run ahead of need. Only L4 and above wait for a `produce` op, so the saving is small: at the default `mergeThreshold` (6), an L4 built from full groups stands for 216 L1s. What a compile gets by asking depends on the solver:
 
-   - `flat-profile` makes one request per compile, and can spend it on an L1 for messages still waiting for their chunk to close. A compile over budget then stays refused until that chunk closes.
+   - `flat-profile` makes one request per compile (one more for `productionBudgetTokens`, where set). A request can go to an L1 for messages still waiting for their chunk to close. A compile over budget then stays refused until that chunk closes.
    - `oldest-first` requests only over the oldest messages. After one L4 there it requests an L5, which one L4 can't make.
    - `kv-stable` requests L1s only, so nothing above L3 is built.
-   - `kv-unified` requests the merges it expects to free tokens (over budget, none where `pressureMergeMaxCandidates` is 0). A compile over budget is refused until they have run.
+   - `kv-unified` requests the merges it expects to free tokens (over budget, none where `pressureMergeMaxCandidates` is 0). For a level with no summary yet it expects one of about `summaryTargetTokens`, so it doesn't request a merge there whose sources are smaller than that together. A compile over budget is refused until the merges it needs are written, and stays refused where one of them isn't requested.
 
    So the default stays on (#25). Turn it off only where the history will fit the budget with nothing folded deeper than L3.
 

@@ -3120,16 +3120,20 @@ export interface AutobiographicalConfig {
    * Turn it off only where the history will fit the budget with nothing folded
    * deeper than L3. Past that, a compile has to ask for what it needs, and
    * what it gets depends on `foldingStrategy`:
-   *   - 'flat-profile' (default) asks for one summary per compile, and can
-   *     spend that on an L1 for messages still waiting for their chunk to
-   *     close. A compile over budget then stays refused until that
-   *     chunk closes.
+   *   - 'flat-profile' (default) asks for one summary per compile (one more
+   *     for `productionBudgetTokens`, where set). A request can go to an L1
+   *     for messages still waiting for their chunk to close. A compile over
+   *     budget then stays refused until that chunk closes.
    *   - 'oldest-first' only asks for a summary over the oldest messages: after
    *     one L4 there it asks for an L5, which one L4 can't make.
    *   - 'kv-stable' asks for L1s only, so nothing above L3 is built.
    *   - 'kv-unified' asks for the merges it expects to free tokens (over
-   *     budget, none where `pressureMergeMaxCandidates` is 0). A compile over
-   *     budget is refused (OverBudgetError) until they have run.
+   *     budget, none where `pressureMergeMaxCandidates` is 0). For a level
+   *     with no summary yet it expects one of about `summaryTargetTokens`, so
+   *     it doesn't ask for a merge there whose sources are smaller than that
+   *     together. A compile over budget is refused (OverBudgetError) until
+   *     the merges it needs are written, and stays refused where one of them
+   *     isn't asked for.
    * With `carryStrandedSummaries`, off also means that only L1s are carried.
    * Without adaptiveResolution no compile asks, so off means nothing above L3.
    */
