@@ -100,6 +100,40 @@ test('a link to a missing L1, to a summary that is no L1, or to a parent not abo
     'an L1 pointing at another L1, which does not list it');
 });
 
+const INVALID_LEVELS = [1.5, 1.5e21, 2 ** 53, Infinity, NaN, -1, -Infinity];
+
+test('a level that is not a safe non-negative integer is reported, once per chunk and as nothing else', () => {
+  const issuesOf = (inputs: PickerInputs): Array<[string, string[], string[]]> => {
+    try {
+      new CanonicalSummaryForest(inputs);
+      return [];
+    } catch (error) {
+      assert.ok(error instanceof CanonicalForestError);
+      return error.issues.map((issue) => [issue.code, issue.leafIds, issue.summaryIds]);
+    }
+  };
+  for (const level of INVALID_LEVELS) {
+    const top = sixUnderAnL2();
+    top.l2.level = level;
+    assert.deepEqual(issuesOf(top.inputs), top.inputs.chunks.map((c) => ['invalid-level', [c.id], [top.l2.id]]), `an upper summary at ${level}`);
+
+    const bottom = sixUnderAnL2();
+    bottom.l1s[0]!.level = level;
+    assert.deepEqual(issuesOf(bottom.inputs), ['c0', 'c1'].map((id) => ['invalid-level', [id], [bottom.l1s[0]!.id]]), `an L1 at ${level}`);
+
+    // The L3 above it isn't reported for standing over an invalid level.
+    const chronicle = new MockChronicle({ recallPairTokens: 50 });
+    chronicle.addChunk({ id: 'm0', rawTokens: 100 });
+    const middle = chronicle.produceUpper(2, [chronicle.produceL1(['m0']).id]);
+    chronicle.produceUpper(3, [middle.id]);
+    middle.level = level;
+    assert.deepEqual(issuesOf({
+      chunks: chronicle.chunks, summaries: chronicle.summaries, recallPairTokens: chronicle.recallPairTokens,
+      headTokens: 0, tailTokens: 0, headChunkIds: new Set(), tailChunkIds: new Set(),
+    }), [['invalid-level', ['m0'], [middle.id]]], `a middle summary at ${level}`);
+  }
+});
+
 test('a parent that stops listing a child inside its span leaves a hole the forest refuses', () => {
   const { inputs, l1s, l2 } = sixUnderAnL2();
   l2.sourceIds = [l1s[0]!.id, l1s[2]!.id];

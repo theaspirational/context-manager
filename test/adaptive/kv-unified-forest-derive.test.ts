@@ -506,6 +506,25 @@ test('derive declines what the full build rejects or does not extend', () => {
   assert.deepEqual(new CanonicalSummaryForest(gapped, options).gapBearingSummaryIds.length, 1);
 });
 
+test('derive declines a new summary whose level is not a safe non-negative integer, which the full build reports', () => {
+  for (const level of [1.5, 1.5e21, 2 ** 53, Infinity, NaN, -1]) {
+    const chronicle = tenChunks();
+    const a = chronicle.produceL1(['c0', 'c1', 'c2']);
+    const b = chronicle.produceL1(['c3', 'c4', 'c5']);
+    const first = new CanonicalSummaryForest(nextCompile(live(chronicle)), options);
+    const upper = chronicle.produceUpper(2, [a.id, b.id]);
+    assert.ok(CanonicalSummaryForest.derive(first, nextCompile(live(chronicle)), options)?.lineage, 'premise: at L2 it extends');
+    upper.level = level;
+    const next = nextCompile(live(chronicle));
+    assert.equal(CanonicalSummaryForest.derive(first, next, options), null, `at ${level}`);
+    assert.throws(
+      () => new CanonicalSummaryForest(next, options),
+      (error: unknown) => error instanceof CanonicalForestError && error.issues.every((issue) => issue.code === 'invalid-level'),
+      `at ${level}`,
+    );
+  }
+});
+
 test('derive extensions match a fresh build over random evolutions', () => {
   let seed = 0x9e3779b9;
   const random = (): number => {

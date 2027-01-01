@@ -44,6 +44,7 @@ export type CanonicalForestIssueCode =
   | 'missing-l1'
   | 'missing-parent'
   | 'ownership-cycle'
+  | 'invalid-level'
   | 'invalid-l1-level'
   | 'non-increasing-level'
   | 'invalid-raw-cost'
@@ -254,6 +255,13 @@ function listedParentId(entry: SummaryEntry, summaries: ReadonlyMap<SummaryId, S
   if (parentId === undefined) return undefined;
   const parent = summaries.get(parentId);
   return parent === undefined || parent.level <= entry.level || parent.sourceIds.includes(entry.id) ? parentId : undefined;
+}
+
+/** Whether `level` can name a summary's level. The solvers size and index
+ *  arrays by level and compare levels as text, so a fraction, NaN, Infinity
+ *  or an integer past the safe range can't. */
+function isSummaryLevel(level: number): boolean {
+  return Number.isSafeInteger(level) && level >= 0;
 }
 
 /** Levels and representation hashes along one ownership chain, shared by
@@ -554,7 +562,18 @@ export class CanonicalSummaryForest {
           });
           break;
         }
-        if (chain.length === 0 && entry.level !== 1) {
+        // A level that can't be one is reported as that alone, and the next
+        // summary is compared with the last level that can.
+        const levelValid = isSummaryLevel(entry.level);
+        if (!levelValid) {
+          issues.push({
+            code: 'invalid-level',
+            message: `summary ${entry.id} has invalid level ${String(entry.level)}`,
+            leafIds: [chunk.id],
+            summaryIds: [entry.id],
+          });
+        }
+        if (levelValid && chain.length === 0 && entry.level !== 1) {
           issues.push({
             code: 'invalid-l1-level',
             message: `chunk ${chunk.id} l1Id ${entry.id} is level ${entry.level}, expected 1`,
@@ -562,7 +581,7 @@ export class CanonicalSummaryForest {
             summaryIds: [entry.id],
           });
         }
-        if (entry.level <= previousLevel) {
+        if (levelValid && entry.level <= previousLevel) {
           issues.push({
             code: 'non-increasing-level',
             message: `ownership chain for ${chunk.id} moves from L${previousLevel} to L${entry.level}`,
@@ -580,7 +599,7 @@ export class CanonicalSummaryForest {
           });
         }
         chain.push(entry.id);
-        previousLevel = entry.level;
+        if (levelValid) previousLevel = entry.level;
         currentId = listedParentId(entry, inputs.summaries);
       }
       chainOf[at] = chain;
@@ -783,6 +802,7 @@ export class CanonicalSummaryForest {
         seen.add(currentId);
         const entry = inputs.summaries.get(currentId);
         if (!entry) return null;
+        if (!isSummaryLevel(entry.level)) return null;
         if (chain.length === 0 && entry.level !== 1) return null;
         if (entry.level <= previousLevel) return null;
         const recallTokens = inputs.recallPairTokens?.get(entry.id) ?? entry.tokens;
