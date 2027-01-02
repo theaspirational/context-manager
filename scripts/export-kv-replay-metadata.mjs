@@ -28,9 +28,11 @@ try {
   const recentStart = strategy.getRecentWindowStart(view);
   const windowTokens = estimates.slice(recentStart).reduce((sum, tokens) => sum + tokens, 0);
   if (recentStart > headEnd && windowTokens + estimates[recentStart - 1] <= recentWindowTokens) {
+    // A window of 0 held after emptied messages can't go lower, but 1 isn't held.
+    const setting = windowTokens > 0 ? `below ${windowTokens}` : 'to 1';
     throw new Error(`the strategy holds this store's recent window at its last chunk, at ${windowTokens} tokens of ` +
       `the ${recentWindowTokens} in recentWindowTokens, which the replay can't follow: capture and export it with a ` +
-      `recipe that sets recentWindowTokens below ${windowTokens}`);
+      `recipe that sets recentWindowTokens ${setting}`);
   }
   // One bound per message, as a select reads overlapping pins.
   const bounds = strategy.resolvedPinBounds(messages);

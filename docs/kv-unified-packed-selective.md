@@ -136,10 +136,12 @@ uses a frozen summary catalogue, fresh atomic-layout cache markers, and accepted
 results carried forward, not historical provider/cache-TTL reconstruction.
 
 The replay counts the recent window in tokens at every prefix. Where the
-strategy holds the store's window at its last chunk, short of
-`recentWindowTokens`, `scripts/export-kv-replay-metadata.mjs` refuses the store
-and names the size to set `recentWindowTokens` below, for both the capture and
-the export.
+strategy holds the store's window at its last chunk instead, past the head
+window, `scripts/export-kv-replay-metadata.mjs` refuses the store and names a
+`recentWindowTokens` setting to use for both the capture and the export. After
+a token calibration fell, that setting can be refused once more, with a lower
+one. Only the whole store is checked: a window held at an earlier prefix is
+still replayed by its count.
 
 ### 500-message replay
 

@@ -197,7 +197,7 @@ describe('export-kv-replay-metadata script', () => {
 
   // Each store is chunked with a recent window of 800 tokens, then changed.
   const cases: Array<{
-    name: string; window?: number; held?: boolean;
+    name: string; window?: number; head?: number; count?: number; held?: boolean;
     change?: (manager: ContextManager, strategy: any, ids: string[]) => unknown;
   }> = [
     { name: 'an unchanged store' },
@@ -207,6 +207,14 @@ describe('export-kv-replay-metadata script', () => {
       change: (manager, _strategy, ids) => manager.editMessage(ids[41]!, [{ type: 'text', text: '' }]),
     },
     { name: 'a held window that one message more would fill exactly', window: 945, held: true },
+    {
+      name: 'a window of 0 held after emptied messages', window: 0, held: true,
+      change: async (manager, _strategy, ids) => {
+        for (const id of ids.slice(41)) await manager.editMessage(id, [{ type: 'text', text: '' }]);
+      },
+    },
+    // Few enough steps that none ends inside the head, which the replay can't take.
+    { name: 'a held window that starts inside the head window', window: 1500, head: 4500, count: 5 },
     { name: 'a recent window raised past the hold', window: 3000 },
     {
       name: 'a token calibration that fell, which holds the window too', held: true,
@@ -238,9 +246,9 @@ describe('export-kv-replay-metadata script', () => {
     },
   ];
 
-  const configWith = (recentWindowTokens: number) => ({
+  const configWith = (recentWindowTokens: number, headWindowTokens = 100) => ({
     ...CONFIG, hierarchical: true, kvUnified: KV_UNIFIED, compressionModel: 'stub', targetChunkTokens: 1000,
-    headWindowTokens: 100, recentWindowTokens, l1HoldbackChunks: 0,
+    headWindowTokens, recentWindowTokens, l1HoldbackChunks: 0,
   });
   async function chunkedStore(name: string,
     change?: (manager: ContextManager, strategy: any, ids: string[]) => unknown): Promise<string> {
@@ -257,27 +265,29 @@ describe('export-kv-replay-metadata script', () => {
     return store;
   }
 
-  for (const [index, { name, window = 800, held = false, change }] of cases.entries()) {
+  for (const [index, { name, window = 800, head, count = 20, held = false, change }] of cases.entries()) {
     it(`${held ? 'refuses, then is replayed with the window it names, for' : 'is replayed for'} ${name}`, async () => {
       const store = await chunkedStore(`changed-store-${index}`, change);
       const changedRecipe = `${store}-recipe.json`;
       const metadata = `${store}-metadata.json`;
       const useWindow = (tokens: number) =>
-        writeFileSync(changedRecipe, JSON.stringify({ agent: { model: 'stub', strategy: configWith(tokens) } }));
+        writeFileSync(changedRecipe, JSON.stringify({ agent: { model: 'stub', strategy: configWith(tokens, head) } }));
       useWindow(window);
       if (held) {
         const refused = spawnScript([EXPORT, runtime, store, changedRecipe, metadata]);
-        const below = refused.stderr.match(/Error: the strategy holds .* sets recentWindowTokens below (\d+)/)?.[1];
-        assert.ok(below, refused.stderr);
+        const named = refused.stderr.match(/Error: the strategy holds .* sets recentWindowTokens (below|to) (\d+)/);
+        assert.ok(named, refused.stderr);
         assert.ok(!existsSync(metadata));
-        useWindow(Number(below) - 1);
+        const tokens = Number(named[2]) - (named[1] === 'below' ? 1 : 0);
+        assert.ok(tokens >= 0, refused.stderr);
+        useWindow(tokens);
       }
       const fixture = runCapture(store, changedRecipe);
       runExport(store, metadata, changedRecipe);
 
       const output = `${store}-replay`;
-      runScript([...built, REPLAY, '--fixture', fixture, '--metadata', metadata, '--output', output, '--count', '20']);
-      assert.equal(JSON.parse(readFileSync(join(output, 'summary.json'), 'utf8')).successes, 20);
+      runScript([...built, REPLAY, '--fixture', fixture, '--metadata', metadata, '--output', output, '--count', `${count}`]);
+      assert.equal(JSON.parse(readFileSync(join(output, 'summary.json'), 'utf8')).successes, count);
       // The last step is the whole store, with the window the strategy gave the solver.
       const { inputs } = JSON.parse(readFileSync(fixture, 'utf8'));
       const last = JSON.parse(readFileSync(join(output, 'rows.jsonl'), 'utf8').trim().split('\n').at(-1)!);
