@@ -29,8 +29,8 @@ if (metadata.messages.length !== full.length || full.some((chunk, index) =>
   chunk.id !== metadata.messages[index].id || chunk.sequence !== index)) throw new Error('metadata does not match fixture order');
 const first = full.length - count;
 const indexById = new Map(full.map((chunk, index) => [chunk.id, index]));
-const rawTokens = metadata.messages.map((message) => metadata.maxMessageTokens > 0
-  ? Math.min(message.postStripTokens, metadata.maxMessageTokens + 50) : message.postStripTokens);
+const rawTokens = metadata.messages.map((message) => message.rawTokens);
+if (rawTokens.includes(undefined)) throw new Error('metadata has no rawTokens; export it again');
 if (full.some((chunk, index) => chunk.rawTokens !== rawTokens[index])) throw new Error('exported costs differ from fixture');
 const rawPrefix = [0];
 for (const tokens of rawTokens) rawPrefix.push(rawPrefix.at(-1) + tokens);

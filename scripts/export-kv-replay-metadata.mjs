@@ -22,9 +22,14 @@ try {
   const estimates = strategy.postStripEstimates(view);
   const pins = strategy.pinnedPositions(messages);
   const bounds = strategy.pinLevelBounds(messages);
+  const { maxMessageTokens } = strategy.config;
   const metadata = messages.map((message, index) => ({
     id: message.id, index, timestamp: message.timestamp.getTime(),
-    postStripTokens: estimates[index], toolResult: strategy.hasToolResult(message),
+    // Uncut, as the recent window is measured, and the raw cost a select gives
+    // the solver, with what maxMessageTokens cuts priced as it is sent.
+    postStripTokens: estimates[index],
+    rawTokens: estimates[index] + strategy.cappedForSend(view, message, maxMessageTokens).extra,
+    toolResult: strategy.hasToolResult(message),
     salience: AutobiographicalStrategy.staticSalience(message),
     pinned: pins.has(index) && !bounds.has(index),
     pinLevel: bounds.get(index)?.level, pinMaxLevel: bounds.get(index)?.maxLevel,
@@ -32,7 +37,7 @@ try {
   fs.writeFileSync(output, JSON.stringify({
     headStart: strategy.getHeadWindowStartIndex(view), headEnd: strategy.getHeadWindowEnd(view),
     recentWindowTokens: strategy.config.recentWindowTokens,
-    maxMessageTokens: strategy.config.maxMessageTokens, messages: metadata,
+    maxMessageTokens, messages: metadata,
   }));
   console.log(JSON.stringify({ messages: metadata.length, first: metadata[0], last: metadata.at(-1), output }));
 } finally { await manager.close(); }
