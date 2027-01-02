@@ -1670,9 +1670,10 @@ export class MessageStore {
    * must pass through untouched.
    *
    * Since `registerHistoryIndexes` already registered this index at
-   * construction, a `null` here means something disturbed it since. Self-
-   * heal: re-register (reregisterHistoryIndex) and retry the query exactly
-   * once. If it's STILL `null`, the index is unusable right now — throw
+   * construction, a `null` here means something disturbed it since, or the
+   * store was opened only to inspect it (`inspects`). Self-heal: re-register
+   * (reregisterHistoryIndex) and retry the query exactly once. If it's STILL
+   * `null`, the index is unusable right now — throw
    * HISTORY_INDEX_UNAVAILABLE_MSG rather than let a `null` silently reach
    * `.map()`/`.length` downstream (the bug this helper exists to prevent).
    */

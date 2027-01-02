@@ -13,7 +13,9 @@
     in memory can still be changed.
   - `ContextManager.open` registers none of its own slots, leaves the message
     slot's snapshot cadence, and refuses a path that holds no store. Opening a
-    Chronicle store still takes its lock and may rewrite its index files.
+    Chronicle store still takes its lock and may rewrite its index files. What
+    a host then asks of the manager itself is written as usual, including a
+    history index that a query by time or channel finds missing.
   - `auditOnly` is unchanged. `StoreTopologyError`'s message now names
     `readOnlyAudit` as the way to inspect a refused store.
 - `audit-topology` opens the store with `readOnlyAudit`, so it no longer writes
