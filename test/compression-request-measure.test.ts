@@ -40,14 +40,21 @@ class Probe extends AutobiographicalStrategy {
   measureAfresh(): void {
     const bound = (request: NormalizedRequest): number =>
       Buffer.byteLength(JSON.stringify(request), 'utf8') + 512 + request.messages.length * 128;
+    // A redacted_thinking block goes out as its reasoning item alone.
+    const sent = (block: ContentBlock): unknown => {
+      const { rawItem } = block as { rawItem?: { type?: unknown } };
+      return block.type === 'redacted_thinking' && rawItem?.type === 'reasoning'
+        ? { type: block.type, rawItem }
+        : withoutRawForms(block);
+    };
     Object.assign(this as unknown as Seams, {
       measureCompressionRequest: (request: NormalizedRequest) => ({ hash: sha(request) }),
       compressionRequestInputBoundTokens: bound,
       estimateCompressionRequestTokens: (request: NormalizedRequest) => Math.ceil(JSON.stringify(request).length / 4),
       sentBoundTokens: (request: NormalizedRequest) => bound({
         ...request,
-        messages: request.messages.map((m) => ({ ...m, content: m.content.map((block) => withoutRawForms(block)) })),
-      }),
+        messages: request.messages.map((m) => ({ ...m, content: m.content.map(sent) })),
+      } as NormalizedRequest),
     });
   }
 }
@@ -58,8 +65,8 @@ interface Scenario {
   options?: ConstructorParameters<typeof Probe>[0];
   /** The chunk is a tool call whose long argument the hoist moves, with a raw form beside it. */
   toolChunk?: boolean;
-  /** Recall answers carry signed reasoning. */
-  reasoning?: boolean;
+  /** Recall answers carry reasoning: signed, or as a Responses item in a redacted_thinking block. */
+  reasoning?: 'signed' | 'redacted';
   /** The host's hook edits the request while the call is out. */
   hookEdits?: boolean;
 }
@@ -108,7 +115,12 @@ async function play(scenario: Scenario, afresh = false) {
     const entry = (id: string, level: number, sourceIds: string[], first: string, last: string): SummaryEntry => ({
       id, level, content: `authored ${id} é`, tokens: 20, sourceLevel: level - 1, sourceIds, sourceRange: { first, last }, created: 1,
       ...(scenario.reasoning
-        ? { responseContent: [{ type: 'thinking', thinking: `private ${id}`, signature: 'sig' } as ContentBlock, text(`authored ${id} é`)] }
+        ? { responseContent: [(scenario.reasoning === 'signed'
+          ? { type: 'thinking', thinking: `private ${id}`, signature: 'sig' }
+          : {
+            type: 'redacted_thinking', data: 'E'.repeat(900),
+            rawItem: { type: 'reasoning', id: `rs_${id}`, summary: [{ type: 'summary_text', text: `private ${id} é` }], encrypted_content: 'E'.repeat(900) },
+          }) as ContentBlock, text(`authored ${id} é`)] }
         : {}),
     });
     for (const at of [0, 4]) {
@@ -182,7 +194,8 @@ const scenarios: Record<string, Scenario> = {
   'a refused chunk resumed after outages': {
     attempts: [['refusal', 'outage'], ['outage'], ['refusal', 'refusal', 'outage'], ['refusal']], options: everyRung, toolChunk: true,
   },
-  'a refused chunk whose reasoning is rejected': { attempts: [['carriers-rejected', 'refusal']], options: everyRung, reasoning: true },
+  'a refused chunk whose reasoning is rejected': { attempts: [['carriers-rejected', 'refusal']], options: everyRung, reasoning: 'signed' },
+  'a refused chunk whose recall carries redacted reasoning': { attempts: [['refusal']], reasoning: 'redacted' },
   'a refused chunk whose requests a hook edits': { attempts: [['refusal']], options: everyRung, toolChunk: true, hookEdits: true },
   'an accepted chunk whose request a hook edits': { attempts: [['ok']], hookEdits: true },
 };
