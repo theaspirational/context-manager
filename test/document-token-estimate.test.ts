@@ -1,7 +1,8 @@
 /**
  * A document block is priced at the `tokenEstimate` its writer gave it, and at
- * the flat 1,000 without one (#376). Every document is stored as a blob, so the
- * estimate has to be kept with the blob's reference to count once stored.
+ * the flat 1,000 without one (#376). One placed directly in a message or entry
+ * is stored as a blob, so the estimate has to be kept with the blob's reference
+ * to count once stored.
  */
 import { JsStore } from '@animalabs/chronicle';
 import type { ContentBlock } from '@animalabs/membrane';
