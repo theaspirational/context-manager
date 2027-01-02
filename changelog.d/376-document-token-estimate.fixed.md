@@ -16,3 +16,8 @@
   9. A multiplier learned before the upgrade is discarded in a store that holds
   a document with an estimate other than 1,000, in a tool result or not, and
   learned again from the next provider sample. Other stores keep theirs.
+- **Writers of `tokenEstimate`:** stamp only a document your provider route
+  sends. membrane 0.9.0 drops one inside a tool result on the way to Anthropic,
+  while its estimate still counts here: provider usage then comes in under the
+  estimate, the learned multiplier falls for all content, and with a large
+  estimate the window can run over budget.
