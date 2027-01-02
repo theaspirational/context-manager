@@ -2591,7 +2591,8 @@ export interface AutobiographicalConfig {
    * quarantine, names and writes it back without every entry that isn't a
    * record with a string key and a `sourceIds` list whose ids are all
    * non-empty strings (an empty list is kept), and replaces a stored merge
-   * quarantine that isn't a list with an empty one.
+   * quarantine that isn't a list with an empty one. It drops a stored pin's
+   * `level` or `maxLevel` that isn't a non-negative integer.
    */
   auditOnly?: boolean;
   /** Legacy first-choice target-only merge request. Default false. */
@@ -3516,6 +3517,10 @@ export interface ProtectedRange {
    * level. Where pins overlap at a message, a bound takes a classic pin's
    * place there, `level` takes `maxLevel`'s, and the lowest of each kind
    * wins.
+   *
+   * A `level` or `maxLevel` that isn't a non-negative integer is dropped, at
+   * pin time and when a store is loaded. A load that drops one writes the
+   * pins back and logs a warning naming each pin it changed.
    */
   level?: number;
   /**
