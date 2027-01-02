@@ -268,7 +268,7 @@ describe('the topology scripts on messages no record owns', () => {
     const text = script('audit-topology', path, ...windows);
     assert.equal(text.status, 0, text.stdout + text.stderr);
     assert.match(text.stdout, /60 messages, .* 0 topology violation\(s\), compression debt healthy/);
-    assert.match(text.stdout, /left out 5 message\(s\) whose metadata says agent-framework hides them/);
+    assert.match(text.stdout, /left out 5 message\(s\) no chunk owns whose metadata says agent-framework hides them from this agent\. Not checked: /);
     const json = JSON.parse(script('audit-topology', path, ...windows, '--json').stdout) as { hiddenMessages: number };
     assert.equal(json.hiddenMessages, 5);
   });
@@ -286,31 +286,37 @@ describe('the topology scripts on messages no record owns', () => {
     ], { metadata: hiddenHole });
     const audit = script('audit-topology', path, ...windows, '--json');
     assert.equal(audit.status, 2, audit.stderr);
-    const { violations } = JSON.parse(audit.stdout) as { violations: Array<{ id: string; holeSample: string[]; mayBeHidden: boolean }> };
-    assert.deepEqual(violations.map((v) => [v.id, v.holeSample, v.mayBeHidden]), [
-      ['L2-y', m.slice(30, 35), true],
-      ['L1-e', m.slice(48, 50), false],
+    const { violations } = JSON.parse(audit.stdout) as { violations: Array<{ id: string; holeSample: string[] }> };
+    assert.deepEqual(violations.map((v) => [v.id, v.holeSample]), [
+      ['L2-y', m.slice(30, 35)],
+      ['L1-e', m.slice(48, 50)],
     ]);
   });
 
-  it('audit-topology says of a hole only unowned messages make that the agent may hide them', async () => {
-    const path = join(dir, 'hidden-unknown');
-    // Another host's mark, and two rows agent-framework shows: this agent's own injection, and a mark that isn't whole.
-    await seed(path, 60, HOLED, { metadata: (i) => (i === 10 ? { contextInjection: { ...STAMPS[2]!.contextInjection as object, agent: 'agent' } } : i === 11 ? { contextInjection: { agent: 'other' } } : i > 11 && i < 15 ? { hostHides: true } : undefined) });
-    const audit = script('audit-topology', path, ...windows);
-    assert.equal(audit.status, 2, audit.stderr);
-    assert.match(audit.stdout, /left out 0 message\(s\)/);
-    assert.match(audit.stdout, /\n {2}L2 L2-x: .*5 hole\(s\).* \(no chunk owns these messages: no damage if the agent's own viewFilter hides them/);
-
-    // A waiting chunk record owns the second half of this hole, past the five ids the sample lists: damage, whatever the agent hides.
-    const more = join(dir, 'hidden-unknown-owned');
-    const m = await seed(more, 60, [{ id: 'L1-a', level: 1, of: span(5, 9), parent: 'L2-x' }, { id: 'L1-b', level: 1, of: span(20, 24), parent: 'L2-x' }, HOLED[2]!]);
-    const store = JsStore.open({ path: more });
-    store.appendToStateJson(CHUNKS, { id: 'c-waiting', sourceIds: m.slice(15, 20), compressed: false });
+  it('audit-topology counts marked messages a chunk owns, and the unowned ones agent-framework shows', async () => {
+    // A waiting chunk owns 10–14: the repair's plan, a drain and any open with no viewFilter count them.
+    const path = join(dir, 'hidden-owned');
+    const m = await seed(path, 60, HOLED, { metadata: hiddenHole });
+    const store = JsStore.open({ path });
+    store.appendToStateJson(CHUNKS, { id: 'c-waiting', sourceIds: m.slice(10, 15), compressed: false });
     store.close();
-    const owned = JSON.parse(script('audit-topology', more, ...windows, '--json').stdout) as { violations: unknown[] };
-    assert.deepEqual(owned.violations.map((v) => { const { holes, holeSample, holeOwners, mayBeHidden } = v as Record<string, unknown>; return { holes, holeSample, holeOwners, mayBeHidden }; }),
-      [{ holes: 10, holeSample: m.slice(10, 15), holeOwners: [], mayBeHidden: false }]);
+    assert.equal((await startRefuses(path, {})).length, 1, 'premise: a start with no viewFilter refuses it');
+    const owned = script('audit-topology', path, ...windows);
+    assert.equal(owned.status, 2, owned.stderr);
+    assert.match(owned.stdout, /\n {2}L2 L2-x: .*5 hole\(s\)/);
+    assert.doesNotMatch(owned.stdout, /left out/);
+    assert.match(script('repair-topology', path, ...windows).stdout, /1 crossed\n {2}crossed L2 L2-x: .*5 hole\(s\)/, 'the plan agrees');
+
+    // An L1 with no chunk record (a store from before records) owns what it covers too.
+    const legacy = join(dir, 'hidden-owned-l1');
+    await seed(legacy, 60, [...HOLED, { id: 'L1-c', level: 1, of: span(10, 14) }], { metadata: hiddenHole, records: false });
+    assert.equal(script('audit-topology', legacy, ...windows).status, 2);
+
+    // This agent's own injection, and a mark that isn't whole.
+    const shown = join(dir, 'hidden-shown');
+    await seed(shown, 60, HOLED, { metadata: (i) => (i === 10 ? { contextInjection: { ...STAMPS[2]!.contextInjection as object, agent: 'agent' } } : i === 11 ? { contextInjection: { agent: 'other' } } : undefined) });
+    const audit = JSON.parse(script('audit-topology', shown, ...windows, '--json').stdout) as { hiddenMessages: number; violations: Array<{ holes: number }> };
+    assert.deepEqual([audit.hiddenMessages, audit.violations.map((v) => v.holes)], [0, [5]]);
   });
 
   it('repair-topology verifies a repaired store whose agent hides messages', async () => {
@@ -323,7 +329,7 @@ describe('the topology scripts on messages no record owns', () => {
     const applied = script('repair-topology', path, '--apply', ...windows);
     assert.match(applied.stdout, /split L1 L1-e: keep 5/, 'premise: there was something to repair');
     assert.equal(applied.status, 0, applied.stderr);
-    assert.match(applied.stderr, /left out 5 message\(s\)[^]*VERIFIED/);
+    assert.match(applied.stderr, /VERIFIED: .*\n {2}The check left out 5 message\(s\) no chunk owns .* Not checked: whether an open that sees them /);
     assert.equal(script('audit-topology', path, ...windows).status, 0);
   });
 

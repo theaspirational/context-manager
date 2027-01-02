@@ -83,8 +83,7 @@
  * released among them. Pass the resident's --head-window-tokens,
  * --recent-window-tokens and --target-chunk-tokens, which mainly decide
  * which messages those are (see audit-topology for what they leave out, and
- * for the messages agent-framework hides, which the check leaves out too; the
- * plan still counts those a chunk record or L1 owns).
+ * for the hidden messages no record owns, which the check leaves out too).
  * The repair is written by then, and isn't undone. Run again as it stands, it
  * finds nothing to do, because the plan sees those messages only once chunk
  * records hold them. Don't start the resident for that: once a host presents
@@ -112,7 +111,7 @@ import { loadedAsWritten, planTopologyRepair, type RepairInputs, type RepairReco
 import { compressionQuarantineHolds } from '../src/strategies/autobiographical.js';
 import { releasedRecordsLine, summaryIdCounterPast } from '../src/strategies/settle-summaries.js';
 import { flagValue, positionalArg, runsFromArgs, runsLine, RUN_VALUE_FLAGS, RUNS_USAGE, chunkingFromArgs, chunkingLine, CHUNKING_VALUE_FLAGS, CHUNKING_USAGE } from './run-flags.js';
-import { countHidden, hiddenLine, residentView } from './resident-view.js';
+import { hiddenLine, withoutHiddenUnowned } from './resident-view.js';
 import { WindowIndex } from '../src/window-index.js';
 import type { StoredMessage } from '../src/types/index.js';
 
@@ -275,8 +274,9 @@ console.error('APPLIED; verifying with the load-time audit (topologyPolicy rejec
 console.error(`  ${chunkingLine(chunking)}`);
 try {
   const strategy = new AutobiographicalStrategy({ adaptiveResolution: true, hierarchical: true, autoTickOnNewMessage: false, topologyPolicy: 'reject', auditOnly: true, ...chunking });
-  const manager = await ContextManager.open({ path: storePath, strategy, namespace, viewFilter: residentView(namespace), membrane: { complete: async () => ({ content: [] }) } as never });
-  console.error(`  ${hiddenLine(countHidden(manager, namespace))}`);
+  const viewFilter = withoutHiddenUnowned(storePath, namespace);
+  const manager = await ContextManager.open({ path: storePath, strategy, namespace, viewFilter, membrane: { complete: async () => ({ content: [] }) } as never });
+  const hidden = manager.getAllMessages().filter((message) => !viewFilter(message)).length;
   manager.close();
   const report = strategy.getLatestLoadRepairReport();
   if (report && report.dropped.length > 0) {
@@ -298,7 +298,7 @@ try {
   if (left.appendedRecords > 0) {
     console.error(`  the open appended ${left.appendedRecords} chunk record(s)`);
   }
-  console.error('VERIFIED: the store opens under topologyPolicy reject, and the open changed nothing the repair wrote.');
+  console.error('VERIFIED: the store opens under topologyPolicy reject, and the open changed nothing the repair wrote.' + (hidden > 0 ? `\n  The check ${hiddenLine(hidden)}.` : ''));
 } catch (error) {
   console.error(`VERIFICATION FAILED: ${(error as Error).message}`);
   // The plan left nothing crossed among the messages it counts, so the holes are most likely messages no chunk owns.

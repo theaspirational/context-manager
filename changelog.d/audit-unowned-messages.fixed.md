@@ -14,17 +14,18 @@
     main ones as `--head-window-tokens`, `--recent-window-tokens` and
     `--target-chunk-tokens`, with the strategy's defaults, and print the
     values they used.
-  - Both scripts leave out the messages whose metadata says agent-framework
-    hides them from the agent (tuned-out channels, suppressed messages, other
-    agents' stored injections, old reasoning-loss notices), since a start
-    never chunks those, and print how many. The store doesn't say what another
-    host's `viewFilter` hides: a hole that is only messages no chunk owns
-    still counts as a violation, and `audit-topology` marks it as one the
-    agent may hide (`mayBeHidden` with `--json`).
-  - The check `repair-topology --apply` makes of what it wrote counts those
-    messages too, so it exits 2 where it printed VERIFIED for a store with
-    such a hole, and says what to do next. Like `audit-topology`, it reads the
-    shared `messages` slot, not one `--messages-state` names.
+  - Messages no chunk owns whose metadata says agent-framework hides them from
+    the agent (tuned-out channels, suppressed messages, other agents' stored
+    injections, old reasoning-loss notices) still count as no hole, since the
+    agent's start never chunks those. Both scripts print how many they left
+    out (`hiddenMessages` in `audit-topology --json`). An open that sees them,
+    as `drain-autobiographical` does, can still refuse the store. What another
+    `viewFilter` hides the store doesn't say, so a hole of such messages
+    counts.
+  - The check `repair-topology --apply` makes of what it wrote counts what a
+    start would chunk too, so it exits 2 where it printed VERIFIED for a store
+    with such a hole, and says what to do next. Like `audit-topology`, it reads
+    the shared `messages` slot, not one `--messages-state` names.
 - After a branch switch, `AutobiographicalStrategy` no longer places its head
   and recent windows by the messages the previous branch's chunks owned, as it
   could where both branches had as many chunks and summaries.
