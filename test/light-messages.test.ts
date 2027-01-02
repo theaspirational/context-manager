@@ -370,25 +370,6 @@ describe('messages whose content stays in the store', () => {
     await manager.close();
   });
 
-  it('an audit-only open works out what a start would chunk without reading the messages', async () => {
-    const seen = placeItems();
-    await (await filled(200, (i) => (i % 4 === 1 ? [{ type: 'tool_use', id: `t${i}`, name: 'look', input: {} }]
-      : i % 4 === 2 ? [{ type: 'tool_result', toolUseId: `t${i - 1}`, content: 'x '.repeat(200) }] : text(`line ${i} `.repeat(40))) as never)).close();
-    seen.read.length = 0;
-    const cut: number[][] = [];
-    class Watched extends AutobiographicalStrategy {
-      protected assertStoreTopology(messages: ReadonlyArray<{ id: string }>): void {
-        cut.push(...this.chunks.map((chunk) => chunk.messages.map((message) => messages.findIndex((m) => m.id === message.id))));
-        super.assertStoreTopology(messages);
-      }
-    }
-    const manager = await ContextManager.open({ path: PATH, strategy: new Watched({ hierarchical: true, adaptiveResolution: true, auditOnly: true, recentWindowTokens: 0, targetChunkTokens: 300 } as never) });
-    assert.ok(cut.length > 20, `premise: the audit had chunks to count (${cut.length})`);
-    assert.ok(cut.every((chunk) => chunk[chunk.length - 1]! % 4 !== 1), 'none ends at a call');
-    assert.ok(new Set(seen.read).size <= 4, `${new Set(seen.read).size} of 200 messages were read`);
-    await manager.close();
-  });
-
   it('on a published chronicle one compression reads the summary list once', async () => {
     unplaceItems();
     clean();

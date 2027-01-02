@@ -77,41 +77,35 @@
  * slot, as before.
  *
  * After --apply the store is reopened with topologyPolicy 'reject'; the run
- * fails if the audit still finds a crossed summary. That audit also counts
- * the messages no record owns that a start would chunk, which the plan
- * doesn't: it fails where a summary spans such messages, those a split L1
- * released among them. Pass the resident's --head-window-tokens,
- * --recent-window-tokens and --target-chunk-tokens, which mainly decide
- * which messages those are (see audit-topology for what they leave out, and
- * for the hidden messages no record owns, which the check leaves out too).
- * The repair is written by then, and isn't undone. Run again as it stands, it
- * finds nothing to do, because the plan sees those messages only once chunk
- * records hold them. Don't start the resident for that: once a host presents
- * rows, a start under topologyPolicy 'reject' drops the summaries the check
- * named and those above them. On a copy, with the resident stopped, open the
- * namespace once with the resident's own settings and viewFilter, but `topologyPolicy:
- * 'report'` and `autoTickOnNewMessage: false` (not `auditOnly`), and close
- * it: that records the messages and drops no summary for being crossed,
- * though it still lets go of what covers rows out of the window. Then run the
- * repair on the copy again. It keeps a named summary that still has two
- * adjacent sources without the hole, and dissolves one that doesn't: a dry
- * run shows which.
- * Exit 0 = nothing crossed is left among the messages chunk records and L1s
- * own, or a dry run's plan leaves nothing crossed there (nothing to do, a dry
- * run, or applied and verified). Only an applied repair is checked against
- * the messages a start would chunk: where there is nothing to do, run
- * audit-topology for that;
+ * fails if the audit still finds a crossed summary. It also fails if the
+ * resident's next start would: that start chunks messages no record owns,
+ * those a split L1 released among them, and the plan doesn't see them. Pass
+ * the resident's --head-window-tokens, --recent-window-tokens and
+ * --target-chunk-tokens, which mainly decide which messages those are (see
+ * audit-topology). The repair is written by then, and isn't undone; run
+ * again, it finds nothing to do, because the plan sees those messages only
+ * once chunk records hold them. To go on, with the resident stopped, open a
+ * copy once with the resident's own settings and viewFilter, but
+ * `topologyPolicy: 'report'` and `autoTickOnNewMessage: false` (not
+ * `auditOnly`), and close it: that records the messages and drops no summary
+ * for being crossed. Then repair that copy. A named summary that still has
+ * two adjacent sources without the hole is kept, another is dissolved: the
+ * dry run shows which. (A plain start would refuse the store or, once a host
+ * presents rows, drop the named summaries and those above them.)
+ * With nothing to do, or in a dry run, this isn't checked: run audit-topology.
+ * Exit 0 = nothing crossed is left, or a dry run's plan leaves nothing
+ * crossed (nothing to do, a dry run, or applied and verified);
  * a summary listed as `STILL STRANDED …` doesn't change it. 2 = plan
  * incomplete or verification failed; 1 = usage/open error.
  */
 
 import { JsStore } from '@animalabs/chronicle';
-import { ContextManager, AutobiographicalStrategy, StoreTopologyError } from '../src/index.js';
+import { ContextManager, AutobiographicalStrategy } from '../src/index.js';
 import { loadedAsWritten, planTopologyRepair, type RepairInputs, type RepairRecord, type RepairSummary } from '../src/repair/topology.js';
 import { compressionQuarantineHolds } from '../src/strategies/autobiographical.js';
 import { releasedRecordsLine, summaryIdCounterPast } from '../src/strategies/settle-summaries.js';
-import { flagValue, positionalArg, runsFromArgs, runsLine, RUN_VALUE_FLAGS, RUNS_USAGE, chunkingFromArgs, chunkingLine, CHUNKING_VALUE_FLAGS, CHUNKING_USAGE } from './run-flags.js';
-import { hiddenLine, withoutHiddenUnowned } from './resident-view.js';
+import { flagValue, positionalArg, runsFromArgs, runsLine, RUN_VALUE_FLAGS, RUNS_USAGE, chunkingFromArgs, CHUNKING_VALUE_FLAGS, CHUNKING_USAGE } from './run-flags.js';
+import { auditAsStart, startCheckLine, violationLine, type StartAudit } from './start-audit.js';
 import { WindowIndex } from '../src/window-index.js';
 import type { StoredMessage } from '../src/types/index.js';
 
@@ -127,7 +121,7 @@ const flag = (name: string): string | undefined => {
 const namespace = flag('--namespace');
 const USAGE = 'usage: repair-topology <store-path> --namespace <ns> [--apply] [--release-head[=moved|all]] [--release-head-limit <n>] [--mode lossless|compact|rebuild] [--rebuild-since <messageId|ISO date>] [--json] [--messages-state <id>]\n' +
   '  rebuild reads these resident settings, which change which summaries stand alone (pass them as the resident has them):\n' + RUNS_USAGE + '\n' +
-  '  the check after --apply reads these, for messages no chunk owns yet:\n' + CHUNKING_USAGE;
+  '  the check after --apply of what the resident\'s next start would chunk reads these:\n' + CHUNKING_USAGE;
 if (args.includes('--help')) { console.log(USAGE); process.exit(0); }
 if (!storePath || !namespace) {
   console.error(USAGE);
@@ -257,7 +251,7 @@ const changes = plan.detached.length + plan.adopted.length + plan.rehomed.length
   (plan.settled.line ? 1 : 0) + plan.settled.releasedRecords + plan.settled.filteredRecords + (counterBehind ? 1 : 0) +
   (plan.resettled.line ? 1 : 0) + plan.resettled.filteredRecords + plan.resettled.releasedRecords +
   plan.resolutionsClamped;
-if (changes === 0) { console.error(plan.before.length === 0 && plan.strandedLeft.length === 0 ? 'store is clean; nothing to do' : 'nothing to change'); console.error('  (messages no chunk owns yet aren\'t checked here; audit-topology checks them)'); store.close(); process.exit(0); }
+if (changes === 0) { console.error(plan.before.length === 0 && plan.strandedLeft.length === 0 ? 'store is clean; nothing to do' : 'nothing to change'); console.error('  (not checked: messages no chunk owns yet, which the next start may chunk; audit-topology checks them)'); store.close(); process.exit(0); }
 if (!apply) { console.error('DRY RUN — nothing written (add --apply)'); store.close(); process.exit(0); }
 if (counterBehind) store.setStateJson(counterState, counterPast);
 store.setStateJson(sumsState, plan.result.summaries);
@@ -271,13 +265,15 @@ if (mode === 'rebuild') {
     '  A summarizer that needs tool definitions (Fable, Mythos) compresses nothing without them: give --tools-log a log of the resident\'s requests.');
 }
 console.error('APPLIED; verifying with the load-time audit (topologyPolicy reject)…');
-console.error(`  ${chunkingLine(chunking)}`);
 try {
-  const strategy = new AutobiographicalStrategy({ adaptiveResolution: true, hierarchical: true, autoTickOnNewMessage: false, topologyPolicy: 'reject', auditOnly: true, ...chunking });
-  const viewFilter = withoutHiddenUnowned(storePath, namespace);
-  const manager = await ContextManager.open({ path: storePath, strategy, namespace, viewFilter, membrane: { complete: async () => ({ content: [] }) } as never });
-  const hidden = manager.getAllMessages().filter((message) => !viewFilter(message)).length;
-  manager.close();
+  const strategy = new AutobiographicalStrategy({ adaptiveResolution: true, hierarchical: true, autoTickOnNewMessage: false, topologyPolicy: 'reject', auditOnly: true });
+  const manager = await ContextManager.open({ path: storePath, strategy, namespace, membrane: { complete: async () => ({ content: [] }) } as never });
+  let atStart: StartAudit;
+  try {
+    atStart = await auditAsStart(manager.getStore(), namespace, chunking);
+  } finally {
+    manager.close();
+  }
   const report = strategy.getLatestLoadRepairReport();
   if (report && report.dropped.length > 0) {
     console.error(`LOADER REPAIR: the open dropped ${report.dropped.length} summar${report.dropped.length === 1 ? 'y' : 'ies'} holding text (${report.droppedTokens} tokens): ` +
@@ -298,14 +294,17 @@ try {
   if (left.appendedRecords > 0) {
     console.error(`  the open appended ${left.appendedRecords} chunk record(s)`);
   }
-  console.error('VERIFIED: the store opens under topologyPolicy reject, and the open changed nothing the repair wrote.' + (hidden > 0 ? `\n  The check ${hiddenLine(hidden)}.` : ''));
+  console.error(`  ${startCheckLine(chunking, atStart.hidden)}`);
+  if (atStart.violations.length > 0) {
+    console.error(`VERIFICATION FAILED: the repair is written, and nothing chunk records and L1s own is crossed, but the resident's next start would chunk messages no record owns yet, inside ${atStart.violations.length} summar${atStart.violations.length === 1 ? 'y' : 'ies'}:`);
+    for (const v of atStart.violations) console.error(`  ${violationLine(v)}`);
+    console.error('  If the settings above are the resident\'s, keep it stopped, and run no drain yet: either would refuse the store or, once a host presents rows, drop these summaries. ' +
+      'Run again now, the repair finds nothing to do; the header of scripts/repair-topology.ts says how to go on. ' +
+      'If a viewFilter of the host\'s own hides those messages from the agent, they are no damage.');
+    process.exit(2);
+  }
+  console.error('VERIFIED: the store opens under topologyPolicy reject, and the open changed nothing the repair wrote.');
 } catch (error) {
   console.error(`VERIFICATION FAILED: ${(error as Error).message}`);
-  // The plan left nothing crossed among the messages it counts, so the holes are most likely messages no chunk owns.
-  if (error instanceof StoreTopologyError) {
-    console.error('  The repair is written. What the check still finds is most likely messages no chunk owns yet, which the plan can\'t see: run again now, it finds nothing to do. ' +
-      'Check that the chunking settings above are the resident\'s, and that its own viewFilter doesn\'t hide those messages: the store doesn\'t say, and hidden they are no damage. Keep the resident stopped, and run no drain yet: its start, or a drain, would refuse the store or, once a host presents rows, drop the summaries named here. ' +
-      'The header of scripts/repair-topology.ts says how to record those messages on a copy without that, and repair it again.');
-  }
   process.exit(2);
 }

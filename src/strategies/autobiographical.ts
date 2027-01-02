@@ -3707,8 +3707,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       if (abortIfStale()) return;
       this.demoteSplitSummaries(messages, ctx);
       if (abortIfStale()) return;
-      if (this.config.auditOnly) this.auditAsStart(messages, ctx.messageStore);
-      else this.assertStoreTopology(messages);
+      this.assertStoreTopology(messages);
       // Kick the merge ladder for pre-existing unmerged summaries. Normally a
       // compression/merge completion does this, but a store that boots with a
       // backlog above threshold and an empty queue (e.g. after a pyramid
@@ -3812,7 +3811,6 @@ export class AutobiographicalStrategy implements ResettableStrategy {
   /** Drop every branch-derived mirror without touching durable state. */
   private clearBranchMirrors(): void {
     this.chunks = [];
-    this._ownedIdsCache = null;
     this.pendingCompression = null;
     this.pendingCompressionWork = null;
     this.compressionQueue = [];
@@ -8464,9 +8462,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    * the open throws StoreTopologyError on what it names (assertStoreTopology),
    * but once a host presents, an open that isn't audit-only first demotes
    * every summary it names (demoteSplitSummaries) and throws only on what it
-   * still names after that. An audit-only open audits the chunks a start
-   * would cut (auditAsStart), then lets go of them, so for what it found
-   * read getTopologyViolations(): a later call here doesn't count them.
+   * still names after that.
    */
   auditStoreTopology(messages: ReadonlyArray<{ id: MessageId }>): TopologyViolation[] {
     this.refreshStoreOrder(messages);
@@ -8719,35 +8715,6 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     }
   }
 
-  /** Whether rebuildChunks cuts the frontier in an audit-only open, writing no record (auditAsStart). */
-  private cutForAudit = false;
-
-  /**
-   * An audit-only load's gate: audits the chunks a start under this config
-   * would cut, so that it finds the holes that start finds, then rebuilds
-   * without them. The cut is priced at a multiplier of 1, as a start's is
-   * before its first compile: on a branch switch the store still has the one
-   * the last branch learned. Each rebuild starts from no chunks, as a load's
-   * does: KnowledgeStrategy places its windows by the chunks it had.
-   */
-  private auditAsStart(messages: ReadonlyArray<{ id: MessageId }>, store: MessageStoreView): void {
-    const rebuild = (): void => {
-      this.resetChunks();
-      this.rebuildChunks(store);
-    };
-    const applied = store.getTokenCalibration?.();
-    this.cutForAudit = true;
-    try {
-      if (applied !== undefined) store.setTokenCalibration?.(1);
-      rebuild();
-      this.assertStoreTopology(messages);
-    } finally {
-      this.cutForAudit = false;
-      if (applied !== undefined) store.setTokenCalibration?.(applied);
-    }
-    rebuild();
-  }
-
   /** Load-time gate: audit, then throw (reject) or record + shout (report). */
   protected assertStoreTopology(messages: ReadonlyArray<{ id: MessageId }>): void {
     const violations = this.auditStoreTopology(messages);
@@ -8760,9 +8727,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     this.diag.error(
       `[store-topology] ⛔ ${violations.length} summar${violations.length === 1 ? 'y owns' : 'ies own'} ` +
         `non-contiguous leaves (policy=${policy}):\n${detail}` +
-        (violations.length > 20 ? `\n  … +${violations.length - 20} more` : '') +
-        // An operator's tool may not know what the resident hides; the store doesn't say.
-        (this.cutForAudit ? '\n  This audit counts messages no chunk record owns. Any that the resident\'s viewFilter hides, and this open\'s doesn\'t, are no hole.' : ''),
+        (violations.length > 20 ? `\n  … +${violations.length - 20} more` : ''),
     );
     logCompressionCall({
       event: 'store-topology-violation',
@@ -22445,6 +22410,15 @@ export class AutobiographicalStrategy implements ResettableStrategy {
   }
 
   /**
+   * Whether an audit-only open cuts the frontier too, in memory and with no
+   * record, so that its audit finds what a start under this config would
+   * (#385). For a one-off audit (scripts/start-audit.ts), never to compress with.
+   */
+  protected get auditsFrontier(): boolean {
+    return false;
+  }
+
+  /**
    * Rebuild the chunk list: persisted records own the past; the running-sum
    * chunker only extends at the frontier, and a chunk is only ever created
    * once it CLOSES (reaches targetChunkTokens). The trailing partial chunk
@@ -22556,9 +22530,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     // ---- 3. Chunk the frontier: compressible messages not owned by any record. ----
     // An audit-only open never mints records: its head window and chunk size
     // are not the resident's, and a record written here would be compressed
-    // by the resident at its next boot. Its topology audit cuts the frontier
-    // for itself, unrecorded (auditAsStart).
-    if (this.config.auditOnly && !this.cutForAudit) {
+    // by the resident at its next boot.
+    if (this.config.auditOnly && !this.auditsFrontier) {
       this.orderCompressionQueue();
       return;
     }
@@ -22585,7 +22558,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       // span is owned and never re-keyed by config drift or restarts. A dry
       // select's chunks stay unrecorded: select() puts the last committing
       // rebuild's chunks back after it.
-      if (this.chunkPersistenceEnabled && !this._dryRunSelect && !this.cutForAudit) {
+      if (this.chunkPersistenceEnabled && !this._dryRunSelect && !this.config.auditOnly) {
         const record: ChunkRecord = {
           id: `c-${this.chunkIdCounter++}`,
           sourceIds: chunk.messages.map(m => m.id),
@@ -22771,9 +22744,6 @@ export class AutobiographicalStrategy implements ResettableStrategy {
   protected lastMessageContainsToolUse(chunk: StoredMessage[]): boolean {
     const last = chunk[chunk.length - 1];
     if (!last) return false;
-    // A message whose content is in the store says it without being read.
-    const facts = factsOf(last);
-    if (facts) return facts.tools?.some(([, result]) => !result) ?? false;
     return last.content.some((b) => b.type === 'tool_use');
   }
 
