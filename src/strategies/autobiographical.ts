@@ -516,8 +516,9 @@ class CompressionModelBlocked extends Error {
 
 function compressionFailureKind(error: unknown): CompressionFailureKind {
   // A host's withdrawal is no outcome of the call, as an abort is none: it is
-  // rethrown with nothing recorded, and the work keeps its place.
-  if (isCompressionWithdrawn(error)) return 'abort';
+  // rethrown with nothing recorded, and the work keeps its place. So is a
+  // hold's stop, which made no call.
+  if (isCompressionWithdrawn(error) || error instanceof CompressionHoldDiscard) return 'abort';
   if (error instanceof Error && error.name === 'AbortError') return 'abort';
   if (isCompressionPolicyBlock(error)) return 'rejection';
   const type = compressionErrorType(error);
@@ -1250,6 +1251,14 @@ type CompressionAttemptOutcome =
  */
 class MergeHoldDiscard extends Error {
   override name = 'MergeHoldDiscard';
+}
+
+/**
+ * A compression hold was placed on an L1's span while its ladder ran: the
+ * ladder makes no further call and quarantines nothing. No failure.
+ */
+class CompressionHoldDiscard extends Error {
+  override name = 'CompressionHoldDiscard';
 }
 
 class SummariesAcrossWindows extends Error {
@@ -13586,6 +13595,20 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     let stitchedFoldRequestHashes: string[] | undefined;
 
     try {
+      /**
+       * Throws where a hold was placed on the chunk's span since tick looked:
+       * asked before each call and before an exhaustion, either of which
+       * would act on the held message. Work an operator runs (externalWork)
+       * sends nothing to a provider.
+       */
+      const requireUnheld = (): void => {
+        if (this.externalWork || !this.chunkHasHeldMessage(chunk, this.holdBlockedIds(ctx.messageStore))) return;
+        this.diag.warn(
+          '[autobiographical] a compression hold was placed on the chunk\'s span mid-request: ' +
+            'no further call and no quarantine until it is released',
+        );
+        throw new CompressionHoldDiscard('compression hold placed mid-request');
+      };
       const runAttempt = async (
         attemptRequest: NormalizedRequest,
         curveLabel: string,
@@ -13607,6 +13630,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
             name: 'CompressionBranchDiscard',
           });
         }
+        requireUnheld();
         // Not sent: a provider blocked the chunk for this model. The rung is
         // answered as the block was (ladderStep, the split rung's pieces).
         const attemptModel = this.compressionRequestModel(attemptRequest);
@@ -13729,6 +13753,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
           // Stripping removes only blocks and the messages it empties, so the
           // prepared request stays prepared.
           failedAttempt = undefined;
+          requireUnheld();
           acceptedRequest = stripReasoningFromRequest(attemptRequest);
           attemptStripped = true;
           try {
@@ -13855,7 +13880,13 @@ export class AutobiographicalStrategy implements ResettableStrategy {
        * the ledger's lock: through this instance (windowLost marks it), or
        * through another sharing the store (spanLetGoElsewhere).
        */
-      const spanInWindow = (): boolean => !this._spanLeftWindow.has(chunk) && !this.spanLetGoElsewhere(chunk, recordSources, ctx, spanOrdinals);
+      const spanInWindow = (): boolean => {
+        if (this._spanLeftWindow.has(chunk) || this.spanLetGoElsewhere(chunk, recordSources, ctx, spanOrdinals)) return false;
+        // Both exhaustions ask this under the lock, which a hold can be
+        // placed while they await: it stops them here.
+        requireUnheld();
+        return true;
+      };
       /** The opt-in compression log's line for an exhaustion, at either exit: the record the ladder wrote. */
       const logExhausted = (): void => logCompressionCall({
         event: 'compression:curve-exhausted',
@@ -15218,6 +15249,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       // Leave the chunk raw rather than poisoning memory with an empty summary.
       if (!summaryText.trim()) {
         if (this.spanLeftWindowMidRequest(chunk)) return;
+        requireUnheld();
         this.diag.warn(`[autobiographical] empty L1 summary for chunk of ${chunk.messages.length} msgs — quarantining (chunk stays raw)`);
         // Durable accounting (cm #55): without it, an all-thinking chunk
         // that survived the prose retry was re-attempted on every
@@ -15389,6 +15421,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       this.checkMergeThreshold();
     } catch (error) {
       if (error instanceof Error && error.name === 'CompressionBranchDiscard') return;
+      // The chunk stays uncompressed and is re-queued when the hold is released.
+      if (error instanceof CompressionHoldDiscard) return;
       // No failure: compressChunkHierarchical runs the chunk again on the
       // fallback model, and settles this call's waiters with that run's end.
       if (error instanceof CompressionModelBlocked) {
