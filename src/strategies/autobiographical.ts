@@ -8836,7 +8836,12 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     }
     const at = queue.findIndex((item) => mergeFailureKey(item) === mergeFailureKey(merge));
     const updated = { ...merge };
-    if (updated.fallbackModel && !sent.fallbackModel) {
+    const movedMeanwhile = updated.fallbackModel && !sent.fallbackModel;
+    if (movedMeanwhile && blocked && !updated.blockedModel) {
+      // The compression model's policy block moves the entry itself, below,
+      // as if it had come first: the group isn't narrowed on that model.
+      updated.fallbackModel = undefined;
+    } else if (movedMeanwhile) {
       // A sibling's answer moved the entry to the fallback model while this
       // call was out: this one says nothing of that model.
       if (refusedAlone) {

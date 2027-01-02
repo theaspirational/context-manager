@@ -1543,6 +1543,29 @@ describe('a group refused alone is tried again', () => {
     });
   }
 
+  for (const mergeAttemptLimit of [1, 2]) {
+    it(`a policy block that comes once a refusal moved the merge to the fallback model (limit ${mergeAttemptLimit}): the blocked model is sent no part of the group, nor the group again`, async () => {
+      const config = { compressionFallbackModel: 'other-model', compressionMergeSplitFallback: true, mergeAttemptLimit };
+      const fx = await Fixture.grown(`late-block-split-${mergeAttemptLimit}`, config, Autobiographical, 60);
+      const l1s = fx.inOrder(1);
+      const group = idsOf(l1s.slice(0, 4));
+      fx.strategy.queueMerge(2, group);
+      fx.state.refuse = REFUSE_MERGES;
+      await fx.ticks(mergeAttemptLimit - 1);
+      const sibling = await sentByTwo(fx, config, [() => answer('refusal'), POLICY_BLOCK]);
+      const before = fx.sent.length;
+      await fx.ticks(8);
+      assert.deepEqual([...new Set(fx.sent.slice(before).map((request) => request.model))], ['other-model']);
+      assert.deepEqual([fx.strategy.records().map((r) => r.sourceIds), fx.strategy.queue], [[group], []]);
+      fx.state.refuse = () => false;
+      fx.strategy.queueMerge(2, idsOf(l1s.slice(4, 6)));
+      await fx.ticks(1);
+      assert.deepEqual([fx.inOrder(2).length, retries(fx)], [1, []], 'a merge landed, and brings no try');
+      await sibling.manager.close();
+      await fx.close();
+    });
+  }
+
   it('the log says when a group starts being left out, and when a try leaves it so', async () => {
     const log = join(dir, 'marks.jsonl');
     const previous = process.env.CONTEXT_MANAGER_COMPRESSION_LOG;

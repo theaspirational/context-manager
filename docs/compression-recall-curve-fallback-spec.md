@@ -514,9 +514,15 @@ takes the count from before its call. Where one of the two answers is a policy
 block, the group's tries on that model are used up, whichever comes first. An
 answer that comes once the group waits for its next try, or once the other
 manager's answer has moved a merge to `compressionFallbackModel`, is no answer
-to what waits there. With `compressionMergeSplitFallback` on, a policy block that
-comes once the other manager's refusal has split the group, or moved on to its
-next part, doesn't stop the parts already queued: they still go to that model.
+to what waits there. A policy block that comes after that move has the effect it
+has when it comes first: the fallback model gets its attempts as after any
+block, and the group isn't narrowed.
+
+There is one exception, with `compressionMergeSplitFallback` on: a policy block
+that comes once a refusal the other manager got has split the group, or decided
+the part both had sent, doesn't stop that model. The narrowing goes on there,
+with new parts too, and what is left of the group can be tried there again
+later, as any group refused alone.
 
 Due isn't sent: with several groups due, a try can come a few landings later.
 
