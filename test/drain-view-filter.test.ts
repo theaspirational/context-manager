@@ -14,7 +14,6 @@ import { spawnSync } from 'node:child_process';
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { pathToFileURL } from 'node:url';
 import { JsStore } from '@animalabs/chronicle';
 
 import { AutobiographicalStrategy, ContextManager } from '../src/index.js';
@@ -22,6 +21,7 @@ import type { SummaryEntry } from '../src/types/strategy.js';
 
 const NS = 'agents/agent';
 const WINDOWS = { headWindowTokens: 0, recentWindowTokens: 500 };
+const STRATEGY = { compressionModel: 'stub', adaptiveResolution: true, hierarchical: true, autoTickOnNewMessage: false, ...WINDOWS };
 const dir = mkdtempSync(join(tmpdir(), 'drain-view-'));
 after(() => rmSync(dir, { recursive: true, force: true }));
 const recipe = join(dir, 'recipe.json');
@@ -33,19 +33,19 @@ const OWN_MARK = { ownMark: true };
 
 /**
  * A store its agent wrote without seeing the messages marked `mark`: 33–44,
- * inside an L2, and 210–221, which nothing covers yet. The visible messages
+ * inside an L2, and 213–224, inside a waiting chunk. The visible messages
  * from 200 on wait for compression.
  */
 async function seed(path: string, mark: Record<string, unknown>, presented: boolean, namespace?: string): Promise<{ hidden: Set<string>; summaries: SummaryEntry[] }> {
   const key = Object.keys(mark)[0]!;
-  const strategy = new AutobiographicalStrategy({ compressionModel: 'stub', adaptiveResolution: true, hierarchical: true, autoTickOnNewMessage: false, ...WINDOWS });
+  const strategy = new AutobiographicalStrategy(STRATEGY);
   const manager = await ContextManager.open({
     path, strategy, ...(namespace ? { namespace } : {}), viewFilter: (m) => !m.metadata?.[key],
     membrane: { complete: async () => ({ stopReason: 'end_turn', content: [{ type: 'text', text: 'A short memory.' }] }) } as never,
   });
   const hidden = new Set<string>();
   const add = (i: number): void => {
-    const hide = (i >= 33 && i < 45) || (i >= 210 && i < 222);
+    const hide = (i >= 33 && i < 45) || (i >= 213 && i < 225);
     const id = manager.addMessage(i % 2 ? 'agent' : 'user', [{ type: 'text', text: `${hide ? 'HELD' : 'note'} ${i} ${'abc '.repeat(290)}` }], hide ? mark : undefined);
     if (hide) hidden.add(id);
     if (presented) manager.presentRows([id]);
@@ -69,9 +69,9 @@ const requests = join(dir, 'requests');
 /** Loaded before a script: each request goes to a file, and gets an answer. */
 const ANSWERS = `data:text/javascript,${encodeURIComponent(`
 import { appendFileSync } from 'node:fs';
-import { AutobiographicalStrategy } from ${JSON.stringify(pathToFileURL(join(process.cwd(), 'dist/src/index.js')).href)};
-AutobiographicalStrategy.prototype.callProvider = async function (...args) {
-  appendFileSync(${JSON.stringify(requests)}, args.map((a) => { try { return JSON.stringify(a) ?? ''; } catch { return ''; } }).join(' ') + '\\n');
+import { Membrane } from ${JSON.stringify(import.meta.resolve('@animalabs/membrane'))};
+Membrane.prototype.complete = async function (request) {
+  appendFileSync(${JSON.stringify(requests)}, JSON.stringify(request) + '\\n');
   return { stopReason: 'end_turn', content: [{ type: 'text', text: 'what happened here, in a few words' }] };
 };
 `)}`;
@@ -118,7 +118,7 @@ for (const presented of [false, true]) describe(`a store with hidden messages, $
 
   it('the drain does not start where a waiting chunk stands over such messages', async () => {
     const path = join(dir, `drain-waiting-${presented}`);
-    const strategy = new AutobiographicalStrategy({ compressionModel: 'stub', adaptiveResolution: true, hierarchical: true, autoTickOnNewMessage: false, ...WINDOWS });
+    const strategy = new AutobiographicalStrategy(STRATEGY);
     const manager = await ContextManager.open({ path, strategy, namespace: NS, viewFilter: (m) => !m.metadata?.ownMark, membrane: {} as never });
     for (let i = 0; i < 40; i++) {
       const id = manager.addMessage(i % 2 ? 'agent' : 'user', [{ type: 'text', text: `message ${i} ${'abc '.repeat(290)}` }], i >= 4 && i < 7 ? OWN_MARK : undefined);
@@ -181,25 +181,59 @@ for (const presented of [false, true]) describe(`a store with hidden messages, $
     assert.deepEqual(state(path, NS, 'summaries'), summaries);
   });
 
-  it('the zero-recall surgery opens the store as the drain does', async () => {
+  it('the zero-recall surgery sends what the agent sees, and does not start where the drain would not', async () => {
     const tools = join(dir, 'tools.json');
     writeFileSync(tools, '[]');
     const sha256 = (path: string): string => createHash('sha256').update(readFileSync(path)).digest('hex');
-    for (const [mark, said] of [[TUNED_OUT, /parent branch mismatch main/], [OWN_MARK, /these stand over messages no chunk record owns/]] as const) {
-      const path = join(dir, `surgery-${Object.keys(mark)[0]}-${presented}`);
-      const { summaries } = await seed(path, mark, presented, NS);
-      const config = join(dir, 'op.json');
-      // The wrong parent branch stops it right after its open.
+    const surgery = (path: string, target: object) => {
+      const config = join(dir, 'op.json'), receiptPath = join(dir, 'receipt.json');
+      for (const file of [requests, receiptPath]) rmSync(file, { force: true });
       writeFileSync(config, JSON.stringify({
-        storePath: path, namespace: NS, branchName: 'surgery/x', expectedParentBranch: 'not-main', expectedRecordsSha256: sha256(join(path, 'records.log')),
-        toolsPath: tools, expectedToolsSha256: sha256(tools), targetChunkIndex: 0, expectedSourceRange: ['a', 'b'], expectedQuarantineKey: 'k',
-        summaryParticipant: 'agent', strategyConfig: { adaptiveResolution: true, ...WINDOWS }, receiptPath: join(dir, 'receipt.json'), acknowledgeStoppedCopiedOrBackedUpStore: true,
+        storePath: path, namespace: NS, branchName: 'surgery/x', expectedParentBranch: 'main', expectedRecordsSha256: sha256(join(path, 'records.log')),
+        toolsPath: tools, expectedToolsSha256: sha256(tools), ...target,
+        summaryParticipant: 'agent', strategyConfig: STRATEGY, receiptPath, acknowledgeStoppedCopiedOrBackedUpStore: true,
       }));
-      const r = run('one-shot-zero-recall-surgery', '--config', config, '--execute');
-      assert.notEqual(r.status, 0);
-      assert.match(r.stderr, said);
-      assert.deepEqual(ids(state<SummaryEntry>(path, NS, 'summaries')), ids(summaries));
-    }
+      return { ...run('one-shot-zero-recall-surgery', '--config', config, '--execute'), receiptPath };
+    };
+
+    const own = join(dir, `surgery-own-${presented}`);
+    const before = (await seed(own, OWN_MARK, presented, NS)).summaries;
+    const refused = surgery(own, { targetChunkIndex: 0, expectedSourceRange: ['a', 'b'], expectedQuarantineKey: 'k' });
+    assert.notEqual(refused.status, 0);
+    assert.match(refused.stderr, /these stand over messages no chunk record owns/);
+    assert.ok(!existsSync(requests));
+    assert.deepEqual(state(own, NS, 'summaries'), before);
+
+    const path = join(dir, `surgery-${presented}`);
+    const { hidden, summaries } = await seed(path, TUNED_OUT, presented, NS);
+    // The model refuses every waiting chunk; the surgery takes the one around the hidden 213-224.
+    const strategy = new AutobiographicalStrategy(STRATEGY);
+    const manager = await ContextManager.open({
+      path, strategy, namespace: NS, viewFilter: (m) => !m.metadata?.tuneOut,
+      membrane: { complete: async () => ({ stopReason: 'refusal', content: [] }) } as never,
+    });
+    for (let i = 0; i < 10; i++) await manager.tick();
+    const { keys, spans } = strategy.getCompressionQuarantineStatus();
+    const around = [...hidden].map(Number).at(-1)!;
+    const at = spans.findIndex((span) => Number(span.firstMessageId) < around && around < Number(span.lastMessageId));
+    assert.ok(at >= 0, 'premise: a quarantined chunk stands around hidden messages');
+    const { firstMessageId, lastMessageId } = spans[at]!;
+    const { chunks } = strategy as unknown as { chunks: Array<{ index: number; messages: Array<{ id: string }> }> };
+    const targetChunkIndex = chunks.find((c) => c.messages[0]!.id === firstMessageId)!.index;
+    manager.close();
+
+    const r = surgery(path, { targetChunkIndex, expectedSourceRange: [firstMessageId, lastMessageId], expectedQuarantineKey: keys[at] });
+    assert.equal(r.status, 0, r.stdout + r.stderr);
+    const sent = readFileSync(requests, 'utf8');
+    assert.equal(sent.trimEnd().split('\n').length, 1, 'one request');
+    assert.match(sent, /note 212 .*note 225 /, 'premise: the request holds the history around the hidden messages');
+    assert.doesNotMatch(sent, /HELD/);
+    assert.doesNotMatch(sent, /\[CM\] Recall memory/);
+    const receipt = JSON.parse(readFileSync(r.receiptPath, 'utf8')) as { call: { removedRecallIds: string[] }; after: { branch: { name: string }; newSummaries: SummaryEntry[] } };
+    assert.ok(receipt.call.removedRecallIds.length > 0);
+    assert.equal(receipt.after.branch.name, 'surgery/x');
+    assert.deepEqual(ids(state<SummaryEntry>(path, NS, 'summaries')), [...ids(summaries), ...ids(receipt.after.newSummaries)]);
+    assert.equal(receipt.after.newSummaries.length, 1);
   });
 
   it('the think-echo scripts read and edit the messages, and leave the memory alone', async () => {
