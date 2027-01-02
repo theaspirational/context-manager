@@ -184,18 +184,18 @@ interface ContextManagerBaseConfig {
    * state follows the branch); do not reach for a filter.
    *
    * Loosening or removing a predicate isn't retroactive either. A summary
-   * can span a message the strategy never saw. Shown that message, the next
-   * open chunks it, and the summary then covers no unbroken run. (Not while
-   * a window or a pin keeps it raw, or too few messages stand with it to
-   * fill a chunk; it can go into a compression request as context even so.)
-   * In legacy mode the open throws
+   * can span a message the strategy never saw. Once the strategy is shown
+   * that message and chunks it, at the next open or later, the summary
+   * covers no unbroken run. (While the message is raw, it can go into a
+   * compression request as context.) In legacy mode an open then throws
    * StoreTopologyError and keeps the summaries: open with the old predicate
    * again. Once a host presents rows, the autobiographical strategy instead
    * drops each such summary and those above it, and what was hidden is
    * summarized into the agent's memory. (Under topologyPolicy `'report'` the
    * store opens in either mode and keeps those summaries, and the hidden
-   * message is chunked all the same.) The store doesn't record the predicate, so every tool that opens
-   * the store to compress needs the same one. Try a looser one on a copy.
+   * message is chunked all the same.) The store doesn't record the
+   * predicate, so every tool that opens the store to compress needs the same
+   * one. Try a looser one on a copy.
    *
    * Predicates keyed
    * on ingestion-time stamps that never change (tune-out's

@@ -19,9 +19,9 @@
  * agent-framework hides them (a tuned-out channel's, say) are left out,
  * counted on stderr and as `hiddenMessages` in the start line. The store
  * doesn't hold a viewFilter of the host's own, so don't run it for a host
- * with one. Where a summary, or a chunk waiting for compression, stands over
- * messages no chunk record owns, as such a filter leaves them, it ends as
- * not-started, having written no more than the repairs any open makes (see
+ * with one. Where it would chunk messages no record owns that stand inside a
+ * summary, or a chunk waiting for compression, as such a filter leaves them,
+ * it ends as not-started, having written no more than any open does (see
  * `auditOnly`); also where most chunk records hold no message the agent sees.
  * Run again, it goes on from the store as it stands.
  */

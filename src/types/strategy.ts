@@ -2582,7 +2582,8 @@ export interface AutobiographicalConfig {
    * quarantine, names and writes it back without every entry that isn't a
    * record with a string key and a `sourceIds` list whose ids are all
    * non-empty strings (an empty list is kept), and replaces a stored merge
-   * quarantine that isn't a list with an empty one.
+   * quarantine that isn't a list with an empty one. And where the store has
+   * L1s but no chunk records, it writes the records of those L1s.
    */
   auditOnly?: boolean;
   /** Legacy first-choice target-only merge request. Default false. */

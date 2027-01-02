@@ -52,7 +52,7 @@ async function main() {
     adaptiveResolution: true,
     targetChunkTokens: 3000,
     topologyPolicy: 'report',
-    auditOnly: true, // reads only: no chunk recorded, no summary dropped (#611)
+    auditOnly: true, // reads only: cuts no new chunk, drops no summary over a hole (#611)
   });
   const manager = await ContextManager.open({
     path: storePath,
