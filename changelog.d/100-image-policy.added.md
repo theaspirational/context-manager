@@ -12,12 +12,13 @@
     summary written under `'placeholders'` was written without seeing them.
   - Changing it is a new request regime for L1 compression, so a chunk already
     in the compression quarantine gets a fresh bounded attempt. A merge in the
-    merge quarantine is not retried by it: `clearMergeQuarantine` is.
+    merge quarantine is not retried by it; `clearMergeQuarantine` does that.
   - The image limits and ceilings have nothing to decide under it, and no
     line is logged about them. `imageCeilings()` still reports the ceilings.
   - It covers the images the limits count, so not one inside an opaque
     provider item, nor what a host injects or appends itself, such as the
     images of a tool result it adds to a running request.
-  - A value that is neither of the two throws at construction.
+  - Unset (`undefined` or `null`) is `'live'`. Any other value that is neither
+    of the two throws at construction.
   - `PassthroughStrategy` had no options; its constructor now takes this one.
     It has a `renderAsNewest` only under `'placeholders'`.

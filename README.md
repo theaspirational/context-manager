@@ -48,7 +48,7 @@ To use a store your application already holds, pass it as `store` (a Chronicle `
 | `AutobiographicalStrategy` | Recent messages as they are, and older history as summaries the agent's model writes, merged into higher levels as they accumulate. |
 | `KnowledgeStrategy` | An `AutobiographicalStrategy` for knowledge-extraction work. It chunks at phase transitions, compresses each phase with its own prompts, and keeps unresolved leads across levels. |
 
-For a model that takes no image input, give any of them `imagePolicy: 'placeholders'`. Every image in compiled history and in the requests that write summaries is then sent as a text placeholder, and the store keeps the originals, so setting it back to `'live'` (the default) sends them again. It doesn't cover images a host adds to a request itself, or one inside an opaque provider item, such as a Responses `image_generation_call`.
+For a model that takes no image input, give any of them `imagePolicy: 'placeholders'`. Every image in compiled history and in the requests that write summaries is then sent as a text placeholder, and the store keeps the originals, so setting it back to `'live'` (the default) sends them again. Changing it doesn't by itself retry a merge in the merge quarantine; `clearMergeQuarantine` does. It doesn't cover images a host adds to a request itself, or one inside an opaque provider item, such as a Responses `image_generation_call`.
 
 ## The autobiographical strategy
 

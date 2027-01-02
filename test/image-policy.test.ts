@@ -135,7 +135,8 @@ describe("imagePolicy 'placeholders': the compiled window", () => {
   it("leaves 'live', the default, as it was", async () => {
     for (const make of Object.values(STRATEGIES)) {
       const sent: string[] = [];
-      for (const policy of [{}, { imagePolicy: undefined }, { imagePolicy: 'live' }] as Policy[]) {
+      // null is unset too, as a host's JSON may hold it.
+      for (const policy of [{}, { imagePolicy: undefined }, { imagePolicy: null }, { imagePolicy: 'live' }] as Policy[]) {
         const manager = await ContextManager.open({ path: freshPath(), strategy: make(policy) });
         addPictures(manager);
         sent.push(JSON.stringify((await manager.compile(ROOMY)).messages.map((m) => m.content)));
@@ -143,6 +144,7 @@ describe("imagePolicy 'placeholders': the compiled window", () => {
       }
       assert.equal(sent[1], sent[0]);
       assert.equal(sent[2], sent[0]);
+      assert.equal(sent[3], sent[0]);
     }
     assert.equal(new PassthroughStrategy().renderAsNewest, undefined, 'passthrough answers renderAsNewest under the policy alone');
   });

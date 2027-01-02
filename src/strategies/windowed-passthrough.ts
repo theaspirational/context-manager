@@ -92,8 +92,8 @@ export interface WindowedPassthroughOptions {
   /**
    * 'placeholders' sends every image as the text placeholder, for a model that
    * takes no image input, mirroring `AutobiographicalConfig.imagePolicy`. The
-   * limits below then have nothing to decide. Default 'live'; a value that is
-   * neither throws.
+   * limits below then have nothing to decide. Unset (undefined or null) is
+   * 'live'; any other value that is neither throws.
    */
   imagePolicy?: 'live' | 'placeholders';
   /**

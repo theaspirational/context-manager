@@ -2224,7 +2224,8 @@ export interface AutobiographicalConfig {
    * the default, sends them within the limits below. 'placeholders' sends
    * none: every image, in the newest message and nested in tool results
    * included, goes out as the text placeholder the limits use, in the compiled
-   * window, in compression and merge prompts, and in transition summaries,
+   * window and in compression and merge prompts (a transition summary's prompt,
+   * which carries only text, gets it for each top-level image),
    * and is priced as that text wherever a request is planned or priced. For a
    * model that takes no image input, or a route that refuses requests holding
    * them; no limit below can say it, since 0 is unlimited there, a depth
@@ -2236,14 +2237,15 @@ export interface AutobiographicalConfig {
    * written without seeing them, and stays as it is. Changing it changes the
    * prompt from the first image on, so the prompt cache misses from there.
    * A chunk in the compression quarantine is tried again after a change; a
-   * merge in the merge quarantine needs `clearMergeQuarantine`.
+   * merge in the merge quarantine isn't, by the change itself;
+   * `clearMergeQuarantine` does that.
    * Chunks and the head window are still measured over the messages as
    * stored, so neither moves with the policy.
    *
    * It covers the images the limits count (see `maxLiveImages`), so not one
    * inside an opaque provider item, and nothing a caller injects at compile
-   * time or appends to a compiled request. A value that is neither of the two
-   * throws at construction.
+   * time or appends to a compiled request. Unset (undefined or null) is
+   * 'live'; any other value that is neither of the two throws at construction.
    */
   imagePolicy?: 'live' | 'placeholders';
   /** Maximum number of images kept "live" (sent as real image blocks) in the
