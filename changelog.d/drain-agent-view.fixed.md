@@ -11,6 +11,8 @@
     (`stopped: "not-started"` in the drain's finish line).
   - `scan-think-echo`, `repair-think-echo`, `export-picker-inputs`,
     `dump-compression-prompt` and `prep-faithfulness-check` open such a store
-    too, and no longer drop a summary or record a chunk in it.
+    too, and no longer drop its summaries or chunk what was hidden. They read
+    the stored messages, hidden ones included, and the last three can still
+    write the load-time repairs (see `auditOnly`).
 - The documentation of `viewFilter` says what loosening or removing a filter
   does to an existing store (#611).

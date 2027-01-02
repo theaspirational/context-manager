@@ -135,6 +135,35 @@ for (const presented of [false, true]) describe(`a store with hidden messages, $
     assert.deepEqual(state(path, NS, 'chunks'), chunks);
   });
 
+  it('the drain does not start where such messages are too few to fill a chunk', async () => {
+    for (const compressed of [false, true]) {
+      const path = join(dir, `drain-few-${compressed}-${presented}`);
+      const strategy = new AutobiographicalStrategy({ compressionModel: 'stub', adaptiveResolution: true, hierarchical: true, autoTickOnNewMessage: false, ...WINDOWS });
+      const manager = await ContextManager.open({
+        path, strategy, namespace: NS, viewFilter: (m) => !m.metadata?.ownMark,
+        membrane: { complete: async () => ({ stopReason: 'end_turn', content: [{ type: 'text', text: 'A short memory.' }] }) } as never,
+      });
+      // Three chunks of four visible messages, message 2 hidden inside the first, and a short recent one.
+      for (let i = 0; i < 14; i++) {
+        const id = manager.addMessage(i % 2 ? 'agent' : 'user', [{ type: 'text', text: i === 13 ? 'last' : `${i === 2 ? 'HELD' : 'note'} ${i} ${'abc '.repeat(900)}` }], i === 2 ? OWN_MARK : undefined);
+        if (presented) manager.presentRows([id]);
+      }
+      await manager.compile();
+      if (compressed) await manager.tick();
+      manager.close();
+      const chunks = state<{ id: string; sourceIds: string[] }>(path, NS, 'chunks'), summaries = state<SummaryEntry>(path, NS, 'summaries');
+      assert.deepEqual(chunks.map((c) => c.sourceIds.length), [4, 4, 4], 'premise: the records own every visible message but the last');
+      assert.equal((summaries ?? []).length > 0, compressed, 'premise');
+      const r = drain(path);
+      assert.equal(r.sent, '');
+      assert.equal(r.status, 1, r.stdout + r.stderr);
+      assert.equal(r.events.at(-1)?.stopped, 'not-started');
+      assert.match(r.stderr, compressed ? /\n {2}L1 L1-\d+: 4 leaves .*, 1 hole\(s\)/ : new RegExp(`\\n {2}waiting chunk ${chunks[0]!.id}: 4 messages .*, 1 hole\\(s\\)\\n`));
+      assert.deepEqual(state(path, NS, 'summaries'), summaries);
+      assert.deepEqual(state(path, NS, 'chunks'), chunks);
+    }
+  });
+
   it('external-memory exports a request without the messages agent-framework hides, and says so', async () => {
     const path = join(dir, `external-${presented}`);
     await seed(path, TUNED_OUT, presented, NS);

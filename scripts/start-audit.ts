@@ -31,23 +31,37 @@ export function agentView(namespace: string | undefined): (message: StoredMessag
 /** Cuts the chunks a start would, in memory, and keeps what the load's audit finds, unlogged. */
 class StartAuditStrategy extends AutobiographicalStrategy {
   found: TopologyViolation[] = [];
-  /** The summaries, and the chunks waiting for compression, with a message inside that no record owns and a start would chunk: a line each. */
+  /** The summaries, and the chunks waiting for compression, with a message inside that no record owns and a start would chunk, now or once more follow: a line each. */
   overUnowned: string[] = [];
+  private unowned: StoredMessage[] = [];
   protected override get auditsFrontier(): boolean {
     return true;
+  }
+  protected override getCompressibleMessages(...args: Parameters<AutobiographicalStrategy['getCompressibleMessages']>): StoredMessage[] {
+    const messages = super.getCompressibleMessages(...args);
+    // With the owned messages left out, this is what the chunker reads.
+    if (args[1]) this.unowned = messages;
+    return messages;
   }
   protected override assertStoreTopology(messages: ReadonlyArray<{ id: string }>): void {
     this.found = this.auditStoreTopology(messages);
     const at = new Map(messages.map((message, i) => [message.id, i] as const));
+    // The last messages too few to close a chunk count as one here only: a start doesn't cut it yet, so `found` leaves it out.
+    const chunked = new Set(this.chunks.flatMap((chunk) => chunk.messages.map((m) => m.id)));
+    const rest = this.unowned.filter((m) => !chunked.has(m.id));
+    const closed = this.chunks;
+    if (rest.length > 0) this.chunks = [...closed, { index: closed.length, startIndex: -1, endIndex: -1, messages: rest, tokens: 0, compressed: false }];
+    const crossed = this.auditStoreTopology(messages);
     // An audit-only open records no chunk it cuts.
     const cut = this.chunks.filter((chunk) => chunk.recordId === undefined).flatMap((chunk) => chunk.messages.map((m) => at.get(m.id)!));
     const inside = (first: string, last: string): number => cut.filter((i) => i > at.get(first)! && i < at.get(last)!).length;
-    this.overUnowned = this.found.filter(({ span }) => inside(span.first, span.last) > 0).map(violationLine);
+    this.overUnowned = crossed.filter(({ span }) => inside(span.first, span.last) > 0).map(violationLine);
     for (const { recordId, compressed, messages: rows } of this.chunks) {
       if (recordId === undefined || compressed) continue;
       const first = rows[0]!.id, last = rows.at(-1)!.id, holes = inside(first, last);
       if (holes > 0) this.overUnowned.push(`waiting chunk ${recordId}: ${rows.length} messages ${first}..${last}, ${holes} hole(s)`);
     }
+    this.chunks = closed;
   }
   /** Whether the load took the chunk records for orphaned: a start then halts compression and chunks nothing. */
   get halted(): boolean {
@@ -121,10 +135,10 @@ export async function checkBeforeCompressing(path: string, namespace: string, se
   if (overUnowned.length === 0) return { hidden };
   return {
     hidden,
-    stop: 'these stand over messages no chunk record owns, and compressing here would chunk those messages:\n' +
+    stop: 'these stand over messages no chunk record owns, and compressing here would chunk those messages or send them as context:\n' +
       overUnowned.map((line) => `  ${line}\n`).join('') +
       'If a viewFilter of the host\'s own hides those messages from the agent, they are no damage: leave the compression to the agent itself. ' +
-      'If not, the header of scripts/repair-topology.ts says how to repair the store',
+      'If not, the header of scripts/repair-topology.ts says how to repair the store, except for messages still too few to fill a chunk, which it can\'t see',
   };
 }
 

@@ -185,8 +185,10 @@ interface ContextManagerBaseConfig {
    *
    * Loosening or removing a predicate isn't retroactive either. A summary
    * can span a message the strategy never saw. Shown that message, the next
-   * open chunks it, unless the head or recent window holds it, and the
-   * summary then covers no unbroken run. In legacy mode the open throws
+   * open chunks it, and the summary then covers no unbroken run. (Not while
+   * a window or a pin keeps it raw, or too few messages stand with it to
+   * fill a chunk; it can go into a compression request as context even so.)
+   * In legacy mode the open throws
    * StoreTopologyError and keeps the summaries: open with the old predicate
    * again. Once a host presents rows, the autobiographical strategy instead
    * drops each such summary and those above it, and what was hidden is
