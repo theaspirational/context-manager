@@ -52,7 +52,8 @@ one pass.
 
 `targetTokens` is the requested summary target; for `transition` it is 1500,
 which is also the hard output cap (`maxTokens`), not a promise of complete output:
-an answer that reaches the cap is not used, and the call throws.
+an answer reported as cut off there (`stopReason: 'max_tokens'`) is not used, and
+the method throws.
 `totalTokens` is the token count of the larger sharded body.
 `sourceLevelShown` is the numeric level of the material actually shown: **0 means
 raw messages**, not “L0 memories”; positive values mean summaries at that level.
