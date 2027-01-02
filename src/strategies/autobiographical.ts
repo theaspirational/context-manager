@@ -24003,10 +24003,13 @@ export class AutobiographicalStrategy implements ResettableStrategy {
 
   /**
    * The messages of `sent`, as the store held them when they were read, whose
-   * text a summary sees has changed there since. Compared is what a request
-   * shows of a message (compressionInputContent, and the clean-up each request
-   * gets), so an edit of its thinking alone, or back to what it was, counts as
-   * none. A message no longer stored wasn't edited.
+   * text has changed there since. Compared is the content without what no
+   * request shows (compressionInputContent, empty text, a stored cache marker
+   * where requests drop it), so an edit of its thinking alone, or back to what
+   * it was, counts as none. What prepareCompressionRequest would replace, a
+   * serialized data URL or an image past the cap, is compared as stored: an
+   * edit there counts, even if the prepared request stays the same. A message
+   * no longer stored wasn't edited.
    */
   private messagesEditedSince(sent: readonly StoredMessage[], store: MessageStoreView): MessageId[] {
     if (sent.length === 0) return [];

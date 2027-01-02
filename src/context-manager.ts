@@ -1550,10 +1550,11 @@ export class ContextManager {
    * call comes back, what was written from its old text is dropped and the
    * chunk is compressed again from the new one, also when the hold was
    * released meanwhile. The same goes for a merge over the edited message
-   * whose request shows that message raw. Each edit made during a call costs
-   * another request that way, so keep a message you edit repeatedly on hold. An
-   * edit of a message that a request shows only as earlier history drops
-   * nothing.
+   * whose request shows that message raw. A dropped answer is asked for again,
+   * once for all the edits made up to then. Edits during call after call put
+   * the summary off until they stop, so keep a message you edit repeatedly on
+   * hold. An edit of a message that a request shows only as earlier history
+   * drops nothing.
    *
    * Holds are in-memory only and are not persisted; a reopened manager starts
    * with none. Unknown ids are ignored. Removing a message drops its hold.
