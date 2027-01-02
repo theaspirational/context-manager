@@ -7,12 +7,20 @@
   - An `auditOnly` open under `topologyPolicy: 'reject'` (the default) now
     throws `StoreTopologyError` for such a store. Under `'report'` the hole
     is listed, and `getCompressionDebt()` reads `critical`, as for any
-    violation. `external-memory` and `inspect-store` open stores that way.
+    violation. `external-memory` and `inspect-store` open stores that way, and
+    don't know what the agent hides: the line they log for such a hole says so.
   - Which messages a start chunks depends on the resident's settings, which
     the store doesn't hold. `audit-topology` and `repair-topology` take the
     main ones as `--head-window-tokens`, `--recent-window-tokens` and
     `--target-chunk-tokens`, with the strategy's defaults, and print the
     values they used.
+  - Both scripts leave out the messages whose metadata says agent-framework
+    hides them from the agent (tuned-out channels, suppressed messages, other
+    agents' stored injections, old reasoning-loss notices), since a start
+    never chunks those, and print how many. The store doesn't say what another
+    host's `viewFilter` hides: a hole that is only messages no chunk owns
+    still counts as a violation, and `audit-topology` marks it as one the
+    agent may hide (`mayBeHidden` with `--json`).
   - The check `repair-topology --apply` makes of what it wrote counts those
     messages too, so it exits 2 where it printed VERIFIED for a store with
     such a hole, and says what to do next. Like `audit-topology`, it reads the

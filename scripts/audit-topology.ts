@@ -13,9 +13,15 @@
  * resident has them (--head-window-tokens, --recent-window-tokens,
  * --target-chunk-tokens), or the audit can name a hole that the resident's
  * start doesn't find, or miss one it does. The text output prints the values
- * it used. The resident's other settings aren't read, and any that prices,
- * prunes, pins or hides messages can make the answers differ all the same
- * (attachmentsIgnoreSize, toolResultMaxLastN, a viewFilter, and
+ * it used. It leaves out the messages whose metadata says agent-framework
+ * hides them from the resident (see resident-view), and prints how many: no
+ * start chunks those, so a summary around them has no hole. The store doesn't
+ * hold another host's viewFilter. So where a hole is only messages no chunk
+ * owns, the audit still counts a violation, and says that it is none if the
+ * resident hides them (`mayBeHidden` in the JSON).
+ * The resident's other settings aren't read, and any that prices, prunes or
+ * pins messages can make the answers differ all the same
+ * (attachmentsIgnoreSize, toolResultMaxLastN, and
  * foldingStrategy where a pin has a level or cap, for example). For its exact
  * settings, open a copy with its own strategy and ContextManager.open
  * options, `auditOnly: true` and `topologyPolicy: 'report'`, and read
@@ -43,6 +49,7 @@
  * check does; --carry-preview=drain reads it as drain-autobiographical does,
  * and says so when chunks still wait for compression: a drain lands those
  * first, so the steps are provisional until they have (`chunksWaiting`).
+ * Unlike the drain, it leaves out the messages agent-framework hides.
  * It writes nothing more than the audit-only open already does.
  *
  * Exit code 0 = no topology violation, 2 = violations found, 1 = could not
@@ -58,6 +65,7 @@
  */
 
 import { ContextManager, AutobiographicalStrategy } from '../src/index.js';
+import { countHidden, hiddenLine, mayBeHidden, MAY_BE_HIDDEN, residentView } from './resident-view.js';
 import { flagValue, positionalArg, runsFromArgs, runsLine, RUN_VALUE_FLAGS, RUNS_USAGE, chunkingFromArgs, chunkingLine, CHUNKING_VALUE_FLAGS, CHUNKING_USAGE } from './run-flags.js';
 
 async function main(): Promise<void> {
@@ -102,9 +110,12 @@ async function main(): Promise<void> {
   const membrane = { complete: async () => ({ content: [{ type: 'text', text: '[audit]' }] }) };
   const manager = await ContextManager.open({
     path: storePath, strategy, membrane: membrane as never, ...(namespace ? { namespace } : {}),
+    viewFilter: residentView(namespace),
   });
   try {
-    const violations = strategy.getTopologyViolations();
+    const unowned = mayBeHidden(strategy);
+    const violations = strategy.getTopologyViolations().map((v) => ({ ...v, mayBeHidden: unowned.has(v.id) }));
+    const hiddenMessages = countHidden(manager, namespace);
     const debt = strategy.getCompressionDebt();
     const stranded = strategy.getStrandedSummaries();
     const preview = previewAs === undefined ? undefined : strategy.previewCarries({ asDrain: previewAs === '--carry-preview=drain' });
@@ -119,13 +130,14 @@ async function main(): Promise<void> {
         `check the namespace (--namespace agents/<Name>) and that the copy carries the strategy state.`);
     }
     if (json) {
-      console.log(JSON.stringify({ store: storePath, namespace, messages: manager.getMessageCount(), summaries: internals.summaries.length, levels, chunks: internals.chunks.length, linkedChunks: linked, runs, chunking, violations, debt, stranded, ...(preview ? { carryPreview: preview } : {}) }, null, 2));
+      console.log(JSON.stringify({ store: storePath, namespace, messages: manager.getMessageCount(), summaries: internals.summaries.length, levels, chunks: internals.chunks.length, linkedChunks: linked, runs, chunking, hiddenMessages, violations, debt, stranded, ...(preview ? { carryPreview: preview } : {}) }, null, 2));
     } else {
       console.log(`${storePath}${namespace ? ` (${namespace})` : ''}: ${manager.getMessageCount()} messages, ${seen}, ` +
         `${violations.length} topology violation(s), compression debt ${debt.state}`);
       // What the report couldn't read, what that means and what to do, a line each.
       if (debt.error !== undefined) for (const line of debt.error.split('\n')) console.log(`  ${line}`);
       console.log(`  ${chunkingLine(chunking)}`);
+      console.log(`  ${hiddenLine(hiddenMessages)}`);
       console.log(`  ${runsLine(runs)}`);
       if (stranded.summaries === null) {
         const same = stranded.error === debt.error;
@@ -181,7 +193,7 @@ async function main(): Promise<void> {
       for (const v of violations) {
         console.log(`  L${v.level} ${v.id}: ${v.leafCount} leaves ${v.span.first}..${v.span.last}, ` +
           `${v.holes} hole(s) e.g. ${v.holeSample.join(',')}` +
-          `${v.holeOwners.length ? ` owned by ${v.holeOwners.join(',')}` : ''}`);
+          `${v.holeOwners.length ? ` owned by ${v.holeOwners.join(',')}` : ''}${v.mayBeHidden ? ` (${MAY_BE_HIDDEN})` : ''}`);
       }
     }
     process.exitCode = violations.length > 0 ? 2 : 0;

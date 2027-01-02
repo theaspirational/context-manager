@@ -82,13 +82,15 @@
  * doesn't: it fails where a summary spans such messages, those a split L1
  * released among them. Pass the resident's --head-window-tokens,
  * --recent-window-tokens and --target-chunk-tokens, which mainly decide
- * which messages those are (see audit-topology for what they leave out).
+ * which messages those are (see audit-topology for what they leave out, and
+ * for the messages agent-framework hides, which the check leaves out too; the
+ * plan still counts those a chunk record or L1 owns).
  * The repair is written by then, and isn't undone. Run again as it stands, it
  * finds nothing to do, because the plan sees those messages only once chunk
  * records hold them. Don't start the resident for that: once a host presents
  * rows, a start under topologyPolicy 'reject' drops the summaries the check
  * named and those above them. On a copy, with the resident stopped, open the
- * namespace once with the resident's own settings but `topologyPolicy:
+ * namespace once with the resident's own settings and viewFilter, but `topologyPolicy:
  * 'report'` and `autoTickOnNewMessage: false` (not `auditOnly`), and close
  * it: that records the messages and drops no summary for being crossed,
  * though it still lets go of what covers rows out of the window. Then run the
@@ -110,6 +112,7 @@ import { loadedAsWritten, planTopologyRepair, type RepairInputs, type RepairReco
 import { compressionQuarantineHolds } from '../src/strategies/autobiographical.js';
 import { releasedRecordsLine, summaryIdCounterPast } from '../src/strategies/settle-summaries.js';
 import { flagValue, positionalArg, runsFromArgs, runsLine, RUN_VALUE_FLAGS, RUNS_USAGE, chunkingFromArgs, chunkingLine, CHUNKING_VALUE_FLAGS, CHUNKING_USAGE } from './run-flags.js';
+import { countHidden, hiddenLine, residentView } from './resident-view.js';
 import { WindowIndex } from '../src/window-index.js';
 import type { StoredMessage } from '../src/types/index.js';
 
@@ -272,7 +275,8 @@ console.error('APPLIED; verifying with the load-time audit (topologyPolicy rejec
 console.error(`  ${chunkingLine(chunking)}`);
 try {
   const strategy = new AutobiographicalStrategy({ adaptiveResolution: true, hierarchical: true, autoTickOnNewMessage: false, topologyPolicy: 'reject', auditOnly: true, ...chunking });
-  const manager = await ContextManager.open({ path: storePath, strategy, namespace, membrane: { complete: async () => ({ content: [] }) } as never });
+  const manager = await ContextManager.open({ path: storePath, strategy, namespace, viewFilter: residentView(namespace), membrane: { complete: async () => ({ content: [] }) } as never });
+  console.error(`  ${hiddenLine(countHidden(manager, namespace))}`);
   manager.close();
   const report = strategy.getLatestLoadRepairReport();
   if (report && report.dropped.length > 0) {
@@ -300,7 +304,7 @@ try {
   // The plan left nothing crossed among the messages it counts, so the holes are most likely messages no chunk owns.
   if (error instanceof StoreTopologyError) {
     console.error('  The repair is written. What the check still finds is most likely messages no chunk owns yet, which the plan can\'t see: run again now, it finds nothing to do. ' +
-      'Check that the chunking settings above are the resident\'s. Keep the resident stopped, and run no drain yet: its start, or a drain, would refuse the store or, once a host presents rows, drop the summaries named here. ' +
+      'Check that the chunking settings above are the resident\'s, and that its own viewFilter doesn\'t hide those messages: the store doesn\'t say, and hidden they are no damage. Keep the resident stopped, and run no drain yet: its start, or a drain, would refuse the store or, once a host presents rows, drop the summaries named here. ' +
       'The header of scripts/repair-topology.ts says how to record those messages on a copy without that, and repair it again.');
   }
   process.exit(2);

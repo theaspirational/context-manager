@@ -8760,7 +8760,9 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     this.diag.error(
       `[store-topology] ⛔ ${violations.length} summar${violations.length === 1 ? 'y owns' : 'ies own'} ` +
         `non-contiguous leaves (policy=${policy}):\n${detail}` +
-        (violations.length > 20 ? `\n  … +${violations.length - 20} more` : ''),
+        (violations.length > 20 ? `\n  … +${violations.length - 20} more` : '') +
+        // An operator's tool may not know what the resident hides; the store doesn't say.
+        (this.cutForAudit ? '\n  This audit counts messages no chunk record owns. Any that the resident\'s viewFilter hides, and this open\'s doesn\'t, are no hole.' : ''),
     );
     logCompressionCall({
       event: 'store-topology-violation',
