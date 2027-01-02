@@ -123,21 +123,26 @@ describe('summaries held as the store holds them', () => {
     }
   });
 
-  it('a summary whose id memory gives twice is written to its own row', async (t) => {
-    const { manager, store, strategy } = await open(t, 1000);
-    await take(manager, 20);
-    const before = stored(store);
-    const [first, second, third] = strategy.held();
-    first!.id = second!.id;
-    const marking = strategy as unknown as { setMergedInto(entry: SummaryEntry, id: string): void };
-    marking.setMergedInto(second!, 'L2-900');
-    assert.deepEqual(stored(store), before.map((row, i) => (i === 1 ? { ...row, mergedInto: 'L2-900' } : row)));
-    // That write doesn't make memory the store's list again: the next one looks its place up in the store too.
-    strategy.reads = 0;
-    marking.setMergedInto(third!, 'L2-900');
-    assert.ok(strategy.reads > 0, 'the stored list was read');
-    assert.deepEqual(stored(store), before.map((row, i) => (i === 1 || i === 2 ? { ...row, mergedInto: 'L2-900' } : row)));
-  });
+  // A host renames an entry it got from getSummary. A carry, like a merge, appends the new parent and only then marks
+  // the source, so its look-up by id sees the rename: the entry it was given is written, whichever of the two comes last.
+  for (const [which, renamed, marked] of [['an earlier entry', 0, 1], ['a later entry', 1, 0]] as const) {
+    it(`a summary whose id ${which} in memory has too is written to its own row`, async (t) => {
+      const { manager, store, strategy } = await open(t, 1000);
+      await take(manager, 20);
+      const before = stored(store);
+      const held = [...strategy.held()];
+      held[renamed]!.id = held[marked]!.id;
+      const parent = strategy.carryAlone(held[marked]!);
+      const expected = before.map((row, i) => (i === marked ? { ...row, mergedInto: parent.id } : row));
+      assert.deepEqual(stored(store).slice(0, before.length), expected);
+      // That write doesn't make memory the store's list again: the next one looks its place up in the store too.
+      strategy.reads = 0;
+      (strategy as unknown as { setMergedInto(entry: SummaryEntry, id: string): void }).setMergedInto(held[2]!, parent.id);
+      assert.ok(strategy.reads > 0, 'the stored list was read');
+      expected[2] = { ...before[2]!, mergedInto: parent.id };
+      assert.deepEqual(stored(store).slice(0, before.length), expected);
+    });
+  }
 
   for (const changed of [false, true]) {
     it(`a refused compression ${changed ? 'tries no' : 'tries a'} recall variant over summaries ${changed ? 'changed in memory only' : 'the store holds'}`, async (t) => {
@@ -158,9 +163,13 @@ describe('summaries held as the store holds them', () => {
     const { manager, strategy } = await open(t, 3, calls);
     await take(manager, 60);
     strategy.reads = 0;
+    const readsWhenAnswered: number[] = [];
+    calls.during = () => { if (calls.refuse) readsWhenAnswered.push(strategy.reads); };
     const { variants, compressions } = await refused(manager, strategy, calls);
-    assert.ok(variants.length > compressions, `premise: more variants (${variants.length}) than compressions (${compressions})`);
-    assert.equal(strategy.reads, compressions);
+    assert.ok(compressions > 1 && variants.length > compressions, `premise: more variants (${variants.length}) than compressions (${compressions}, at least 2)`);
+    // A compression's own request is answered before its read: at the nth such answer n reads have been made, and one more by the end.
+    const atEach = readsWhenAnswered.filter((_, i) => !variants.includes(calls.refused[i]!));
+    assert.deepEqual([...atEach, strategy.reads], Array.from({ length: compressions + 1 }, (_, n) => n));
   });
 
   it('a recall variant the store does not hold leaves its turn to the next one, and is named once', async (t) => {
@@ -442,6 +451,68 @@ describe("the strategy never takes its list for the store's where the two differ
       assert.equal(trusted(), false, 'after a compare');
       inside(strategy).pushSummary({ ...FOREIGN });
       assert.equal(trusted(), false, 'after an append');
+    });
+  }
+
+  for (const [what, spoil, change] of [
+    ['an edit that a sealed entry throws partway through', (entry: SummaryEntry) => { Object.seal(entry); },
+      (strategy: Counted, id: string) => { strategy.editSummaryText(id, 'edited', { by: 'test' }, { apply: true }); }],
+    ['an edit of an entry that can be made JSON only once', (entry: SummaryEntry) => {
+      let made = 0;
+      Object.assign(entry, { extra: { toJSON: () => { if (made++ > 0) throw new TypeError('zz again'); return 1; } } });
+    }, (strategy: Counted, id: string) => { strategy.editSummaryText(id, 'edited', { by: 'test' }, { apply: true }); }],
+    // A load gives a BigInt for a very large integer.
+    ['a mark of an entry that cannot be made JSON', (entry: SummaryEntry) => { Object.assign(entry, { extra: 1n }); },
+      (strategy: Counted, id: string) => { inside(strategy).setMergedInto(strategy.getSummary(id)!, 'L2-900'); }],
+  ] as const) {
+    it(what, async (t) => {
+      const { manager, store, strategy } = await open(t, 1000);
+      await take(manager, 20);
+      const before = stored(store);
+      const entry = strategy.held()[0]!;
+      spoil(entry);
+      assert.equal(inside(strategy).heldList(SUMMARIES, strategy.held()), true, 'premise: the list is held');
+      assert.throws(() => change(strategy, entry.id), TypeError);
+      assert.deepEqual(stored(store), before, 'premise: nothing was written');
+      assert.ok(entry.content === 'edited' || entry.mergedInto === 'L2-900', 'premise: only memory has the change');
+      assert.equal(inside(strategy).heldList(SUMMARIES, strategy.held()), false);
+    });
+  }
+
+  it('a chunk record marked where the stored records cannot be read', async (t) => {
+    const { manager, store, strategy } = await open(t, 1000);
+    await take(manager, 20);
+    const chunks = strategy as unknown as {
+      chunkRecords: Array<{ id: string }>;
+      markChunkRecordCompressed(recordId: string, summaryId: string): void;
+    };
+    const held = () => inside(strategy).heldList('default/autobio:chunks', chunks.chunkRecords);
+    assert.equal(held(), true, 'premise: the records are held');
+    const read = store.getStateJson;
+    store.getStateJson = () => { throw new Error('zz no read'); };
+    try { assert.throws(() => chunks.markChunkRecordCompressed(chunks.chunkRecords[0]!.id, 'L1-999'), /zz no read/); } finally { store.getStateJson = read; }
+    assert.equal(held(), false);
+  });
+
+  // The store gives null as the revision of a list never written. A read that fails gives none, which isn't that.
+  for (const [when, fails, run] of [
+    ['a load', 1, (manager: ContextManager, strategy: Counted) => manager.setStrategy(strategy)],
+    ['a compare', 2, async (_manager: ContextManager, strategy: Counted) => { (strategy as unknown as { storeWrittenElsewhere(): boolean }).storeWrittenElsewhere(); }],
+  ] as const) {
+    it(`a stored null is not an empty list where ${when} can't read its revision once`, async (t) => {
+      const { manager, store, strategy } = await open(t, 1000);
+      store.setStateJson(SUMMARIES, null);
+      if (when === 'a compare') await manager.setStrategy(strategy);
+      const own = store as unknown as { stateHeadOffset(id: string): number | null };
+      const read = own.stateHeadOffset.bind(store);
+      let asked = 0;
+      own.stateHeadOffset = (id) => {
+        if (id === SUMMARIES && ++asked === fails) throw new Error('zz no revision');
+        return read(id);
+      };
+      try { await run(manager, strategy); } finally { own.stateHeadOffset = read; }
+      assert.ok(asked >= fails, 'premise: the read failed');
+      assert.equal(inside(strategy).heldList(SUMMARIES, strategy.held()), false);
     });
   }
 

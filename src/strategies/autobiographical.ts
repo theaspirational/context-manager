@@ -3962,12 +3962,13 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     rec.summaryId = summaryId;
     if (!this.store) return;
     const store = this.store;
-    const stored = store.getStateJson(this.chunksStateId);
+    // Memory has the change already, and the read or the record's JSON can throw.
+    const stored = this.changingHeld(this.chunksStateId, () => store.getStateJson(this.chunksStateId));
     if (!Array.isArray(stored)) {
       this.heldAsStoredAt.delete(this.chunksStateId);
       return;
     }
-    const payload = storedJson(rec);
+    const payload = this.changingHeld(this.chunksStateId, () => storedJson(rec));
     let found = false;
     for (let i = 0; i < stored.length; i++) {
       const item = stored[i] as ChunkRecord | null;
@@ -5128,6 +5129,9 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    * Where they were built from the store itself, or something has written the list since, or a write of this instance's
    * failed (memory has that change, and the requests built before it don't), they stand as decided before the call: the
    * canonical request's other recall pairs are as old as they are, so leaving one out could send older text.
+   *
+   * This sees memory as it is now, not as it was when the requests were built: text a host put on an entry it was handed
+   * (getSummary) before the call can go out where the host takes it back before this runs, or where this doesn't run (#604).
    */
   private storedRecallVariants(variants: RecallCurveVariant[], position: ReadonlyMap<string, number>, heldAt: number | null | undefined): RecallCurveVariant[] {
     if (heldAt === undefined || this.stateRevision(this.summariesStateId) !== heldAt || !this.stillHeldAsStored(this.summariesStateId)) return variants;
@@ -7824,8 +7828,9 @@ export class AutobiographicalStrategy implements ResettableStrategy {
 
   protected setMergedInto(entry: SummaryEntry, mergedIntoId: string): void {
     this.requireBranchMutation('setMergedInto');
-    // A load during the merge's call replaces the sources it was given: mark the copy held now.
-    const held = this.summaryById(entry.id) ?? entry;
+    // A load during the merge's call replaces the sources it was given: mark the copy held now. An entry
+    // still held is the one to mark, even where a host has given another entry its id (#604).
+    const held = this.summaries.includes(entry) ? entry : this.summaryById(entry.id) ?? entry;
     held.mergedInto = mergedIntoId;
     this.writeStoredSummary(held, 'setMergedInto', 'merge state');
   }
@@ -7833,7 +7838,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
   /** Write a summary this instance changed in memory over every stored copy of it. */
   private writeStoredSummary(entry: SummaryEntry, operation: string, what: string): void {
     if (!this.store) return;
-    const payload = keepAsStored(entry); // first: the look-up below can throw, and memory has the change already
+    // first: the look-up below can throw, and memory has the change already
+    const payload = this.changingHeld(this.summariesStateId, () => keepAsStored(entry));
     // The position comes from the stored list, or from memory only while that is the same list
     // (heldList), the entry is the only one there with its id, and the row stored at its place has that
     // id too. A position from a list that had drifted once wrote merge marks over neighbouring rows, and
@@ -9750,9 +9756,24 @@ export class AutobiographicalStrategy implements ResettableStrategy {
   }
 
   /** `stored`, read from the summaries' state, with an empty list for a state never written. A null
-   *  someone wrote reads the same, but has a revision, and stays null. */
+   *  someone wrote reads the same, but has a revision, and stays null, as does one whose revision
+   *  can't be read now. A store that gives no revisions can't tell them apart. */
   private listOrUnwritten(stored: unknown): unknown {
-    return stored ?? (this.stateRevision(this.summariesStateId) == null ? [] : null);
+    if (stored != null) return stored;
+    const store = this.store as { stateHeadOffset?: unknown } | null;
+    const unwritten = typeof store?.stateHeadOffset !== 'function' || this.stateRevision(this.summariesStateId) === null;
+    return unwritten ? [] : null;
+  }
+
+  /** Runs a step of a change to what memory holds of a state. Where it throws, memory may have some of the change
+   *  and the store none of it, so memory is no longer taken for the stored state (heldAsStoredAt). */
+  private changingHeld<T>(stateId: string, step: () => T): T {
+    try {
+      return step();
+    } catch (error) {
+      this.heldAsStoredAt.delete(stateId);
+      throw error;
+    }
   }
 
   /** This instance holds the state as the store does, as of now (heldAsStoredAt). */
@@ -17334,12 +17355,14 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     // Made plain data before memory takes any of it: reading `by`, or making it or the rest of the entry JSON, can throw.
     const author = { by: by.by, at: Date.now(), ...(by.note !== undefined ? { note: by.note } : {}) };
     const { external } = JSON.parse(storedJson({ ...entry, responseContent: undefined, provenance: undefined, external: author }).toString('utf8')) as SummaryEntry;
-    entry.content = body;
-    entry.tokens = edit.tokens;
-    delete entry.responseContent;
-    delete entry.provenance;
-    delete entry.stitched;
-    entry.external = external;
+    this.changingHeld(this.summariesStateId, () => { // a sealed entry throws partway
+      entry.content = body;
+      entry.tokens = edit.tokens;
+      delete entry.responseContent;
+      delete entry.provenance;
+      delete entry.stitched;
+      entry.external = external;
+    });
     this.writeStoredSummary(entry, 'editSummaryText', 'new text');
     return edit;
   }

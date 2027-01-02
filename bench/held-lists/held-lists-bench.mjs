@@ -22,7 +22,8 @@
 // `compares` includes one for each manager after each step.
 //
 // In `trees` a seed gives the same history each time. In `managers` about one in
-// twenty varies a little, since calls overlap. The exit code is 1 on a difference.
+// twenty varies a little, since calls overlap. The exit code is 1 on a difference,
+// and where `trees` couldn't compare every history asked for.
 // Not covered: a real model or store, and a chronicle that reports item places.
 // `trees` leaves out texts with half a surrogate pair, where #595 differs on
 // purpose, and a reload or another manager's write during a model call.
@@ -225,6 +226,7 @@ async function* historiesOf(tree) {
     for (const line of lines) yield JSON.parse(line);
   }
   if (await ended !== 0) throw new Error(`the run on ${tree} failed`);
+  if (text !== '') throw new Error(`the run on ${tree} ended in the middle of a history`);
 }
 
 const add = (total, counts) => { for (const [name, n] of Object.entries(counts)) total[name] = (total[name] ?? 0) + n; return total; };
@@ -246,9 +248,12 @@ else if (what === 'managers') {
   const totals = [{}, {}];
   let differ = 0;
   let compared = 0;
+  let histories = 0;
   const theirs = historiesOf(other);
   for await (const mine of historiesOf(HERE)) {
-    const { value } = await theirs.next();
+    const { value, done } = await theirs.next();
+    if (done) break;
+    histories++;
     add(totals[0], mine.counts);
     add(totals[1], value.counts);
     const at = mine.events.findIndex((event, i) => !isDeepStrictEqual(event, value.events[i]));
@@ -256,7 +261,10 @@ else if (what === 'managers') {
     if (at < 0 && mine.events.length === value.events.length) continue;
     if (differ++ < 10) say(`seed ${mine.seed} differs at event ${at < 0 ? mine.events.length : at}: ${mine.events[at]} here, ${value.events[at]} there`);
   }
-  await theirs.next();
+  const { done } = await theirs.next();
+  if (histories !== seeds || !done) {
+    throw new Error(`compared ${histories} of ${seeds} histories${done ? '' : ', and the other tree printed more than this one'}`);
+  }
   say(`${seeds} histories on both trees: ${differ} differ, in ${compared} requests, compiled contexts, stored states and errors compared`);
   say(`here:  ${JSON.stringify(totals[0])}\nthere: ${JSON.stringify(totals[1])}`);
   process.exitCode = differ > 0 ? 1 : 0;
