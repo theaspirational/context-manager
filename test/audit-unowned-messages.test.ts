@@ -271,6 +271,14 @@ describe('the topology scripts on messages no record owns', () => {
     assert.match(text.stdout, /left out 5 message\(s\) no chunk owns whose metadata says agent-framework hides them from this agent\. Not checked: /);
     const json = JSON.parse(script('audit-topology', path, ...windows, '--json').stdout) as { hiddenMessages: number };
     assert.equal(json.hiddenMessages, 5);
+
+    // An L1 with no text, which the load drops, owns nothing.
+    const store = JsStore.open({ path });
+    const summaries = store.getStateJson(SUMMARIES) as SummaryEntry[];
+    const listed = store.getStateJson('messages') as Array<{ id: string }>;
+    store.setStateJson(SUMMARIES, [...summaries, { ...summaries[0]!, id: 'L1-empty', content: '', mergedInto: undefined, sourceIds: listed.slice(10, 15).map((m) => m.id) }]);
+    store.close();
+    assert.equal(script('audit-topology', path, ...windows).status, 0);
   });
 
   it('audit-topology fails a damaged store that also has hidden messages, and names only the damage', async () => {

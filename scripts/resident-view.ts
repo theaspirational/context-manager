@@ -1,5 +1,6 @@
 import { JsStore } from '@animalabs/chronicle';
 import type { StoredMessage, SummaryEntry } from '../src/index.js';
+import { loadedChunkRecords, settleStoredSummaries } from '../src/strategies/settle-summaries.js';
 
 /**
  * Whether agent-framework hides this message from the agent, by the marks it
@@ -24,21 +25,19 @@ function markedHidden({ metadata }: Pick<StoredMessage, 'metadata'>, agent: stri
 /**
  * The viewFilter the topology scripts open a store with. It leaves out the
  * messages marked as hidden that no chunk record or L1 owns: the agent's
- * start never chunks those, so they are no hole. One that a record or L1 owns
- * stays in, so the audit counts what repair-topology's plan counts.
+ * start never chunks those, so they are no hole. One that a record or L1 owns,
+ * as the loader keeps them, stays in, so the audit counts what
+ * repair-topology's plan counts.
  */
 export function withoutHiddenUnowned(storePath: string, namespace: string | undefined): (message: Pick<StoredMessage, 'id' | 'metadata'>) => boolean {
   const owned = new Set<string>();
   const store = JsStore.open({ path: storePath });
   try {
-    const own = (state: string, owns: (entry: Partial<SummaryEntry>) => boolean): void => {
-      const entries: unknown = store.getStateJson(`${namespace ?? 'default'}/autobio:${state}`);
-      for (const entry of Array.isArray(entries) ? entries as Array<Partial<SummaryEntry> | null> : []) {
-        if (entry && owns(entry) && Array.isArray(entry.sourceIds)) for (const id of entry.sourceIds) owned.add(id);
-      }
-    };
-    own('chunks', () => true);
-    own('summaries', (summary) => summary.level === 1);
+    const ns = namespace ?? 'default';
+    const records = loadedChunkRecords(store.getStateJson(`${ns}/autobio:chunks`));
+    const stored: unknown = store.getStateJson(`${ns}/autobio:summaries`);
+    const { summaries } = settleStoredSummaries<SummaryEntry>(Array.isArray(stored) ? stored : [], records);
+    for (const { sourceIds } of [...records, ...summaries.filter((summary) => summary.level === 1)]) for (const id of sourceIds) owned.add(id);
   } finally {
     store.close();
   }

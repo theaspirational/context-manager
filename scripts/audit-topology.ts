@@ -18,7 +18,9 @@
  * and prints how many it left out (`hiddenMessages` in the JSON): the
  * resident's start never chunks those.
  * An open that sees them, as drain-autobiographical does, can still find a
- * hole there.
+ * hole there. A hidden message that a record or L1 owns counts as any other,
+ * here and in repair-topology's plan, and takes room in the recent window: so
+ * the audit can name a hole that the resident's start doesn't.
  * The resident's other settings aren't read, and any that prices, prunes,
  * pins or hides messages can make the answers differ all the same
  * (attachmentsIgnoreSize, toolResultMaxLastN, a viewFilter of its own, and
@@ -26,11 +28,11 @@
  * settings, open a copy with its own strategy and ContextManager.open
  * options, `auditOnly: true` and `topologyPolicy: 'report'`, and read
  * getTopologyViolations(). The answer is for the store as it stands: a start
- * after more messages can chunk ones the recent window still holds now. Once a host presents rows, a start first lets
- * go of what covers rows that left the window and, under topologyPolicy
- * 'reject', drops the summaries still crossed and those above them, and
- * refuses the store only for what is crossed after that. The audit names them
- * all the same.
+ * after more messages can chunk ones the recent window still holds now. Once
+ * a host presents rows, a start first lets go of what covers rows that left
+ * the window and, under topologyPolicy 'reject', drops the summaries still
+ * crossed and those above them, and refuses the store only for what is
+ * crossed after that. The audit names them all the same.
  *
  * Usage:
  *   node dist/scripts/audit-topology.js <store-path> [--namespace <ns>] [--json] [--carry-preview[=drain]] [chunking settings] [run settings]
