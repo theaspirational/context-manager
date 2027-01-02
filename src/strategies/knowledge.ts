@@ -7,7 +7,7 @@ import type {
   SummaryLevel,
   PhaseType,
 } from '../types/index.js';
-import { AutobiographicalStrategy, type Chunk } from './autobiographical.js';
+import { AutobiographicalStrategy, WITNESSED_RECORD, type Chunk } from './autobiographical.js';
 import type { ConfigLayer } from '../config-provenance.js';
 import { systemChangePositions } from '../system-changes.js';
 
@@ -234,7 +234,9 @@ export class KnowledgeStrategy extends AutobiographicalStrategy {
   // ============================================================================
 
   protected getCompressionInstruction(chunk: Chunk, targetTokens: number): string {
-    const leadSuffix = 'If any leads or open questions were identified but not yet pursued, mark them with [LEAD].';
+    const leadSuffix =
+      (this.chunkIsWitnessed(chunk) ? `${WITNESSED_RECORD}. ` : '') +
+      'If any leads or open questions were identified but not yet pursued, mark them with [LEAD].';
 
     switch (chunk.phaseType) {
       case 'research':
@@ -290,8 +292,12 @@ export class KnowledgeStrategy extends AutobiographicalStrategy {
     return (
       `Please consolidate these ${sources.length} ${levelLabel} (${phaseDesc}) ` +
       `into a single cohesive memory. ` +
-      `Aim for about ${targetTokens} tokens. Write as you would to yourself — this is your ` +
-      `autobiography, capturing the arc of what happened. ${KEEP_LEADS}`
+      `Aim for about ${targetTokens} tokens. ` +
+      (sources.length > 0 && sources.every((s) => s.witnessed)
+        ? `Capture the arc of what happened. ${WITNESSED_RECORD}. `
+        : `Write as you would to yourself — this is your ` +
+          `autobiography, capturing the arc of what happened. `) +
+      KEEP_LEADS
     );
   }
 

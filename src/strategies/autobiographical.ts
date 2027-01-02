@@ -849,6 +849,19 @@ function formatInstruction(targetTokens: number): string {
 }
 
 /**
+ * What an instruction over wholly inherited record (`witnessedBeforeSequence`)
+ * says of it: whose experience it is, and what the first person is for. Ends
+ * without punctuation, so an instruction can go on from it.
+ */
+export const WITNESSED_RECORD =
+  'This part of the record ' +
+  'predates your own first turn: it is inherited context you carry — ' +
+  "others' lived experience, witnessed through the log, not your own. " +
+  'Attribute events to the participants named in the record ("Ash and ' +
+  'Tavy explored...", "the log holds...", "before my arrival..."), and ' +
+  'reserve the first person for your own reading of it';
+
+/**
  * Witnessed-record instruction for chunks pinned as inherited history
  * (`witnessedBeforeSequence`). The slice predates the agent's own first
  * turn: it is context they carry, not experience they lived. First person
@@ -858,12 +871,7 @@ function formatInstruction(targetTokens: number): string {
  */
 function formatWitnessedInstruction(targetTokens: number): string {
   return (
-    'Write the memory of this slice of the log. This part of the record ' +
-    'predates your own first turn: it is inherited context you carry — ' +
-    "others' lived experience, witnessed through the log, not your own. " +
-    'Attribute events to the participants named in the record ("Ash and ' +
-    'Tavy explored...", "the log holds...", "before my arrival..."), and ' +
-    'reserve the first person for your own reading of it: what stood out ' +
+    `Write the memory of this slice of the log. ${WITNESSED_RECORD}: what stood out ` +
     'to you, what it means to carry this. Preserve concrete details — ' +
     'names, decisions, exact phrases that matter, unresolved questions. ' +
     `Target ~${targetTokens} tokens. Output only the memory body — no ` +
@@ -905,6 +913,29 @@ function formatReadingChunkInstruction(
     `understanding that wasn't before you read this portion?\n\n` +
     `Speak in your own voice as the one reading. Target ~${targetTokens} ` +
     `tokens. Output only the body of your reflection — no preamble.`
+  );
+}
+
+/**
+ * formatReadingChunkInstruction for a portion that is wholly inherited
+ * record. The agent was not the one who read it then, so this asks for what
+ * the portion says, by name, and keeps the first person for carrying it. It
+ * keeps the reading instruction's guard against the author's voice.
+ */
+function formatWitnessedReadingChunkInstruction(
+  totalTokens: number,
+  targetTokens: number,
+): string {
+  return (
+    `The text above is a portion of a substantial body of text in the log — ` +
+    `approximately ${totalTokens} tokens in total. Memories of earlier ` +
+    `portions, where there are any, are above; what comes after is not shown ` +
+    `here.\n\n${WITNESSED_RECORD}. Where the text itself says "I", that is its ` +
+    `author speaking, not you.\n\n` +
+    `Write the memory of this portion: who shared it, where the record says, ` +
+    `and what it holds. Be substantive — name the specific claims, ` +
+    `frameworks, people, dates, and phrases in it. Target ~${targetTokens} ` +
+    `tokens. Output only the memory body — no preamble.`
   );
 }
 
@@ -1004,6 +1035,31 @@ function formatReadingMergeInstruction(
     `Speak in your own voice as the one who read these portions. Target ` +
     `~${targetTokens} tokens. Output only the body of your consolidation — ` +
     `no preamble.`
+  );
+}
+
+/** formatReadingMergeInstruction for sources that are all inherited record. */
+function formatWitnessedReadingMergeInstruction(
+  targetLevel: number,
+  sourceLevelShown: number,
+  totalTokens: number,
+  targetTokens: number,
+): string {
+  const seenDescription =
+    sourceLevelShown === 0
+      ? 'raw passages from a larger piece of text in the log'
+      : `L${sourceLevelShown} memories of portions of a larger piece of text in the log`;
+  return (
+    `Above, in chronological order, are ${seenDescription}. They cover a ` +
+    `contiguous stretch of it; the whole is approximately ${totalTokens} ` +
+    `tokens.\n\n${WITNESSED_RECORD}.` +
+    (sourceLevelShown === 0 ? ' Where the text itself says "I", that is its author speaking, not you.' : '') +
+    `\n\n` +
+    `Consolidate the stretch into a single L${targetLevel} memory: who shared ` +
+    `the text, where the record says, what it holds, and the patterns, ` +
+    `frameworks, or concerns that recur across its portions. Be substantive — ` +
+    `name the specific claims, people, dates, and phrases. Target ` +
+    `~${targetTokens} tokens. Output only the memory body — no preamble.`
   );
 }
 
@@ -12928,6 +12984,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     // user-shared doc), leads the model to adopt the content author's voice.
     // Instead, it asks what reading was like and what was learned, forcing
     // the model to reflect from its own vantage point in agent-first-person.
+    // (An inherited chunk's asks what the portion says, as a witness.)
     // Worked out here, before the layout, since admitting pins prices it.
     const docContext = this.detectDocContext(chunk, ctx);
     const instructionText = this.applyIdentityReminder(
@@ -16490,7 +16547,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     // reading-mode merge instruction asks what reading the stretch was
     // like instead of asking for an impersonal consolidation, which
     // forces the agent's vantage point and prevents drift into the
-    // content author's voice. Same principle as the L1 case.
+    // content author's voice. Same principle as the L1 case, and the same
+    // exception for inherited record.
     let mergeReadingContext: { totalTokens: number } | null = null;
     if (sourceLeafIds.size > 0) {
       const body = this.shardedBodyOf(sourceLeafIds, allMessages, ctx);
@@ -16513,12 +16571,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       // its request shows inherited and lived material together, with no
       // label saying which is which. The sources' witnessed stamps decide
       // this predicate and the new summary's stamp, and the request never
-      // shows them. Outside a refusal fallback they choose the merge
-      // instruction only through getMergeInstruction: reading mode's
-      // instruction has no witnessed variant, and an override that doesn't
-      // read them, such as KnowledgeStrategy's, keeps its own. A refusal
-      // fallback uses getSourceMergeInstruction; without selected wording its
-      // base implementation keeps the original witnessed/general formatter.
+      // shows them. They choose the merge instruction inside each getter,
+      // so an override that doesn't read them keeps its own.
       sources.length > 0 && sources.every((s) => s.witnessed),
     );
     if (mergeSourceOnly) {
@@ -21902,36 +21956,38 @@ export class AutobiographicalStrategy implements ResettableStrategy {
   /**
    * As-of perspective pin: true when the chunk's messages are all strictly
    * before the agent's first own turn (witnessedBeforeSequence) — inherited
-   * record, not lived experience. Drives the L1 instruction (not reading
-   * mode's, which has no witnessed variant), the identity reminder of the L1
+   * record, not lived experience. Drives the L1 instruction (reading mode's
+   * too), the identity reminder of the L1
    * request and of each split-rung piece, and the `witnessed` stamp on the
    * minted summary or quiet-stretch stub (which merge consolidation honors
    * and propagates upward).
    */
   protected chunkIsWitnessed(chunk: Chunk): boolean {
-    const pin = this.config.witnessedBeforeSequence;
     return (
-      pin !== undefined &&
+      this.config.witnessedBeforeSequence !== undefined &&
       chunk.messages.length > 0 &&
-      chunk.messages.every((m) => {
-        const seq = (m as { sequence?: number }).sequence;
-        return typeof seq === 'number' && seq < pin;
-      })
+      chunk.messages.every((m) => this.messageIsWitnessed(m))
     );
+  }
+
+  private messageIsWitnessed(message: StoredMessage): boolean {
+    const pin = this.config.witnessedBeforeSequence;
+    const seq = (message as { sequence?: number }).sequence;
+    return pin !== undefined && typeof seq === 'number' && seq < pin;
   }
 
   /**
    * Append the configured identity reminder (if any) to a compression or
    * merge instruction. Applied where each request's instruction is built
-   * (the L1 chunk's request, each split-rung piece's in buildSub, and the
-   * merge's) rather than inside the format functions, so subclass
+   * (the L1 chunk's request, each split-rung piece's in buildSub, the
+   * merge's, and the transition summary's) rather than inside the format functions, so subclass
    * instruction overrides are covered too. See
    * `AutobiographicalConfig.identityReminder` for rationale (identity flip
    * over pure-witness chunks in multi-resident channels).
    *
    * `witnessed`: the target is WHOLLY inherited record (an L1 chunk entirely
-   * before witnessedBeforeSequence, or a merge whose every source is
-   * witnessed). Such targets use `witnessedIdentityReminder` when one is
+   * before witnessedBeforeSequence, a merge whose every source is witnessed,
+   * or a transition summary that shows nothing else). Such targets use `witnessedIdentityReminder` when one is
    * configured. Every other target uses `identityReminder`, including a
    * mixed one (a chunk that spans the pin, or a merge of inherited and
    * lived sources), whose request shows both kinds of material under the
@@ -21967,7 +22023,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    * Default returns the reading-mode instruction that asks the model to
    * reflect on what reading was like rather than form a memory "of what
    * the chunk contained", which prevents voice drift into the content
-   * author's perspective.
+   * author's perspective. A wholly inherited chunk takes the witnessed
+   * variant of it, unless a `readingChunk` template is configured.
    */
   protected getReadingChunkInstruction(
     chunk: Chunk,
@@ -21975,7 +22032,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     targetTokens: number,
   ): string {
     return compressionInstruction(this.config.compressionInstructions, 'readingChunk', { totalTokens, targetTokens })
-      ?? formatReadingChunkInstruction(totalTokens, targetTokens);
+      ?? (this.chunkIsWitnessed(chunk) ? formatWitnessedReadingChunkInstruction : formatReadingChunkInstruction)(totalTokens, targetTokens);
   }
 
   /**
@@ -22135,7 +22192,9 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    * Build the reading-mode merge instruction. Used when all leaf messages
    * underlying the merge share a bodyGroup of substantial size — the agent
    * has been reading a doc rather than conversing. Override in subclasses
-   * if domain logic needs to vary the reading-mode merge prompt.
+   * if domain logic needs to vary the reading-mode merge prompt. Sources
+   * that are all witnessed take the witnessed variant, unless a
+   * `readingMerge` template is configured.
    */
   protected getReadingMergeInstruction(
     targetLevel: SummaryLevel,
@@ -22146,7 +22205,9 @@ export class AutobiographicalStrategy implements ResettableStrategy {
   ): string {
     const sourceLevelShown = sources.length > 0 ? Math.max(0, sources[0].level - 1) : 0;
     return compressionInstruction(this.config.compressionInstructions, 'readingMerge', { targetLevel, sourceLevelShown: shownLevel ?? sourceLevelShown, totalTokens, targetTokens })
-      ?? formatReadingMergeInstruction(targetLevel, sourceLevelShown, totalTokens, targetTokens);
+      ?? (sources.length > 0 && sources.every((s) => s.witnessed)
+        ? formatWitnessedReadingMergeInstruction
+        : formatReadingMergeInstruction)(targetLevel, sourceLevelShown, totalTokens, targetTokens);
   }
 
   /**
@@ -22259,6 +22320,9 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     const MAX_HEAD_CHARS = 8000;
     let headContent = '';
     let headReplacements = 0;
+    // Whether all the request shows is inherited record, as a chunk's
+    // messages and a merge's sources are judged.
+    let witnessed = true;
     for (const m of headMessages) {
       // A message of system changes has no text: it adds no entry.
       if (messageHoldsSystemChange(m)) continue;
@@ -22279,12 +22343,14 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         if (!headContent) {
           headContent = safeSlice(entry, 0, MAX_HEAD_CHARS);
           headReplacements += replaced;
+          witnessed &&= this.messageIsWitnessed(m);
         }
         headContent += '\n\n[...truncated...]';
         break;
       }
       headContent += (headContent ? '\n\n' : '') + entry;
       headReplacements += replaced;
+      witnessed &&= this.messageIsWitnessed(m);
     }
 
     // Gather top summaries for broader context: unmerged ones only, since a
@@ -22293,9 +22359,11 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     // is, until a merge takes the entry (pastCarries).
     const upper = this.pastCarries(this.summaries)
       .filter(s => s.level >= 2 && !getSummaryParentId(s) && !!s.content?.trim());
-    const topSummaries = upper
+    const shownSummaries = upper
       .filter(s => !heldSummaryIds.has(s.id))
-      .slice(-3)
+      .slice(-3);
+    witnessed &&= shownSummaries.every((s) => s.witnessed);
+    const topSummaries = shownSummaries
       .map(s => s.content)
       .join('\n\n---\n\n');
 
@@ -22310,7 +22378,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       throw unwritten('there is nothing to summarize, neither text in the head window that can be sent nor a higher-level summary');
     }
 
-    const instruction = compressionInstruction(this.config.compressionInstructions, 'transition', {
+    const instruction = this.applyIdentityReminder(compressionInstruction(this.config.compressionInstructions, 'transition', {
       targetTokens: 1500,
       context: headContent + (topSummaries ? `\nHigher-level summaries:\n${topSummaries}` : ''),
     }) ?? [
@@ -22318,6 +22386,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       '- What was the original objective and what was accomplished',
       '- Key findings, decisions, and unresolved questions',
       '- Any cross-references or context that may be relevant going forward',
+      ...(witnessed ? ['', `${WITNESSED_RECORD}.`] : []),
       '',
       'Prior context:',
       '',
@@ -22325,7 +22394,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       topSummaries ? `\nHigher-level summaries:\n${topSummaries}` : '',
       '',
       'Write a concise transition summary.',
-    ].join('\n');
+    ].join('\n'), witnessed);
 
     const request: NormalizedRequest = {
       messages: [{ participant: 'Context Manager', content: [{ type: 'text', text: instruction }] }],

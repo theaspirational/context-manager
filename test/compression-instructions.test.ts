@@ -345,3 +345,62 @@ it('KnowledgeStrategy asks to keep [LEAD] items in a retry sent with earlier his
   assert.equal(fx.inOrder(2).length, 1, 'the merge landed');
   await fx.close();
 });
+
+const inheritedRecord = "predates your own first turn: it is inherited context you carry — others' lived experience, witnessed through the log, not your own.";
+const bothReminders = { identityReminder: 'LIVE-REMINDER', witnessedIdentityReminder: 'WITNESSED-REMINDER' };
+
+for (const phase of ['research', 'synthesis', 'lesson', 'subagent'] as const) {
+  it(`KnowledgeStrategy's ${phase} prompt says when its chunk is inherited, whole or split, and keeps [LEAD]`, async () => {
+    class Phased extends KnowledgeProbe {
+      override compress(...[chunk, ctx]: Parameters<KnowledgeProbe['compress']>) { return super.compress({ ...chunk, phaseType: phase }, ctx); }
+    }
+    for (const mode of ['chunk', 'split'] as const) {
+      const wording = async (pin: 'own' | 'mixed' | 'inherited') =>
+        (await run(mode, pin, undefined, bothReminders, Phased)).map(instruction);
+      const own = await wording('own');
+      assert.deepEqual(await wording('mixed'), own, 'a chunk that spans the pin takes the live prompt');
+      const inherited = await wording('inherited');
+      assert.equal(inherited.length, own.length);
+      for (const [i, live] of own.entries()) {
+        assert.ok(!live.includes(inheritedRecord) && live.endsWith('\n\nLIVE-REMINDER'));
+        assert.ok(inherited[i]!.includes(inheritedRecord) && inherited[i]!.endsWith('\n\nWITNESSED-REMINDER'));
+        assert.equal(inherited[i]!.slice(0, 40), live.slice(0, 40), 'the phase keeps its own questions');
+        for (const said of [live, inherited[i]!]) assert.ok(said.includes('mark them with [LEAD].'));
+      }
+    }
+  });
+}
+
+it('KnowledgeStrategy asks for a merge of inherited sources as a witness, not as its autobiography, and keeps [LEAD]', async () => {
+  for (const pin of ['own', 'mixed', 'inherited'] as const) {
+    const said = instruction((await run('merge', pin, undefined, bothReminders, KnowledgeProbe))[0]!);
+    const inherited = pin === 'inherited';
+    assert.ok(said.startsWith('Please consolidate these 2 L1 summaries (2 unknown)'));
+    assert.equal(said.includes(inheritedRecord), inherited, pin);
+    assert.equal(said.includes('this is your autobiography'), !inherited, pin);
+    assert.ok(said.endsWith(`${keepLeads}\n\n${inherited ? 'WITNESSED' : 'LIVE'}-REMINDER`), pin);
+  }
+});
+
+it('a transition request is a witness\'s only where all it shows is inherited, and ends with the matching reminder', async () => {
+  const withL2 = (witnessed: boolean) => class extends Probe {
+    override generateTransitionSummary(ctx: Parameters<Probe['generateTransitionSummary']>[0]) {
+      const ids = ctx.messageStore.getAll().slice(0, 2).map((m) => m.id);
+      this.seed({ id: 'L2-200', level: 2, content: 'an earlier stretch', tokens: 20, sourceLevel: 1, sourceIds: ['L1-100'],
+        sourceRange: { first: ids[0]!, last: ids[1]! }, created: 1, ...(witnessed ? { witnessed: true } : {}) });
+      return super.generateTransitionSummary(ctx);
+    }
+  };
+  for (const [pin, Strategy, inherited, what] of [
+    ['own', Probe, false, 'lived messages'], ['mixed', Probe, false, 'both kinds of messages'], ['inherited', Probe, true, 'inherited messages'],
+    ['inherited', withL2(true), true, 'an inherited summary too'], ['inherited', withL2(false), false, 'a lived summary too'],
+  ] as const) {
+    const said = instruction((await run('transition', pin, undefined, bothReminders, Strategy))[0]!);
+    assert.equal(said.includes('an earlier stretch'), Strategy !== Probe, what);
+    assert.equal(said.includes(inheritedRecord), inherited, what);
+    assert.ok(said.endsWith(`Write a concise transition summary.\n\n${inherited ? 'WITNESSED' : 'LIVE'}-REMINDER`), what);
+  }
+  const customized = instruction((await run('transition', 'inherited', custom, bothReminders))[0]!);
+  assert.match(customized, /^CUSTOM TRANSITION 1500\n[^]*\n\nWITNESSED-REMINDER$/);
+  assert.ok(!customized.includes(inheritedRecord), 'a template is sent as written');
+});

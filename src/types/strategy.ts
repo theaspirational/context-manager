@@ -1963,22 +1963,25 @@ export interface AutobiographicalConfig {
    * first-personing scenes from before his arrival). Chunks that straddle
    * the boundary use the standard instruction — the agent's own turns are
    * present in them. Reading mode (a portion of a much larger message, or a
-   * merge of portions of one) keeps its own instructions, which have no
-   * witnessed variant, except that the split rung's pieces and a merge
-   * retried after a refusal take the witnessed one (or the configured
-   * `witnessedChunk`/`witnessedMerge` template for that separate hook).
+   * merge of portions of one) has witnessed variants of its own instructions,
+   * and KnowledgeStrategy of its phase prompts and merge instruction. The
+   * split rung's pieces and a merge retried after a refusal take no reading
+   * instruction, but the chunk's or merge's witnessed one. The request for a
+   * transition summary says so too where all it shows is inherited.
    */
   witnessedBeforeSequence?: number;
   /**
-   * Override wording for the witnessed-record compression instruction.
+   * Override wording for the witnessed-record compression instruction (not
+   * reading mode's, nor KnowledgeStrategy's phase prompts).
    * `{targetTokens}` is substituted. Defaults to
    * `formatWitnessedInstruction` in autobiographical.ts.
    */
   witnessedInstruction?: string;
   /**
    * Identity reminder appended to compression and merge instructions
-   * (L1 chunk, reading-mode, and all merge variants). Whether a compression
-   * request carries a system prompt is the HOST's call: with none declared
+   * (L1 chunk, reading-mode, and all merge variants) and to the request for
+   * a transition summary, which has a system prompt of its own. Whether
+   * another compression request carries a system prompt is the HOST's call: with none declared
    * (StrategyContext.systemPrompt unset) it carries none and identity is
    * established by the head window and prior recall pairs; with one
    * declared, the host's live prompt leads the request. This reminder is
@@ -2007,8 +2010,9 @@ export interface AutobiographicalConfig {
   identityReminder?: string;
   /**
    * Identity reminder for WHOLLY inherited targets: an L1 chunk entirely
-   * before `witnessedBeforeSequence`, or a merge whose every source is
-   * witnessed. When set (a blank value counts as unset), those targets use
+   * before `witnessedBeforeSequence`, a merge whose every source is
+   * witnessed, or a transition summary whose request shows only such messages
+   * and summaries. When set (a blank value counts as unset), those targets use
    * it instead of `identityReminder`. Every other target keeps
    * `identityReminder`, including a mixed one: a chunk that spans the pin,
    * or a merge of inherited and lived sources. A mixed target's request
@@ -2029,17 +2033,9 @@ export interface AutobiographicalConfig {
    * the inherited reminder can stay frozen (it was reviewed with the import)
    * while the live one stays neutral and revisable by the resident.
    *
-   * A wholly inherited reading-mode target (a portion of a much larger
-   * message, or a merge of portions of one) gets this reminder after the
-   * reading instruction, which has no witnessed variant: it asks the agent
-   * to speak in its own voice as the reader. The split rung's pieces and a
-   * merge retried after a refusal take the witnessed instruction instead of
-   * the reading one, including with custom templates.
-   *
    * The reminder follows the target whatever instruction it gets. An
    * override of `getCompressionInstruction` or `getMergeInstruction` that
-   * doesn't read the pin, such as KnowledgeStrategy's phase prompts and
-   * merge instruction, gives a wholly inherited target its own instruction
+   * doesn't read the pin gives a wholly inherited target its own instruction
    * with this reminder. It doesn't reach a reading-mode chunk or merge,
    * which takes `getReadingChunkInstruction` or `getReadingMergeInstruction`
    * (though the split rung's pieces take `getCompressionInstruction`), or a

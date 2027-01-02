@@ -39,7 +39,10 @@ built-in text. No migration of existing summaries is performed.
 
 Reading mode takes precedence over the witnessed choice: a reading-mode L1
 uses `readingChunk` and a reading-mode consolidation uses `readingMerge`, even
-when the material is wholly inherited or every source is witnessed. Split
+when the material is wholly inherited or every source is witnessed. With the
+slot omitted, such material takes a built-in witnessed variant of the reading
+instruction, which asks for what the text holds and who shared it instead of
+what reading it was like. Split
 pieces and source-level merge retries are the exceptions, described below.
 
 Use single braces, for example `{targetTokens}`. Braces are reserved for
@@ -143,7 +146,8 @@ Precedence:
 
 1. Existing subclass instruction overrides still run. They can call `super`
    to use these settings; an override returning its own text wins, including
-   KnowledgeStrategy's phase/ordinary-merge overrides. Source-level retries use
+   KnowledgeStrategy's phase/ordinary-merge overrides, which have a witnessed
+   variant for wholly inherited material. Source-level retries use
    the separate `getSourceMergeInstruction` hook, whose base implementation uses
    configured `merge`/`witnessedMerge` text. Subclasses must override that hook
    separately to supply their own retry wording. KnowledgeStrategy's override
@@ -158,9 +162,10 @@ Precedence:
    was, so `witnessedChunk` applies.
 3. A supplied template slot replaces that phase's built-in wording; omitted
    slots retain the existing default. `default` is the only accepted preset.
-4. `identityReminder`/`witnessedIdentityReminder` are appended at their
-   existing L1/merge sites, including custom instructions. Neither is added
-   to transition requests, matching existing behavior.
+4. `identityReminder`/`witnessedIdentityReminder` are appended to L1, merge and
+   transition instructions, custom ones included. A transition request takes
+   the witnessed reminder, and its built-in text says the record is inherited,
+   when every message and summary it shows is.
 
 The existing merge retry did not call ordinary `getMergeInstruction` or
 `getReadingMergeInstruction` overrides. It still does not; a new protected

@@ -32,6 +32,7 @@ const L1_WITNESSED_MARK = 'predates your own first turn';
 const MERGE_WITNESSED_MARK = 'witnessed through the record you carry';
 const READING_MARK = 'You have just been reading a substantial body of text';
 const READING_MERGE_MARK = 'You have just re-experienced the portions of text you read above';
+const READING_VOICE = /You have just|your (own voice|reading|earlier)|you (just )?read\b/;
 const PIN = 30;
 
 const t = (text: string): ContentBlock => ({ type: 'text', text });
@@ -376,11 +377,14 @@ describe('witnessedIdentityReminder', () => {
     }
   });
 
-  it('a wholly inherited reading-mode target gets the witnessed reminder after the reading instruction', async () => {
+  it('a wholly inherited reading-mode target gets the witnessed reading instruction and reminder', async () => {
     const inherited = await readingRun(true);
     assert.ok(inherited.shards >= 4 && inherited.grouped, `the message was sharded into one body (${inherited.shards} shards)`);
     assert.equal(inherited.calls.length, 1);
-    assert.ok(instruction(inherited.calls[0]!).startsWith(READING_MARK), 'the reading instruction, which has no witnessed variant');
+    const text = instruction(inherited.calls[0]!);
+    assert.match(text, /^The text above is a portion of a substantial body of text in the log/);
+    assert.ok(text.includes(L1_WITNESSED_MARK), 'says the record is inherited');
+    assert.doesNotMatch(text.replace('reserve the first person for your own reading of it', ''), READING_VOICE, 'and never that the agent read it then');
     assertCarries(inherited.calls[0]!, true, 'inherited shard');
 
     const lived = await readingRun(false);
@@ -389,12 +393,15 @@ describe('witnessedIdentityReminder', () => {
     assertCarries(lived.calls[0]!, false, 'lived shard');
   });
 
-  it('a reading-mode merge of wholly inherited sources gets the witnessed reminder after the reading merge instruction', async () => {
+  it('a reading-mode merge of wholly inherited sources gets the witnessed reading merge instruction and reminder', async () => {
     const inherited = await readingMergeRun(true);
     assert.ok(inherited.shards >= 4, `the message was sharded (${inherited.shards} shards)`);
     assert.equal(inherited.calls.length, 1, 'one merge request');
     assert.equal(inherited.merged, 1, 'the merge installed an L2');
-    assert.ok(instruction(inherited.calls[0]!).startsWith(READING_MERGE_MARK), 'the reading merge instruction, which has no witnessed variant');
+    const text = instruction(inherited.calls[0]!);
+    assert.match(text, /^Above, in chronological order, are raw passages from a larger piece of text in the log/);
+    assert.ok(text.includes(L1_WITNESSED_MARK), 'says the record is inherited');
+    assert.doesNotMatch(text.replace('reserve the first person for your own reading of it', ''), READING_VOICE, 'and never that the agent read it then');
     assertCarries(inherited.calls[0]!, true, 'merge of inherited shards');
 
     const lived = await readingMergeRun(false);

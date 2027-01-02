@@ -135,6 +135,18 @@ describe('a topic change without a text', () => {
     await fx.close();
   });
 
+  it('judges whether the record is inherited by the messages it shows, not by one cut from the head text', async () => {
+    const fx = await Fixture.open(join(dir, 'inherited-cut'), { headWindowTokens: 10_000, witnessedIdentityReminder: 'WITNESSED-REMINDER' });
+    fx.add(1, () => [text(`inherited-start ${'of the log '.repeat(400)}`)]);
+    fx.add(1, () => [text(`lived-start ${'of our work '.repeat(500)}`)]);
+    fx.strategy.set({ witnessedBeforeSequence: fx.ctx.messageStore.getAll()[1]!.sequence });
+    await quietly(() => fx.manager.generateTransitionSummary());
+    const sent = fx.sent.at(-1)!.text;
+    assert.ok(sent.includes('inherited-start') && !sent.includes('lived-start'), 'premise: only the inherited message fits');
+    assert.ok(/predates your own first turn.*WITNESSED-REMINDER"}$/.test(sent));
+    await fx.close();
+  });
+
   it('refuses a blank transition text, given by the host or by another strategy', async () => {
     class Blank extends PassthroughStrategy {
       resets = 0;
