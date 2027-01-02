@@ -3,9 +3,13 @@
 `compression-main-a81.json` was first captured from public **pre-feature** source
 `a81d20656d8991f4d5963719535cab11703ff879`, not the feature PR. The filename retains
 that historical baseline name. `source` is provenance, not a forever-pinned SHA.
-New captures also record `sourceTree`. The fixture was recaptured once, for #556:
+New captures also record `sourceTree`. The fixture was recaptured twice. For #556,
 the retry in the six `knowledge/fallback` and `knowledge/readingFallback` sets
-gained the sentence that keeps `[LEAD]` items, and no other request changed. The
+gained the sentence that keeps `[LEAD]` items, and no other request changed. For
+#372, 24 sets changed, each only in its instruction: inherited reading-mode,
+`knowledge` merge and transition requests (the `reading/mixed` aliases included)
+took their witnessed wording, and every `reminders/transition` request its
+reminder. The
 single-key object `{ "$cmGoldenUndefined": true }` encodes an explicit `undefined` value:
 strict comparison checks own-property presence and discards
 no request fields or text. All content is synthetic; no provider, private
