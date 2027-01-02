@@ -21,7 +21,8 @@ const AUDIT = join(process.cwd(), 'dist/scripts/audit-topology.js');
 const dir = mkdtempSync(join(tmpdir(), 'debt-scripts-'));
 after(() => rmSync(dir, { recursive: true, force: true }));
 
-/** Loaded before a script: once its store is open, the quarantine ledger read throws. Opening reads the ledger too. */
+/** Loaded before a script: once its store is open, the quarantine ledger read throws. Opening reads the ledger too,
+ *  and the drain opens its store audit-only first. */
 const UNREADABLE_LEDGER = `data:text/javascript,${encodeURIComponent(`
 import { AutobiographicalStrategy, ContextManager } from ${JSON.stringify(pathToFileURL(join(process.cwd(), 'dist/src/index.js')).href)};
 const read = AutobiographicalStrategy.prototype.readCompressionQuarantineProjection;
@@ -33,7 +34,7 @@ AutobiographicalStrategy.prototype.readCompressionQuarantineProjection = functio
 const open = ContextManager.open;
 ContextManager.open = async function (...args) {
   const manager = await open.apply(this, args);
-  opened = true;
+  opened = !process.argv[1].includes('drain') || !args[0].strategy.config.auditOnly;
   return manager;
 };
 `)}`;

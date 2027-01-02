@@ -40,7 +40,9 @@
  *   definitions, and --recipe for its system prompt and for the strategy
  *   options resident-settings.ts reads from `agent.strategy` (an option it
  *   doesn't read keeps the strategy's default, whatever the recipe says),
- *   all as drain-autobiographical reads them.
+ *   all as drain-autobiographical reads them. Messages agent-framework hides
+ *   from the agent are left out, by their metadata; a viewFilter of the
+ *   host's own isn't in the store, so what that hides can be in the request.
  *
  * import installs the text of --body-file as the summary of the work in
  * --descriptor (the file export-request wrote). It is refused unless the

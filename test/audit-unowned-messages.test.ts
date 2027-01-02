@@ -285,7 +285,7 @@ describe('repair-topology on messages no record owns', () => {
       assert.equal(applied.status, 2, applied.stderr);
       assert.match(applied.stderr, /VERIFICATION FAILED: .*next start would chunk messages no record owns yet, inside 1 summary:\n {2}L2 L2-x: /);
       assert.doesNotMatch(applied.stderr, /VERIFIED/);
-      assert.match(applied.stderr, /keep it stopped, and run no drain yet: either would refuse the store or, once a host presents rows, drop these summaries/);
+      assert.match(applied.stderr, /keep it stopped: a start would refuse the store or, once a host presents rows, drop these summaries, and a drain won't start/);
       const kept = (at: string): string[] => stateIn<SummaryEntry>(at, SUMMARIES).map((s) => s.id);
       const started = copyOf(path);
       const start = ContextManager.open({ path: started, namespace: NS, strategy: new AutobiographicalStrategy({ ...CONFIG, ...SETTINGS }), membrane: MEMBRANE });

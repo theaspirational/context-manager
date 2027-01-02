@@ -106,6 +106,8 @@ async function main() {
     targetChunkTokens: 3000,
     recentWindowTokens: 30000,
     mergeThreshold: 6,
+    topologyPolicy: 'report',
+    auditOnly: true, // reads only: no chunk recorded, no summary dropped (#611)
   });
   const manager = await ContextManager.open({
     path: storePath,

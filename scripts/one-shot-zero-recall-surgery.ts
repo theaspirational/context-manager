@@ -3,12 +3,16 @@
  *
  * Usage: bun dist/scripts/one-shot-zero-recall-surgery.js --config op.json --execute
  * Without --execute it validates hashes/config and makes no branch or provider call.
+ * It sees the messages the agent sees, and refuses before the branch where
+ * drain-autobiographical wouldn't start (see its header on a viewFilter of
+ * the host's own).
  */
 import { createHash } from 'node:crypto';
 import { createReadStream, readFileSync, writeFileSync } from 'node:fs';
 import { ContextManager } from '../src/context-manager.js';
 import { AutobiographicalStrategy } from '../src/strategies/autobiographical.js';
 import { transformZeroRecallCompression } from '../src/surgery/zero-recall-compression.js';
+import { agentView, checkBeforeCompressing } from './start-audit.js';
 import { Membrane, AnthropicAdapter, NativeFormatter, type NormalizedRequest } from '@animalabs/membrane';
 
 interface Config {
@@ -52,8 +56,10 @@ if(!process.env.ANTHROPIC_API_KEY)throw new Error('ANTHROPIC_API_KEY required on
 const actual=new Membrane(new AnthropicAdapter({apiKey:process.env.ANTHROPIC_API_KEY}),{formatter:new NativeFormatter()});
 let call: Record<string,unknown>|null=null;
 const proxy=new Proxy(actual,{get(target,prop,receiver){if(prop!=='complete'){const v=Reflect.get(target,prop,receiver);return typeof v==='function'?v.bind(target):v;}return async(req:NormalizedRequest)=>{if(call)throw new Error('ONE_CALL_CAP');const tr=transformZeroRecallCompression(req.messages);const sent={...req,messages:tr.messages};const raw=JSON.stringify(sent);const startedAt=new Date().toISOString();call={startedAt,removedRecallIds:tr.removedRecallIds,originalMessages:tr.originalMessageCount,sentMessages:tr.sentMessageCount,originalRequestSha256:tr.originalSha256,transformedRequestSha256:tr.transformedSha256,transformedBytes:Buffer.byteLength(raw),status:'started'};try{const response=await target.complete(sent);const usage=response.details?.usage??response.usage;call={...call,endedAt:new Date().toISOString(),status:'completed',stopReason:response.stopReason,usage,contentTypes:response.content.map(b=>b.type)};return response;}catch(e){call={...call,endedAt:new Date().toISOString(),status:'error',providerError:{name:(e as Error).name,message:(e as Error).message}};throw e;}};}});
-const strategy=new AutobiographicalStrategy({...config.strategyConfig,summaryParticipant:config.summaryParticipant,autoTickOnNewMessage:false} as never);
-const manager=await ContextManager.open({path:config.storePath,strategy,membrane:proxy,namespace:config.namespace});
+const settings={...config.strategyConfig,summaryParticipant:config.summaryParticipant,autoTickOnNewMessage:false};
+const {stop}=await checkBeforeCompressing(config.storePath,config.namespace,settings);if(stop!==undefined)throw new Error(stop);
+const strategy=new AutobiographicalStrategy(settings as never);
+const manager=await ContextManager.open({path:config.storePath,strategy,membrane:proxy,namespace:config.namespace,viewFilter:agentView(config.namespace)});
 manager.setToolDefinitions(tools);
 const parent=manager.currentBranch(); if(parent.name!==config.expectedParentBranch)throw new Error(`parent branch mismatch ${parent.name}`);
 const chunks=(strategy as unknown as {chunks:Array<{index:number,messages:Array<{id:string}>}>}).chunks;const chunk=chunks.find(c=>c.index===config.targetChunkIndex);if(!chunk)throw new Error(`chunk ${config.targetChunkIndex} absent`);const range:[string,string]=[String(chunk.messages[0]?.id),String(chunk.messages.at(-1)?.id)];if(JSON.stringify(range)!==JSON.stringify(config.expectedSourceRange))throw new Error(`source range mismatch ${range}`);const parentQuarantine=strategy.getCompressionQuarantineStatus();if(!parentQuarantine.keys.includes(config.expectedQuarantineKey))throw new Error(`expected quarantine key absent on parent ${config.expectedQuarantineKey}`);

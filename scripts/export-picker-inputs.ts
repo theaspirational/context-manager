@@ -69,6 +69,8 @@ async function main() {
     maxMessageTokens: 10000,
     mergeThreshold: 6,
     compressionModel: 'claude-opus-4-6',
+    topologyPolicy: 'report',
+    auditOnly: true, // reads only: no chunk recorded, no summary dropped (#611)
   });
   const manager = await ContextManager.open({
     path: storePath,

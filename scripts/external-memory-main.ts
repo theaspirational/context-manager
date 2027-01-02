@@ -5,6 +5,7 @@ import type { ToolDefinition } from '@animalabs/membrane';
 import { ContextManager, AutobiographicalStrategy } from '../src/index.js';
 import type { MemoryWorkItem, MemoryWorkTarget } from '../src/index.js';
 import { latestToolsFromAnthropicLog, residentStrategyOptions } from './resident-settings.js';
+import { agentView, leftOutLine } from './start-audit.js';
 
 const USAGE = [
   'Usage:',
@@ -177,8 +178,9 @@ export async function main(args: string[] = process.argv.slice(2)): Promise<numb
     const strategy = new AutobiographicalStrategy({ ...settings.strategy, ...AUDIT_OPEN });
     const membrane = { complete: async () => { throw new Error('external-memory makes no model call'); } };
     const unopened = store.currentSequence();
+    const viewFilter = agentView(namespace);
     const manager = await ContextManager.open({
-      store, strategy, membrane: membrane as never, namespace, ...(slot === 'isolated' ? { isolate: true } : {}),
+      store, strategy, viewFilter, membrane: membrane as never, namespace, ...(slot === 'isolated' ? { isolate: true } : {}),
     });
     try {
       // What the lines below say was written is the command's; the open's own writes are said here.
@@ -196,6 +198,8 @@ export async function main(args: string[] = process.argv.slice(2)): Promise<numb
         (item.chunkRecordId !== undefined ? `, chunk record ${item.chunkRecordId}` : '');
 
       if (command === 'export-request') {
+        const hidden = manager.getPresentedMessages().filter((message) => !viewFilter(message)).length;
+        console.error(`note: ${leftOutLine(hidden, namespace)}: if this host has one, the request can hold messages the agent never saw.`);
         const target: MemoryWorkTarget = options.has('--chunk')
           ? { chunkRecordId: options.get('--chunk')! }
           : { level: Number(options.get('--level')) };

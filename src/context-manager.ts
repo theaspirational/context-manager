@@ -181,9 +181,23 @@ interface ContextManagerBaseConfig {
    * (ContextStrategy.onRetracted): a strategy that folds rows, such as the
    * autobiographical one, lets go of what covers it. To excise content that may already have been
    * folded into memory, branch the chronicle before it entered (strategy
-   * state follows the branch); do not reach for a filter. Predicates keyed
+   * state follows the branch); do not reach for a filter.
+   *
+   * Loosening or removing a predicate isn't retroactive either. A summary
+   * can span a message the strategy never saw. Shown that message, the next
+   * open chunks it, unless the head or recent window holds it, and the
+   * summary then covers no unbroken run. In legacy mode the open throws
+   * StoreTopologyError and keeps the summaries: open with the old predicate
+   * again. Once a host presents rows, the autobiographical strategy instead
+   * drops each such summary and those above it, and what was hidden is
+   * summarized into the agent's memory. (Under topologyPolicy `'report'` the
+   * store opens in either mode and keeps those summaries, and the hidden
+   * message is chunked all the same.) The store doesn't record the predicate, so every tool that opens
+   * the store to compress needs the same one. Try a looser one on a copy.
+   *
+   * Predicates keyed
    * on ingestion-time stamps that never change (tune-out's
-   * `metadata.tuneOut`) are unaffected by this caveat: such a message is
+   * `metadata.tuneOut`) are unaffected by the caveat on tightening: such a message is
    * hidden from its first instant and can never have been summarized.
    */
   viewFilter?: (message: StoredMessage) => boolean;

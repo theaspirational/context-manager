@@ -13,7 +13,16 @@
  * needs tool definitions, and --clear-merge-quarantine a merge-quarantine
  * key to clear before the first tick (repeatable). Its finish line says why
  * it stopped (`stopped`): drained, waiting-on-tools, max-steps, tick-error or
- * debt-unreadable.
+ * debt-unreadable, or not-started.
+ *
+ * It sees the messages the agent sees: those whose metadata says
+ * agent-framework hides them (a tuned-out channel's, say) are left out,
+ * counted on stderr and as `hiddenMessages` in the start line. The store
+ * doesn't hold a viewFilter of the host's own, so don't run it for a host
+ * with one. Where a summary, or a chunk waiting for compression, stands over
+ * messages no chunk record owns, as such a filter leaves them, it ends as
+ * not-started, having written no more than the repairs any open makes (see
+ * `auditOnly`); also where most chunk records hold no message the agent sees.
  * Run again, it goes on from the store as it stands.
  */
 
@@ -26,6 +35,7 @@ import { readFileSync } from 'node:fs';
 import { AutobiographicalStrategy, ContextManager } from '../src/index.js';
 import { DEFAULT_RUNS_CONFIG } from '../src/repair/topology.js';
 import { latestToolsFromAnthropicLog, residentStrategyOptions } from './resident-settings.js';
+import { agentView, checkBeforeCompressing } from './start-audit.js';
 
 const args = process.argv.slice(2);
 const apply = args.includes('--apply');
@@ -102,12 +112,20 @@ class DrainStrategy extends AutobiographicalStrategy {
     };
   }
 }
-const strategy = new DrainStrategy(residentStrategyOptions(recipeStrategy, model, participant));
+const settings = residentStrategyOptions(recipeStrategy, model, participant);
+const strategy = new DrainStrategy(settings);
 const tools = toolsLog ? latestToolsFromAnthropicLog(toolsLog) : [];
 
+const { hidden, stop } = await checkBeforeCompressing(storePath, namespace, settings);
+if (stop !== undefined) {
+  console.log(JSON.stringify({ event: 'finish', completed: false, stopped: 'not-started', hiddenMessages: hidden }));
+  console.error(`not drained (not-started): ${stop}`);
+  process.exit(1);
+}
 const manager = await ContextManager.open({
   path: storePath,
   namespace,
+  viewFilter: agentView(namespace),
   strategy,
   membrane,
 });
@@ -136,7 +154,7 @@ const compact = () => {
   };
 };
 
-console.log(JSON.stringify({ event: 'start', runs: strategy.runs, ...compact() }));
+console.log(JSON.stringify({ event: 'start', runs: strategy.runs, hiddenMessages: hidden, ...compact() }));
 let completed = false;
 let final = compact();
 let tickError: string | undefined;

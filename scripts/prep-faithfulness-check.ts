@@ -51,6 +51,8 @@ async function main() {
   const strategy = new AutobiographicalStrategy({
     adaptiveResolution: true,
     targetChunkTokens: 3000,
+    topologyPolicy: 'report',
+    auditOnly: true, // reads only: no chunk recorded, no summary dropped (#611)
   });
   const manager = await ContextManager.open({
     path: storePath,

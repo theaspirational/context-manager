@@ -25,7 +25,7 @@
  */
 
 import { existsSync, writeFileSync } from 'node:fs';
-import { ContextManager, AutobiographicalStrategy } from '../src/index.js';
+import { ContextManager, PassthroughStrategy } from '../src/index.js';
 import type { ContentBlock } from '@animalabs/membrane';
 
 const ECHO_TOOLS: Record<string, string> = {
@@ -91,16 +91,11 @@ async function main() {
     process.exit(1);
   }
 
-  const strategy = new AutobiographicalStrategy({
-    compressionModel: 'scan-only-never-called',
-    targetChunkTokens: 1_000_000,
-    recentWindowTokens: 0,
-    autoTickOnNewMessage: false,
-  });
   const manager = await ContextManager.open({
     path: storePath,
-    strategy,
-    membrane: { complete: async () => ({ content: [{ type: 'text', text: '' }] }) } as never,
+    // Only the messages are read: a strategy that folds would chunk the store,
+    // or refuse it over messages a host's viewFilter hides (#611).
+    strategy: new PassthroughStrategy(),
     ...(ns ? { namespace: ns } : {}),
   });
 

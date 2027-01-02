@@ -1,5 +1,5 @@
 import type { JsStore } from '@animalabs/chronicle';
-import { AutobiographicalStrategy, ContextManager, type StoredMessage, type TopologyViolation } from '../src/index.js';
+import { AutobiographicalStrategy, ContextManager, type AutobiographicalConfig, type StoredMessage, type TopologyViolation } from '../src/index.js';
 import { chunkingLine, type ChunkingConfig } from './run-flags.js';
 
 /**
@@ -22,14 +22,32 @@ function markedHidden({ metadata }: Pick<StoredMessage, 'metadata'>, agent: stri
   return injection && agent !== undefined && mark.agent !== agent;
 }
 
+/** The `viewFilter` agent-framework opens this namespace's agent with, as far as markedHidden reads its marks. */
+export function agentView(namespace: string | undefined): (message: StoredMessage) => boolean {
+  const agent = namespace?.replace(/^agents\//, '');
+  return (message) => !markedHidden(message, agent);
+}
+
 /** Cuts the chunks a start would, in memory, and keeps what the load's audit finds, unlogged. */
 class StartAuditStrategy extends AutobiographicalStrategy {
   found: TopologyViolation[] = [];
+  /** The summaries, and the chunks waiting for compression, with a message inside that no record owns and a start would chunk: a line each. */
+  overUnowned: string[] = [];
   protected override get auditsFrontier(): boolean {
     return true;
   }
   protected override assertStoreTopology(messages: ReadonlyArray<{ id: string }>): void {
     this.found = this.auditStoreTopology(messages);
+    const at = new Map(messages.map((message, i) => [message.id, i] as const));
+    // An audit-only open records no chunk it cuts.
+    const cut = this.chunks.filter((chunk) => chunk.recordId === undefined).flatMap((chunk) => chunk.messages.map((m) => at.get(m.id)!));
+    const inside = (first: string, last: string): number => cut.filter((i) => i > at.get(first)! && i < at.get(last)!).length;
+    this.overUnowned = this.found.filter(({ span }) => inside(span.first, span.last) > 0).map(violationLine);
+    for (const { recordId, compressed, messages: rows } of this.chunks) {
+      if (recordId === undefined || compressed) continue;
+      const first = rows[0]!.id, last = rows.at(-1)!.id, holes = inside(first, last);
+      if (holes > 0) this.overUnowned.push(`waiting chunk ${recordId}: ${rows.length} messages ${first}..${last}, ${holes} hole(s)`);
+    }
   }
   /** Whether the load took the chunk records for orphaned: a start then halts compression and chunks nothing. */
   get halted(): boolean {
@@ -40,13 +58,16 @@ class StartAuditStrategy extends AutobiographicalStrategy {
 export interface StartAudit {
   /** The summaries a start would find crossed. */
   violations: TopologyViolation[];
+  /** What stands over messages no chunk record owns yet: StartAuditStrategy.overUnowned. */
+  overUnowned?: string[];
   /** How many messages of the window the agent doesn't see, by markedHidden. */
   hidden: number;
   /** Why the messages no record owns weren't checked; unset when they were. */
   error?: string;
 }
 
-const HALTED = 'most chunk records hold no message the agent sees, so a start of the store as it is now halts compression and chunks nothing. ' +
+const HALTS = 'most chunk records hold no message the agent sees, so a start of the store as it is now halts compression and chunks nothing';
+const HALTED = `${HALTS}. ` +
   'If the store had no chunk records before, this run wrote them: open an untouched copy as the resident does to see what its start finds';
 
 /**
@@ -56,17 +77,21 @@ const HALTED = 'most chunk records hold no message the agent sees, so a start of
  * `store` must have been opened audit-only before, so that what a load
  * repairs or migrates is done.
  */
-export async function auditAsStart(store: JsStore, namespace: string | undefined, chunking: ChunkingConfig): Promise<StartAudit> {
-  const agent = namespace?.replace(/^agents\//, '');
-  const strategy = new StartAuditStrategy({ adaptiveResolution: true, hierarchical: true, autoTickOnNewMessage: false, auditOnly: true, ...chunking });
+export function auditAsStart(store: JsStore, namespace: string | undefined, chunking: ChunkingConfig): Promise<StartAudit> {
+  return auditWith({ store }, namespace, { adaptiveResolution: true, hierarchical: true, ...chunking });
+}
+
+async function auditWith(from: { store: JsStore } | { path: string }, namespace: string | undefined, settings: Partial<AutobiographicalConfig>): Promise<StartAudit> {
+  const strategy = new StartAuditStrategy({ ...settings, autoTickOnNewMessage: false, auditOnly: true });
+  const viewFilter = agentView(namespace);
   const manager = await ContextManager.open({
-    store, strategy, ...(namespace ? { namespace } : {}),
+    ...from, strategy, viewFilter, ...(namespace ? { namespace } : {}),
     membrane: { complete: async () => ({ content: [] }) } as never,
-    viewFilter: (message) => !markedHidden(message, agent),
   });
   try {
     return {
-      violations: strategy.found, hidden: manager.getPresentedMessages().filter((message) => markedHidden(message, agent)).length,
+      violations: strategy.found, overUnowned: strategy.overUnowned,
+      hidden: manager.getPresentedMessages().filter((message) => !viewFilter(message)).length,
       ...(strategy.halted ? { error: HALTED } : {}),
     };
   } finally {
@@ -74,12 +99,41 @@ export async function auditAsStart(store: JsStore, namespace: string | undefined
   }
 }
 
+export function leftOutLine(hidden: number, namespace: string): string {
+  return `left out ${hidden} message(s) whose metadata says agent-framework hides them from ${namespace}. ` +
+    'The store doesn\'t say what a viewFilter of the host\'s own hides';
+}
+
+/**
+ * For a script that compresses a store: call it before the open that does,
+ * with the settings of that open, which must use agentView. It says on
+ * stderr what that view leaves out, and returns why the script must not go
+ * on, if it must not (#611): the store doesn't say what a `viewFilter` of
+ * the host's own hides, and an open that sees such messages refuses the
+ * store or, once rows are presented, drops the summaries over them, and
+ * compressing a chunk over them leaves such a summary. It opens the store
+ * audit-only, which writes no more than `auditOnly` says.
+ */
+export async function checkBeforeCompressing(path: string, namespace: string, settings: Partial<AutobiographicalConfig>): Promise<{ hidden: number; stop?: string }> {
+  const { overUnowned = [], hidden, error } = await auditWith({ path }, namespace, settings);
+  console.error(`${leftOutLine(hidden, namespace)}: if this host has one, stop this run, or what it hides can be summarized into the agent's memory`);
+  if (error !== undefined) return { hidden, stop: HALTS };
+  if (overUnowned.length === 0) return { hidden };
+  return {
+    hidden,
+    stop: 'these stand over messages no chunk record owns, and compressing here would chunk those messages:\n' +
+      overUnowned.map((line) => `  ${line}\n`).join('') +
+      'If a viewFilter of the host\'s own hides those messages from the agent, they are no damage: leave the compression to the agent itself. ' +
+      'If not, the header of scripts/repair-topology.ts says how to repair the store',
+  };
+}
+
 /** What the start check read, and what it can't know. */
 export function startCheckLine(chunking: ChunkingConfig, { hidden, error }: StartAudit): string {
   if (error !== undefined) return `what the next start would chunk: not checked: ${error}`;
   return chunkingLine(chunking) +
     (hidden > 0 ? `; it left out ${hidden} message(s) whose metadata says agent-framework hides them from this agent, ` +
-      'so an open that sees them (drain-autobiographical, or a host with no viewFilter) wasn\'t checked' : '');
+      'so an open that sees them (a host with no viewFilter, say) wasn\'t checked' : '');
 }
 
 export function violationLine(v: TopologyViolation): string {

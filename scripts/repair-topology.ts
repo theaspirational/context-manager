@@ -298,7 +298,7 @@ try {
   if (atStart.violations.length > 0) {
     console.error(`VERIFICATION FAILED: the repair is written, and nothing chunk records and L1s own is crossed, but the resident's next start would chunk messages no record owns yet, inside ${atStart.violations.length} summar${atStart.violations.length === 1 ? 'y' : 'ies'}:`);
     for (const v of atStart.violations) console.error(`  ${violationLine(v)}`);
-    console.error('  If the settings above are the resident\'s, keep it stopped, and run no drain yet: either would refuse the store or, once a host presents rows, drop these summaries. ' +
+    console.error('  If the settings above are the resident\'s, keep it stopped: a start would refuse the store or, once a host presents rows, drop these summaries, and a drain won\'t start. ' +
       'Run again now, the repair finds nothing to do; the header of scripts/repair-topology.ts says how to go on. ' +
       'If a viewFilter of the host\'s own hides those messages from the agent, they are no damage.');
     process.exit(2);
