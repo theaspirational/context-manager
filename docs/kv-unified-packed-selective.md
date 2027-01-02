@@ -135,12 +135,10 @@ layout movement. Reference solves are excluded from measured solve time. It
 uses a frozen summary catalogue, fresh atomic-layout cache markers, and accepted
 results carried forward, not historical provider/cache-TTL reconstruction.
 
-The recent window is counted in tokens at every prefix. Where the strategy
-holds the exported store's window at its last chunk, short of
-`recentWindowTokens`, the replay uses the size the window has there at every
-prefix, since the store doesn't record when the hold began. The run's
-`config.json` gives that size as `tailWindowTokens`, beside
-`configuredTailWindowTokens`.
+The replay counts the recent window in tokens at every prefix. Where the
+strategy holds the store's window at its last chunk, short of
+`recentWindowTokens`, `scripts/export-kv-replay-metadata.mjs` refuses the store
+and names the `recentWindowTokens` to capture and export it with instead.
 
 ### 500-message replay
 

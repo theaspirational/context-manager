@@ -20,18 +20,21 @@ try {
   strategy.loadCalibration(view, { dryRun: true });
   const messages = view.getAll();
   const estimates = strategy.postStripEstimates(view);
+  const { maxMessageTokens, recentWindowTokens } = strategy.config;
+  const headEnd = strategy.getHeadWindowEnd(view);
+  // The replay counts the recent window in tokens at every prefix. Where the
+  // strategy starts it later, after its last chunk (anchorRecentToCoverage), the
+  // store doesn't say at which prefixes it did, so there is no replay to export.
+  const recentStart = strategy.getRecentWindowStart(view);
+  const windowTokens = estimates.slice(recentStart).reduce((sum, tokens) => sum + tokens, 0);
+  if (recentStart > headEnd && windowTokens + estimates[recentStart - 1] <= recentWindowTokens) {
+    throw new Error(`the strategy holds this store's recent window at its last chunk, at ${windowTokens} tokens of ` +
+      `the ${recentWindowTokens} in recentWindowTokens, which the replay can't follow: capture and export it with a ` +
+      `recipe that sets recentWindowTokens below ${windowTokens}`);
+  }
   // One bound per message, as a select reads overlapping pins.
   const bounds = strategy.resolvedPinBounds(messages);
   const isRaw = (bound) => bound !== undefined && AutobiographicalStrategy.isRawPinBound(bound);
-  const { maxMessageTokens } = strategy.config;
-  // The strategy can hold the recent window at its last chunk, short of the
-  // configured size (anchorRecentToCoverage): the message before the window
-  // would still fit in it. The window's own size then gives the same start by
-  // count alone, as the replay works it out, unless that message costs nothing.
-  const configuredRecentWindowTokens = strategy.config.recentWindowTokens;
-  const recentStart = strategy.getRecentWindowStart(view);
-  const windowTokens = estimates.slice(recentStart).reduce((sum, tokens) => sum + tokens, 0);
-  const held = recentStart > 0 && windowTokens + estimates[recentStart - 1] <= configuredRecentWindowTokens;
   const metadata = messages.map((message, index) => ({
     id: message.id, index, timestamp: message.timestamp.getTime(),
     // Uncut, as the recent window is measured, and the raw cost a select gives
@@ -45,9 +48,8 @@ try {
     pinMaxLevel: isRaw(bounds.get(index)) ? undefined : bounds.get(index)?.maxLevel,
   }));
   fs.writeFileSync(output, JSON.stringify({
-    headStart: strategy.getHeadWindowStartIndex(view), headEnd: strategy.getHeadWindowEnd(view),
-    recentWindowTokens: held ? windowTokens : configuredRecentWindowTokens, configuredRecentWindowTokens,
-    maxMessageTokens, messages: metadata,
+    headStart: strategy.getHeadWindowStartIndex(view), headEnd,
+    recentWindowTokens, maxMessageTokens, messages: metadata,
   }));
   console.log(JSON.stringify({ messages: metadata.length, first: metadata[0], last: metadata.at(-1), output }));
 } finally { await manager.close(); }

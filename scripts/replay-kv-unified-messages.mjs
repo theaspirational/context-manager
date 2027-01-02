@@ -133,9 +133,7 @@ const config = {
   fromTimestamp: new Date(metadata.messages[first].timestamp).toISOString(),
   toTimestamp: new Date(metadata.messages[first + limit - 1].timestamp).toISOString(),
   prefixMessages: first, snapshotMessages: full.length, maxTokens: fixture.options.maxTokens,
-  // Smaller than configured where the strategy holds the store's window at its last chunk.
-  tailWindowTokens: metadata.recentWindowTokens, configuredTailWindowTokens: metadata.configuredRecentWindowTokens,
-  certificateEnabled: false,
+  tailWindowTokens: metadata.recentWindowTokens, certificateEnabled: false,
   referenceVerification: verifyEvery > 0 ? `object engine every ${verifyEvery} samples, at warm-up, and on every movement; outside solve timing` : 'disabled',
   presentation: 'one initial warm-up excluded; each successful message-prefix solve accepted before the next',
   cache: 'previous accepted atomic layout; fresh token-weighted markers; stable immutable prefix; no wall-clock TTL simulation',

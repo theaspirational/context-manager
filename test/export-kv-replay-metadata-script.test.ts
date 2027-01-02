@@ -8,8 +8,9 @@
  * store with a message that maxMessageTokens cuts, since it worked out each
  * raw cost itself. It takes the costs the exporter writes, the strategy's own.
  *
- * Issue #612: the replay also refused a store whose recent window the strategy
- * holds at its last chunk, and one with a pin set since its last compile.
+ * Issue #612: the replay also refused a store with a pin set since its last
+ * compile, and one whose recent window the strategy holds at its last chunk.
+ * The exporter refuses the second, and names a window that can be replayed.
  */
 
 import { after, describe, it } from 'node:test';
@@ -108,7 +109,7 @@ describe('export-kv-replay-metadata script', () => {
   function runExport(store: string, output: string, recipePath = recipe) {
     runScript([EXPORT, runtime, store, recipePath, output]);
     return JSON.parse(readFileSync(output, 'utf8')) as
-      { recentWindowTokens: number; messages: Array<{ id: string; postStripTokens: number; rawTokens: number }> };
+      { messages: Array<{ id: string; postStripTokens: number; rawTokens: number }> };
   }
 
   const built = builtSourceFlags();
@@ -201,6 +202,10 @@ describe('export-kv-replay-metadata script', () => {
   }> = [
     { name: 'an unchanged store' },
     { name: 'a recent window raised a little, held at the last chunk', window: 1500, held: true },
+    {
+      name: 'a held window right after an emptied message', window: 1500, held: true,
+      change: (manager, _strategy, ids) => manager.editMessage(ids[41]!, [{ type: 'text', text: '' }]),
+    },
     { name: 'a recent window raised past the hold', window: 3000 },
     {
       name: 'a token calibration that fell, which holds the window too', held: true,
@@ -232,7 +237,7 @@ describe('export-kv-replay-metadata script', () => {
     },
   ];
   for (const [index, { name, window = 800, held = false, change }] of cases.entries()) {
-    it(`is replayed for ${name}`, async () => {
+    it(`${held ? 'refuses, then is replayed with the window it names, for' : 'is replayed for'} ${name}`, async () => {
       const configWith = (recentWindowTokens: number) => ({
         ...CONFIG, hierarchical: true, kvUnified: KV_UNIFIED, compressionModel: 'stub', targetChunkTokens: 1000,
         headWindowTokens: 100, recentWindowTokens, l1HoldbackChunks: 0,
@@ -249,12 +254,19 @@ describe('export-kv-replay-metadata script', () => {
       }, configWith(800));
 
       const changedRecipe = `${store}-recipe.json`;
-      writeFileSync(changedRecipe, JSON.stringify({ agent: { model: 'stub', strategy: configWith(window) } }));
-      const fixture = runCapture(store, changedRecipe);
       const metadata = `${store}-metadata.json`;
-      const { recentWindowTokens } = runExport(store, metadata, changedRecipe);
-      if (held) assert.ok(recentWindowTokens < window, `${recentWindowTokens} tokens of ${window} are in the window`);
-      else assert.equal(recentWindowTokens, window);
+      const useWindow = (tokens: number) =>
+        writeFileSync(changedRecipe, JSON.stringify({ agent: { model: 'stub', strategy: configWith(tokens) } }));
+      useWindow(window);
+      if (held) {
+        const refused = spawnScript([EXPORT, runtime, store, changedRecipe, metadata]);
+        const below = refused.stderr.match(/Error: the strategy holds .* sets recentWindowTokens below (\d+)/)?.[1];
+        assert.ok(below, refused.stderr);
+        assert.ok(!existsSync(metadata));
+        useWindow(Number(below) - 1);
+      }
+      const fixture = runCapture(store, changedRecipe);
+      runExport(store, metadata, changedRecipe);
 
       const output = `${store}-replay`;
       runScript([...built, REPLAY, '--fixture', fixture, '--metadata', metadata, '--output', output, '--count', '20']);
