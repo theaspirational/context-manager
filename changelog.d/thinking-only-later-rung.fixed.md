@@ -11,4 +11,5 @@
     was quarantined at once. The rungs after it (recall variants,
     source-only-final, split) are now tried where configured, which can mean
     more calls.
-  - Chunks already quarantined stay so until their records are cleared.
+  - No existing quarantine is cleared. Each one holds and lifts by the same
+    rules as before.
