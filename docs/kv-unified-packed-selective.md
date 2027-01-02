@@ -138,7 +138,8 @@ results carried forward, not historical provider/cache-TTL reconstruction.
 The replay counts the recent window in tokens at every prefix. Where the
 strategy holds the store's window at its last chunk, short of
 `recentWindowTokens`, `scripts/export-kv-replay-metadata.mjs` refuses the store
-and names the `recentWindowTokens` to capture and export it with instead.
+and names the size to set `recentWindowTokens` below, for both the capture and
+the export.
 
 ### 500-message replay
 

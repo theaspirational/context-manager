@@ -206,6 +206,7 @@ describe('export-kv-replay-metadata script', () => {
       name: 'a held window right after an emptied message', window: 1500, held: true,
       change: (manager, _strategy, ids) => manager.editMessage(ids[41]!, [{ type: 'text', text: '' }]),
     },
+    { name: 'a held window that one message more would fill exactly', window: 945, held: true },
     { name: 'a recent window raised past the hold', window: 3000 },
     {
       name: 'a token calibration that fell, which holds the window too', held: true,
@@ -236,23 +237,29 @@ describe('export-kv-replay-metadata script', () => {
       },
     },
   ];
+
+  const configWith = (recentWindowTokens: number) => ({
+    ...CONFIG, hierarchical: true, kvUnified: KV_UNIFIED, compressionModel: 'stub', targetChunkTokens: 1000,
+    headWindowTokens: 100, recentWindowTokens, l1HoldbackChunks: 0,
+  });
+  async function chunkedStore(name: string,
+    change?: (manager: ContextManager, strategy: any, ids: string[]) => unknown): Promise<string> {
+    const store = join(dir, name);
+    await onStore(store, async (manager, strategy) => {
+      const ids: string[] = [];
+      // Just after a chunk closed: it ends right before the recent window.
+      for (let i = 0; i < 50; i++) {
+        ids.push(await manager.addMessage(i % 2 ? 'Sill' : 'user', [{ type: 'text', text: `m${i} ${'word '.repeat(60)}` }]));
+      }
+      for (let i = 0; i < 15; i++) await manager.tick();
+      await change?.(manager, strategy, ids);
+    }, configWith(800));
+    return store;
+  }
+
   for (const [index, { name, window = 800, held = false, change }] of cases.entries()) {
     it(`${held ? 'refuses, then is replayed with the window it names, for' : 'is replayed for'} ${name}`, async () => {
-      const configWith = (recentWindowTokens: number) => ({
-        ...CONFIG, hierarchical: true, kvUnified: KV_UNIFIED, compressionModel: 'stub', targetChunkTokens: 1000,
-        headWindowTokens: 100, recentWindowTokens, l1HoldbackChunks: 0,
-      });
-      const store = join(dir, `changed-store-${index}`);
-      await onStore(store, async (manager, strategy) => {
-        const ids: string[] = [];
-        // Just after a chunk closed: it ends right before the recent window.
-        for (let i = 0; i < 50; i++) {
-          ids.push(await manager.addMessage(i % 2 ? 'Sill' : 'user', [{ type: 'text', text: `m${i} ${'word '.repeat(60)}` }]));
-        }
-        for (let i = 0; i < 15; i++) await manager.tick();
-        await change?.(manager, strategy, ids);
-      }, configWith(800));
-
+      const store = await chunkedStore(`changed-store-${index}`, change);
       const changedRecipe = `${store}-recipe.json`;
       const metadata = `${store}-metadata.json`;
       const useWindow = (tokens: number) =>
@@ -275,6 +282,20 @@ describe('export-kv-replay-metadata script', () => {
       const { inputs } = JSON.parse(readFileSync(fixture, 'utf8'));
       const last = JSON.parse(readFileSync(join(output, 'rows.jsonl'), 'utf8').trim().split('\n').at(-1)!);
       assert.equal(last.tailTokens, inputs.tailTokens);
+    });
+  }
+
+  for (const [name, bound] of [['raw', undefined], ['level', { level: 1 }], ['capped', { maxLevel: 1 }]] as const) {
+    it(`is refused when it is older than a ${name} pin`, async () => {
+      const store = await chunkedStore(`${name}-pin-store`);
+      const recipePath = `${store}-recipe.json`;
+      writeFileSync(recipePath, JSON.stringify({ agent: { model: 'stub', strategy: configWith(800) } }));
+      const metadata = `${store}-metadata.json`;
+      const { messages } = runExport(store, metadata, recipePath);
+      await onStore(store, (manager) => { manager.pinRange(messages[12]!.id, messages[14]!.id, bound); }, configWith(800));
+      const refused = spawnScript([...built, REPLAY, '--fixture', runCapture(store, recipePath), '--metadata', metadata,
+        '--output', `${store}-replay`, '--count', '20']);
+      assert.match(refused.stderr, /exported pins differ from fixture; export the metadata again/);
     });
   }
 });

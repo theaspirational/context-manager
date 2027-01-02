@@ -117,6 +117,11 @@ function markersFor(layout) {
 const finalInputs = inputsAt(full.length);
 if (finalInputs.headTokens !== fixture.inputs.headTokens || finalInputs.tailTokens !== fixture.inputs.tailTokens ||
   [...finalInputs.tailChunkIds].some((id) => !fixture.inputs.tailChunkIds.has(id))) throw new Error('reconstructed final raw windows differ');
+// The solves take their pins from the metadata, which can be older than a pin.
+const pinOf = ({ pinned, pinLevel, pinMaxLevel }) => `${!!pinned} ${pinLevel} ${pinMaxLevel}`;
+if (finalInputs.chunks.some((chunk, index) => pinOf(chunk) !== pinOf(full[index]))) {
+  throw new Error('exported pins differ from fixture; export the metadata again');
+}
 const finalForest = new CanonicalSummaryForest(finalInputs, fixture.forestOptions);
 const originalForest = new CanonicalSummaryForest(fixture.inputs, fixture.forestOptions);
 // The recorded layout, except where a pin set since the last compile rules a
