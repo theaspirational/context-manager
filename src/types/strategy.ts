@@ -1408,7 +1408,10 @@ export interface RenderStats {
    * neither head nor tail. Under adaptive resolution the picker routinely keeps
    * older messages raw at a resolution gradient; these are real context tokens
    * that the head/tail/summary buckets don't capture. (Empty for a pure
-   * hierarchical render with no pinned/uncompressed-middle messages.)
+   * hierarchical render with no pinned/uncompressed-middle messages.) The
+   * tokens, not the messages, also count each resume turn a compile sends: the
+   * Context Manager's short turn between a recall answer and the agent's own
+   * raw turn after it, wherever that raw turn is.
    */
   middleRaw: { messages: number; tokens: number };
   summaries: {
@@ -1500,10 +1503,11 @@ export interface RenderStats {
 
   /**
    * The plan against the request for this compile. `planned` is the picker's
-   * projection after folding; `actual` is `total.tokens`, the price of the
-   * finished entries. `delta` is what the plan doesn't foresee: calls and
-   * results the pairing repair leaves out or stubs, and a summary the message
-   * cap cuts. Absent when no picker ran (hierarchical path).
+   * projection after folding, with the resume turns added since (`middleRaw`);
+   * `actual` is `total.tokens`, the price of the finished entries. `delta` is
+   * what the plan doesn't foresee: calls and results the pairing repair leaves
+   * out or stubs, and a summary the message cap cuts. Absent when no picker ran
+   * (hierarchical path).
    */
   planVsActual?: {
     planned: number;

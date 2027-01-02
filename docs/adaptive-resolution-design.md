@@ -459,6 +459,8 @@ Walk chunks in source order. For each chunk:
 
 After this walk, join each body's consecutive entries and concatenate their bodies into a single API message. A body is one ingestion: in store order, an entry continues the body before it only when it carries the same `bodyGroupId` at a higher `shardIndex` (`src/body-runs.ts`), so two copies of one text are two bodies. Pinned chunks (`pins` slot) always render at L0 regardless of `currentResolution`.
 
+Last of all, where a raw turn of the agent's comes right after a recall answer, the Context Manager's resume turn (`[CM] The conversation resumes.`) goes between them, as in compression and merge requests (#375). Both are the agent's turns, so the formatter would otherwise join them into one assistant turn, and the memory would read as something the agent just said. The turn is optional: the solve, the budget checks, the cache markers, `floorTokens` and a prepared window's status don't count it, and it goes in, oldest place first, only while the finished context with it fits the input budget, where one is enforced and without the grace, and the request limit. Where it doesn't fit, or where a message the formatter leaves out, such as an empty one, stands between the two, the formatter still joins them.
+
 The positioned-recall-pair logic from PR #15 survives: pins are interleaved with non-pinned regions in chronological order. The grouping is now driven by `currentResolution` + `bodyGroupId` instead of `mergedInto`.
 
 ## 5. The picker, in detail

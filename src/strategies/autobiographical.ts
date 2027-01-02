@@ -612,15 +612,18 @@ export const COMBINED_RECALL_SEPARATOR_TEXT = '\n\n---\n\n';
 
 /**
  * The Context Manager's turn between a recall answer and the agent's own raw
- * turn right after it, in a compression or merge prompt (#116 review, R3-1).
+ * turn right after it, in a compression or merge prompt (#116 review, R3-1)
+ * and, where there's room for it, in a compile (#375).
  * A recall answer is the agent's turn, so the agent's next turn would join
  * it: `collapseConsecutiveMessages` merges consecutive messages of one
  * participant, and the formatter merges consecutive messages of one role at
  * the wire. The summarizer would then read that turn as the end of the memory
  * it had just recalled, and the answer would no longer be the exact body the
  * recall-curve variants look for. This turn ends the recall, so the raw turn
- * after it reads as the conversation going on. Only a request with that
- * adjacency carries it (`separateRecallAnswers`).
+ * after it reads as the conversation going on. In a compile, where the agent
+ * reads its own context, the joined turn would pass the memory off as something
+ * it had just said. Only a request with that adjacency carries it
+ * (`separateRecallAnswers`, and `addResumeTurns` in a compile).
  */
 export const RECALL_RESUME_TEXT = '[CM] The conversation resumes.';
 
@@ -12289,7 +12292,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     // projected after folding; `actual` is the finished entries' price. They
     // should agree — a gap is what the emission, the pairing repair or a cut
     // recall answer changed after the plan. Logged on every adaptive compile
-    // that returns, so the drift is observable.
+    // that returns, so the drift is observable. Both count the resume turns,
+    // which go in once the plan has settled (addResumeTurns).
     if (this._plannedTokens !== null) {
       const actual = r.total.tokens;
       const planned = this._plannedTokens;
@@ -18915,6 +18919,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     this.keepStubsUnderRequestLimit(merged, budget, 'picker-chunks');
     const selected = this.rsFinish(merged, (id) => (headMessageIds.has(id) ? 'head' : tailMessageIds.has(id) ? 'tail' : 'middleRaw'));
 
+    const resumeRoom = this.resumeTurnRoom(room);
+
     // Commit the carried frontier only after EVERY refusal-capable stage has
     // succeeded: plan budget, emission budget, tail reservation, structural
     // repair, full coverage, tool pairing, marker placement, and the stubs
@@ -18943,11 +18949,14 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       if (commits && this.kvUnifiedReceiptSupersedePending && this.config.foldingStrategy !== 'kv-unified') {
         this.supersedeKvUnifiedReceipt();
       }
+      this.addResumeTurns(merged, resumeRoom);
       const rs = this.rsEnd(selected);
       // Closed-loop calibration bookkeeping: the selection's count (in CURRENT
       // calibrated units), which reportRealInputTokens compares provider usage
       // against. Not the finished total: the multiplier prices the plan and
       // the request limit's check, and both count what the selection counts.
+      // So the sample leaves out the resume turns' few tokens, as it does the
+      // pairing repair's stubs.
       // rsEnd() returns null only for a pass that began no tally, and
       // selectAdaptive's rsBegin() at its top always begins one, so the guard
       // answers rsEnd()'s type.
@@ -22037,7 +22046,9 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     // counts only the images it sends, or, with imageStripHysteresisRatio,
     // applies the rule's verdicts (see applyImageStripping's asEstimated).
     this.applyImageStripping(entries, store, { returned: true });
-    this.rsEnd(this.rsFinish(entries, (id) => (headIds.has(id) ? 'head' : positionOf.get(id)! >= effectiveRecentStart ? 'tail' : 'middleRaw')));
+    const selected = this.rsFinish(entries, (id) => (headIds.has(id) ? 'head' : positionOf.get(id)! >= effectiveRecentStart ? 'tail' : 'middleRaw'));
+    this.addResumeTurns(entries, this.resumeTurnRoom(this.config.enforceBudget === false ? Number.POSITIVE_INFINITY : room));
+    this.rsEnd(selected);
     return entries;
   }
 
@@ -24475,6 +24486,50 @@ export class AutobiographicalStrategy implements ResettableStrategy {
   private postProcessToolEntries(entries: ContextEntry[]): void {
     this.trimOrphanedToolUse(entries);
     this.enforceToolPairing(entries);
+  }
+
+  /**
+   * Put the Context Manager's resume turn (RECALL_RESUME_TEXT) between each
+   * recall answer and the agent's own raw turn after it, as
+   * separateRecallAnswers does in a compression or merge request (#375). Only
+   * where the raw turn is the very next entry: nothing goes in where another
+   * stands between the two, even one the formatter drops and joins them across.
+   *
+   * The turns are optional. Call it last, once nothing can refuse the compile
+   * any more: no solve, budget check, cache marker or kv-unified reference
+   * knows of them. At most `room` tokens of them go in (resumeTurnRoom); where
+   * one doesn't fit, the formatter joins the two. The oldest places come first,
+   * so near the limit the turn that comes and goes is the newest, and the least
+   * of the request changes with it: the provider's cached prefix ends there,
+   * and under `thinkingBinding` the replies after it lose their thinking.
+   * kv-unified's render record and its rebuild both leave the turns out, so
+   * when one comes or goes, the solver credits the markers past it for that
+   * compile though the provider can't serve them. The stats count the turns in
+   * middleRaw's tokens, and the plan they report with them.
+   */
+  private addResumeTurns(entries: ContextEntry[], room: number): void {
+    const content: ContentBlock[] = [{ type: 'text', text: RECALL_RESUME_TEXT }];
+    const tokens = this.estimateTokens(content);
+    let added = 0;
+    for (let i = 1; i < entries.length && added + tokens <= room; i++) {
+      const answer = entries[i - 1]!;
+      const entry = entries[i]!;
+      if (!answer.summaries || entry.summaries || entry.participant !== answer.participant) continue;
+      entries.splice(i++, 0, { index: 0, participant: 'Context Manager', content: [...content], sourceRelation: 'derived' });
+      added += tokens;
+    }
+    if (added === 0) return;
+    entries.forEach((entry, i) => { entry.index = i; });
+    this.rsRaw('middleRaw', added, 0);
+    if (this._plannedTokens !== null) this._plannedTokens += added;
+  }
+
+  /** The tokens the finished entries leave for resume turns: under `budget`,
+   *  the input budget without the grace that's there for estimator drift, and
+   *  under what a request limit leaves the window. Call it right after
+   *  rsFinish, while the tally and the limit are this select's. */
+  private resumeTurnRoom(budget: number): number {
+    return this._rs ? Math.min(budget, this.selectPricing?.allowance ?? Number.POSITIVE_INFINITY) - this.rsTokens(this._rs) : 0;
   }
 
   private keepStubsUnderRequestLimit(
