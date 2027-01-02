@@ -24,6 +24,11 @@ class Exposed extends AutobiographicalStrategy {
   estimates(store: unknown): number[] { return this.postStripEstimates(store as never); }
   setWindow(tokens: number): void { this.config.recentWindowTokens = tokens; }
   covered(): string[] { return this.summaries.flatMap((s) => (s.level === 1 ? s.sourceIds : [])); }
+  /** The messages a summary stands for. */
+  under(id: string): string[] {
+    const { level, sourceIds } = this.summaries.find((s) => s.id === id)!;
+    return level === 1 ? sourceIds : sourceIds.flatMap((source) => this.under(source));
+  }
   queued(): number { return this.compressionQueue.length; }
   rebuild(store: unknown): void { this.rebuildChunks(store as never); }
   /** What a later compile or tick reads: the summaries, the chunks, the queues and the saved levels. */
@@ -132,10 +137,28 @@ for (const [mode, config] of SENDING) {
   });
 }
 
+/** Every message from the calls the window's first result answers on is sent whole, and is in no summary sent. */
+function assertWindowRaw({ strategy, store }: Opened, { provenance }: Awaited<ReturnType<typeof compile>>): void {
+  const messages = (store as { getAll(): { id: string; content: ContentBlock[] }[] }).getAll();
+  const has = (at: number, type: string): boolean => messages[at].content.some((b) => b.type === type);
+  let start = strategy.recentStart(store);
+  assert.ok(has(start, 'tool_result'), 'premise: the window starts on a result');
+  while (!has(start, 'tool_use')) start--;
+  // A newest call still without results is left out of every compile.
+  const end = has(messages.length - 1, 'tool_use') ? -1 : undefined;
+  const sources = provenance!.messages;
+  const raw = new Set(sources.flatMap((s) => (s.kind === 'raw' ? s.bodies.filter((b) => b.complete).map((b) => b.messageId) : [])));
+  const folded = new Set(sources.flatMap((s) => (s.kind === 'summary' ? s.summaries.flatMap(({ id }) => strategy.under(id)) : [])));
+  const window = messages.slice(start, end).map((m) => m.id);
+  assert.deepEqual(window.filter((id) => !raw.has(id)), [], 'sent whole');
+  assert.deepEqual(window.filter((id) => folded.has(id)), [], 'in no summary sent');
+}
+
 /** Words of text, or a round: the words beside the calls, then each result's; a list of results is stored in one message. */
 type Step = number | [words: number, ...results: number[]] | [words: number, results: number[]] | 'reset' | 'pin' | 'hold' | 'release' | 'reopen';
+/** After the first reset, one compile has room only with a summary over part of its moved window, so it stays refused. */
 const HISTORY: Step[] = [
-  [8, 25, 33], [2, 12, 29, 49, 43, 45], 'reset', [11, 30, 47, 31], [1, 42, 27, 11], 'reopen', [12, 21, 43], 'pin', 42, 48, 'pin', 42,
+  [8, 25, 33], [2, 12, 29, 49, 43, 45], 'reset', [3, 20, 22, 24, 21, 23, 20], [11, 30, 47, 31], [1, 42, 27, 11], 'reopen', [12, 21, 43], 'pin', 42, 48, 'pin', 42,
   'reset', [11, [12, 18, 15, 24, 23]], [1, [20, 30, 30, 16, 36]], 31, 49, 26, [4, 60, 35, 50], 'hold', [6, 30, 44, 28], 20, 'release', 'reopen', 60, 35,
 ];
 
@@ -154,15 +177,18 @@ for (const [mode, config] of FOLDING_MODES) {
         await act(manager);
         const preview = config.adaptiveResolution ? manager.previewContext({ maxTokens: 1_000, reserveForResponse: 0 }) : undefined;
         previews.push(preview);
-        outcomes.push(await compile(manager, 1_000).then(({ messages }) => messages, () => 'refused' as const));
-        if (preview) assert.equal(preview.fits, outcomes.at(-1) !== 'refused', 'the preview says whether the compile is sent');
+        outcomes.push(await compile(manager, 1_000).catch(() => undefined));
+        if (preview) assert.equal(preview.fits, outcomes.at(-1) !== undefined, 'the preview says whether the compile is sent');
         const stats = manager.getRenderStats();
         assert.equal(stats?.planVsActual?.dryRun, undefined);
       }
       const [before, now] = outcomes;
-      if (before !== 'refused') assert.deepEqual(now, before);
-      else if (now !== 'refused') rescued++;
-      if (now === before || before !== 'refused') assert.deepEqual(previews[1], previews[0]);
+      if (before) assert.deepEqual(now?.messages, before.messages);
+      else if (now) {
+        rescued++;
+        assertWindowRaw(both[1], now);
+      }
+      if (before || !now) assert.deepEqual(previews[1], previews[0]);
       for (let ticks = 0; ticks < 2; ticks++) {
         assert.deepEqual(both[1].strategy.kept(), both[0].strategy.kept());
         for (const { manager } of both) await manager.tick();
