@@ -18,7 +18,7 @@
  * (attachmentsIgnoreSize, toolResultMaxLastN, a viewFilter, and
  * foldingStrategy where a pin has a level or cap, for example). For its exact
  * settings, open a copy with its own strategy and ContextManager.open
- * options, `auditOnly: true` and `topologyPolicy: 'report'`, and read
+ * options, `readOnlyAudit: true` and `topologyPolicy: 'report'`, and read
  * getTopologyViolations(). The answer is for the store as it stands: a start
  * after more messages can chunk ones the recent window still holds now. Once a host presents rows, a start first lets
  * go of what covers rows that left the window and, under topologyPolicy
@@ -43,18 +43,23 @@
  * check does; --carry-preview=drain reads it as drain-autobiographical does,
  * and says so when chunks still wait for compression: a drain lands those
  * first, so the steps are provisional until they have (`chunksWaiting`).
- * It writes nothing more than the audit-only open already does.
+ * It writes nothing to the store.
  *
  * Exit code 0 = no topology violation, 2 = violations found, 1 = could not
  * open. Stranded summaries, and a stranded check that couldn't run, are
  * reported, not counted in the exit code.
- * Opens the store audit-only: no new frontier chunk is kept or recorded (the
- * audit cuts them for itself and drops them), no merge enqueue, and no
- * dropping of queued merges the grouping grammar refuses. The open still
- * writes. Opening a chronicle store takes its lock and may rewrite its state
- * index, and loading persists the strategy's repair of what readers can't
- * use (see `auditOnly`). So run it on a stopped resident's store, and on a
- * copy to keep the store as it was.
+ * Opens the store with `readOnlyAudit`: no new frontier chunk is kept or
+ * recorded (the audit cuts them for itself and drops them), no merge enqueue,
+ * and no dropping of queued merges the grouping grammar refuses. The load's
+ * repair of what readers can't use is made in memory only, and the audit
+ * reads the store as repaired. Stderr names each repair. Summaries holding
+ * text that the repair drops, which the resident's next start would drop, are
+ * also listed (`loadRepair` under --json, null when there are none). They
+ * don't change the exit code.
+ * Opening a chronicle store still takes its lock and may rewrite its index
+ * files, and the manager registers its own slots where the store has none
+ * (see `readOnlyAudit`). So run it on a stopped resident's store, and on a
+ * copy to keep the files as they were.
  */
 
 import { ContextManager, AutobiographicalStrategy } from '../src/index.js';
@@ -91,7 +96,7 @@ async function main(): Promise<void> {
     hierarchical: true,
     autoTickOnNewMessage: false,
     topologyPolicy: 'report',
-    auditOnly: true,
+    readOnlyAudit: true,
     ...chunking,
     mergeThreshold: runs.mergeThreshold,
     mergeMaxSourceSpanMessages: runs.mergeMaxSourceSpanMessages,
@@ -107,6 +112,7 @@ async function main(): Promise<void> {
     const violations = strategy.getTopologyViolations();
     const debt = strategy.getCompressionDebt();
     const stranded = strategy.getStrandedSummaries();
+    const loadRepair = strategy.getLatestLoadRepairReport();
     const preview = previewAs === undefined ? undefined : strategy.previewCarries({ asDrain: previewAs === '--carry-preview=drain' });
     const internals = strategy as unknown as { summaries: Array<{ level: number }>; chunks: Array<{ summaryId?: string }> };
     const levels: Record<string, number> = {};
@@ -119,12 +125,19 @@ async function main(): Promise<void> {
         `check the namespace (--namespace agents/<Name>) and that the copy carries the strategy state.`);
     }
     if (json) {
-      console.log(JSON.stringify({ store: storePath, namespace, messages: manager.getMessageCount(), summaries: internals.summaries.length, levels, chunks: internals.chunks.length, linkedChunks: linked, runs, chunking, violations, debt, stranded, ...(preview ? { carryPreview: preview } : {}) }, null, 2));
+      console.log(JSON.stringify({ store: storePath, namespace, messages: manager.getMessageCount(), summaries: internals.summaries.length, levels, chunks: internals.chunks.length, linkedChunks: linked, runs, chunking, loadRepair, violations, debt, stranded, ...(preview ? { carryPreview: preview } : {}) }, null, 2));
     } else {
       console.log(`${storePath}${namespace ? ` (${namespace})` : ''}: ${manager.getMessageCount()} messages, ${seen}, ` +
         `${violations.length} topology violation(s), compression debt ${debt.state}`);
       // What the report couldn't read, what that means and what to do, a line each.
       if (debt.error !== undefined) for (const line of debt.error.split('\n')) console.log(`  ${line}`);
+      if (loadRepair) {
+        console.log(`  load repair, not written: the next ordinary start drops ${loadRepair.dropped.length} summar${loadRepair.dropped.length === 1 ? 'y' : 'ies'} ` +
+          `holding text (${loadRepair.droppedTokens} tokens)`);
+        for (const d of loadRepair.dropped) {
+          console.log(`    L${d.level ?? '?'} ${d.id}: ${d.reason}, ${d.sourceRange ? `${d.sourceRange.first}..${d.sourceRange.last}` : 'no readable range'}`);
+        }
+      }
       console.log(`  ${chunkingLine(chunking)}`);
       console.log(`  ${runsLine(runs)}`);
       if (stranded.summaries === null) {

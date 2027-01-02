@@ -1705,6 +1705,12 @@ export interface LoadRepairReport {
   droppedTokens: number;
   /** Empty summaries the same repair dropped, which held no text. */
   emptyDropped: number;
+  /**
+   * Set where the load was a `readOnlyAudit` one: the repair was made in
+   * memory only, so the store still holds `stateId` as it was. The store's
+   * next ordinary open makes it.
+   */
+  readOnly?: true;
 }
 
 /** One held span; retained records can outlive raw debt after cleanup failures. */
@@ -2549,7 +2555,7 @@ export interface AutobiographicalConfig {
    * refused, at its first open after a host presents; to keep it for a
    * repair, open a copy with `topologyPolicy: 'report'` and `auditOnly:
    * true` (a `'report'` open alone still lets go of what covers a row out
-   * of the window). In legacy mode, and in an
+   * of the window), or the store itself with `readOnlyAudit: true`. In legacy mode, and in an
    * audit-only open, nothing is demoted.
    * `'report'` logs the violations at error level and reports them through
    * `getCompressionDebt().topologyViolations` (state `critical`), and
@@ -2592,9 +2598,43 @@ export interface AutobiographicalConfig {
    * record with a string key and a `sourceIds` list whose ids are all
    * non-empty strings (an empty list is kept), and replaces a stored merge
    * quarantine that isn't a list with an empty one. It drops a stored pin's
-   * `level` or `maxLevel` that isn't a non-negative integer.
+   * `level` or `maxLevel` that isn't a non-negative integer. To audit a store
+   * without writing those repairs, use `readOnlyAudit`.
    */
   auditOnly?: boolean;
+  /**
+   * An `auditOnly` open whose strategy writes nothing to the store. Default
+   * false. Setting it sets `auditOnly`.
+   *
+   * The load makes the repairs `auditOnly` lists, and for a store from before
+   * chunk records the records it makes from the L1s, in memory only. Each
+   * repair's log line says that it wasn't written, and the store's next
+   * ordinary open makes it. Where the repair drops summaries that hold text,
+   * the load-repair report (`setLoadRepairHandler`,
+   * `getLatestLoadRepairReport`) lists them with `readOnly: true`. As for any
+   * load, empty summaries dropped alone make no report, only the log line.
+   * The load also registers none of the strategy's state slots, and neither
+   * sends nor marks as sent a compression-quarantine alert that is still
+   * pending. What `auditOnly` leaves out (what a start lets go of or demotes
+   * in a presented window, and queued merges it refuses) isn't in the report
+   * either; the topology audit lists the crossed summaries.
+   *
+   * After the load, reads (the topology and debt reports, summaries, a
+   * compile with `dryRun: true`) answer from the repaired memory. A compile
+   * without `dryRun` and any call that would change the strategy's state
+   * throw, and `tick` does nothing. The strategy doesn't let go of a row that
+   * leaves the window meanwhile.
+   *
+   * It covers what the strategy writes, not the whole open. Opening a
+   * Chronicle store takes its lock and may rewrite its index files, and
+   * `ContextManager.open` registers its own slots (messages, context log,
+   * thinking binding) where the store has none, sets the message slot's
+   * snapshot cadence, and can save measurements of a long message list beside
+   * it. So run it on a stopped resident's store, and on a copy where the
+   * files must stay byte for byte the same. Messages that the host adds,
+   * edits or removes are written as usual.
+   */
+  readOnlyAudit?: boolean;
   /** Legacy first-choice target-only merge request. Default false. */
   compressionMergeSourceOnly?: boolean;
   /** Use target-only merge request only on the final persisted merge attempt, also where no attempt was refused (`mergeAttemptLimit` has it so after a refusal). Default false. */

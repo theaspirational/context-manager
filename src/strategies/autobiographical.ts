@@ -1393,14 +1393,13 @@ export interface TopologyViolation {
  * presented mode an open that isn't audit-only first demotes each summary
  * the audit names (demoteSplitSummaries), and throws for what the audit
  * still names after that. The open writes before it throws: every open
- * writes the load-time repairs of what readers can't use (see
- * `auditOnly`), and one that isn't audit-only also writes the chunk
- * records it cuts at the frontier, the merge queue it sanitizes and, in
- * presented mode, what it demotes and lets go of. Repair the store before
- * running a resident on it. An open with `topologyPolicy: 'report'` and
- * `auditOnly: true` records the violations and changes none of them, so it
- * can inspect the store, but it still writes the load-time repairs: to
- * inspect the store as it is, open a copy of it.
+ * but a `readOnlyAudit` one writes the load-time repairs of what readers
+ * can't use (see `auditOnly`), and one that isn't audit-only also writes
+ * the chunk records it cuts at the frontier, the merge queue it sanitizes
+ * and, in presented mode, what it demotes and lets go of. Repair the store
+ * before running a resident on it. An open with `topologyPolicy: 'report'`
+ * and `readOnlyAudit: true` records the violations, and the strategy then
+ * writes nothing.
  */
 export class StoreTopologyError extends Error {
   constructor(readonly violations: TopologyViolation[]) {
@@ -1411,11 +1410,10 @@ export class StoreTopologyError extends Error {
           `L${v.level} ${v.id} (${v.leafCount} leaves ${v.span.first}..${v.span.last}, ${v.holes} hole(s)` +
           `${v.holeOwners.length ? ` owned by ${v.holeOwners.join('/')}` : ''})`).join('; ') +
         (violations.length > 8 ? `; +${violations.length - 8} more` : '') +
-        `; this open has already written its load-time repairs (and, unless it is audit-only, once a host presents, what it demoted and let go of)` +
-        `. Repair the store, or open it with topologyPolicy: 'report' and auditOnly: true to inspect it` +
-        ` (that open still writes the load-time repairs of what readers can't use, and a 'report' open without auditOnly` +
-        ` also lets go of what covers a row out of the window, though only 'reject' demotes: to inspect the store as it is,` +
-        ` open a copy of it).`,
+        `; unless it is a readOnlyAudit one, this open has already written its load-time repairs (and, unless it is audit-only, once a host presents, what it demoted and let go of)` +
+        `. Repair the store, or open it with topologyPolicy: 'report' and readOnlyAudit: true to inspect it without writing those repairs` +
+        ` (an auditOnly open still writes the load-time repairs of what readers can't use, and a 'report' open without either` +
+        ` also lets go of what covers a row out of the window, though only 'reject' demotes).`,
     );
     this.name = 'StoreTopologyError';
   }
@@ -2886,6 +2884,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     // did not ask for it (KnowledgeStrategy's `hierarchical`).
     const enforcedLayer = this.enforcedConfigLayer();
     if (enforcedLayer) suppliedLayers.push(enforcedLayer);
+    // A read-only audit is an audit-only open that writes nothing.
+    if (suppliedLayers.some((layer) => layer.values.readOnlyAudit)) suppliedLayers.push({ source: 'readOnlyAudit', values: { auditOnly: true } });
     // SPREAD FIDELITY, deliberately. This resolve reproduces the constructor's
     // historical `{ ...DEFAULT_AUTOBIOGRAPHICAL_CONFIG, ...config }` key for
     // key — a caller key explicitly set to `undefined` or `null` erases the
@@ -2997,6 +2997,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    */
   async clearCompressionRefusalQuarantine(key?: string): Promise<void> {
     const source = this.requireLoadedBranch('clearCompressionRefusalQuarantine');
+    this.refuseReadOnlyWrite('clearCompressionRefusalQuarantine');
     await this.clearObservedCompressionQuarantine(key, undefined, source);
   }
 
@@ -3138,6 +3139,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
 
   /** One explicit generation, compared and cleared under the native branch/state lock. */
   async releaseCompressionRefusalQuarantine(selection: CompressionQuarantineReleaseSelection): Promise<CompressionQuarantineReleaseResult> {
+    this.refuseReadOnlyWrite('releaseCompressionRefusalQuarantine');
     if (!selection || !isCanonicalQuarantineKey(selection.key) || !isUsableGenerationId(selection.expectedGeneration) ||
         !selection.expectedBinding || typeof selection.expectedBinding.namespace !== 'string' ||
         typeof selection.expectedBinding.branch !== 'string' || !isUsableGenerationId(selection.expectedBinding.loadId)) {
@@ -3472,6 +3474,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
 
   discardRenderingFrontier(): void {
     this.requireLoadedBranch('discardRenderingFrontier');
+    this.refuseReadOnlyWrite('discardRenderingFrontier');
     this._prevCacheKeys = undefined;
     this.preparedWindowTokens = undefined;
     this.lastFrontierTokens = undefined;
@@ -3541,6 +3544,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    */
   lockChunk(id: MessageId): void {
     this.requireLoadedBranch('lockChunk');
+    this.refuseReadOnlyWrite('lockChunk');
     if (this.locked.has(id)) return;
     this.locked.add(id);
     this.persistLocks();
@@ -3552,6 +3556,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    */
   unlockChunk(id: MessageId): void {
     this.requireLoadedBranch('unlockChunk');
+    this.refuseReadOnlyWrite('unlockChunk');
     if (!this.locked.has(id)) return;
     this.locked.delete(id);
     this.persistLocks();
@@ -3925,18 +3930,20 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     // repair script, see keeper-selection.ts.
     const { keepers, skippedStale, skippedGhost } = selectKeeperL1s(l1s, msgIndex);
     for (const s of keepers) {
-      this.appendChunkRecord({
+      const record: ChunkRecord = {
         id: `c-${this.chunkIdCounter++}`,
         sourceIds: [...s.sourceIds],
         compressed: true,
         summaryId: s.id,
         ...(s.phaseType ? { phaseType: s.phaseType } : {}),
-      });
+      };
+      if (this.config.readOnlyAudit) this.chunkRecords.push(record);
+      else this.appendChunkRecord(record);
     }
     this.diag.warn(
       `[autobiographical] chunk-persistence migration: ${l1s.length} L1s → ` +
       `${this.chunkRecords.length} records (${skippedStale} stale generations, ` +
-      `${skippedGhost} fully-orphaned L1s skipped)`,
+      `${skippedGhost} fully-orphaned L1s skipped)${this.unwrittenNote()}`,
     );
   }
 
@@ -3991,7 +3998,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    * stay registered, and the next start registers the rest.
    */
   protected registerStates(): void {
-    if (!this.store) return;
+    // Chronicle reads a slot that isn't registered as null.
+    if (!this.store || this.config.readOnlyAudit) return;
     const store = this.store;
     const registerState = (registration: Parameters<JsStore['registerState']>[0]): void => {
       registerStateIfAbsent(store, registration);
@@ -4137,8 +4145,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     const storedCounter = typeof counter === 'number' ? counter : 0;
     this.summaryIdCounter = Math.max(storedCounter, pastIds);
     if (this.summaryIdCounter > storedCounter) {
-      this.store.setStateJson(this.counterStateId, this.summaryIdCounter);
-      this.diag.warn(`[autobiographical] raised the summary-id counter from ${storedCounter} to ${this.summaryIdCounter}, past the summary ids the store holds`);
+      this.writeLoadRepair(this.counterStateId, this.summaryIdCounter);
+      this.diag.warn(`[autobiographical] raised the summary-id counter from ${storedCounter} to ${this.summaryIdCounter}, past the summary ids the store holds${this.unwrittenNote()}`);
     }
     this.summaries = settled.summaries;
     if (settlingRepaired(settled)) {
@@ -4148,8 +4156,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       const report = settled.textDrops.size > 0
         ? this.loadRepairReport(this.store, settled.storedIds, settled.textDrops, settled.emptyIds.length)
         : undefined;
-      this.store.setStateJson(this.summariesStateId, this.summaries);
-      this.diag.warn(`[autobiographical] ${settleRepairLine(settled)}`);
+      this.writeLoadRepair(this.summariesStateId, this.summaries);
+      this.diag.warn(`[autobiographical] ${settleRepairLine(settled)}${this.unwrittenNote()}`);
       if (report) this.deliverLoadRepair(report);
     }
 
@@ -4160,8 +4168,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       const { records, released } = releaseUnsummarizedRecords(this.chunkRecords, this.summaries);
       this.chunkRecords = records;
       if (released > 0) {
-        this.store.setStateJson(this.chunksStateId, this.chunkRecords);
-        this.diag.warn(`[autobiographical] ${releasedRecordsLine(released)}`);
+        this.writeLoadRepair(this.chunksStateId, this.chunkRecords);
+        this.diag.warn(`[autobiographical] ${releasedRecordsLine(released)}${this.unwrittenNote()}`);
       }
     }
     // Memory now holds the summaries and chunk records as the store does,
@@ -4186,18 +4194,18 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     const unlistedMergeQuarantine = mergeQuarantine != null && !Array.isArray(mergeQuarantine);
     if (unlistedMergeQuarantine || leftOutMergeRecords > 0) {
       // Written first, as the repairs beside it are, so the line says what was done.
-      this.persistMergeQuarantine();
+      if (!this.config.readOnlyAudit) this.persistMergeQuarantine();
       const at = `[merge-quarantine] on branch '${this.store.currentBranch().name}', ${this.mergeQuarantineStateId}`;
       const one = leftOutMergeRecords === 1;
       this.diag.warn(
-        unlistedMergeQuarantine
+        (unlistedMergeQuarantine
           ? `${at} holds no list, so the load reads no record from it and writes an empty list in its place: whatever it held ` +
               'is lost'
           : `${at} holds ${leftOutMergeRecords} entr${one ? 'y' : 'ies'} the load can't read as ${one ? 'a record' : 'records'} ` +
               `(${one ? 'it needs' : 'each needs'} a string key, and sourceIds a list whose ids are all non-empty strings), ` +
               `so the load leaves ${one ? 'it' : 'them'} out and writes the quarantine back without ${one ? 'it' : 'them'}: any group ` +
               `${one ? 'it' : 'they'} held is no longer held out of merges or counted by the merge-quarantine alarm or ` +
-              'getCompressionDebt()',
+              'getCompressionDebt()') + this.unwrittenNote(),
       );
     }
     // A queued merge is kept only while it is an entry whose sources are kept
@@ -4206,8 +4214,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     const entries = Array.isArray(storedQueue) ? storedQueue : [];
     this.mergeQueue = this.readableMergeQueue(entries, keptIds);
     if (entries.length !== this.mergeQueue.length) {
-      this.store.setStateJson(this.mergeQueueStateId, this.mergeQueue);
-      this.diag.warn(`[autobiographical] removed ${entries.length - this.mergeQueue.length} merge queue item(s) with missing or unreadable sources`);
+      this.writeLoadRepair(this.mergeQueueStateId, this.mergeQueue);
+      this.diag.warn(`[autobiographical] removed ${entries.length - this.mergeQueue.length} merge queue item(s) with missing or unreadable sources${this.unwrittenNote()}`);
     }
 
     this.compressionRefusalQuarantine = this.readCompressionQuarantineProjection();
@@ -4232,8 +4240,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         return { ...rest, ...kept };
       });
       if (repairs.length > 0) {
-        this.store.setStateJson(this.pinsStateId, { pins: this.pins, counter: this.pinIdCounter });
-        this.diag.warn(`[autobiographical] dropped stored pin levels that aren't non-negative integers: ${repairs.join('; ')}`);
+        this.writeLoadRepair(this.pinsStateId, { pins: this.pins, counter: this.pinIdCounter });
+        this.diag.warn(`[autobiographical] dropped stored pin levels that aren't non-negative integers: ${repairs.join('; ')}${this.unwrittenNote()}`);
       }
     } else {
       this.pins = [];
@@ -4295,6 +4303,33 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         this.store.getStateJson(this.kvUnifiedReceiptStateId) != null;
       this.kvUnifiedReceipts = new KvUnifiedReceiptChain();
     }
+  }
+
+  /** One of loadPersistedState's repairs, which memory holds already. A read-only audit leaves it there. */
+  private writeLoadRepair(stateId: string, value: unknown): void {
+    if (!this.config.readOnlyAudit) this.store?.setStateJson(stateId, value);
+  }
+
+  /** What a line about one of the load's repairs ends with in a read-only audit, whose repairs are in memory only. */
+  private unwrittenNote(): string {
+    return this.config.readOnlyAudit
+      ? " (readOnlyAudit: in memory only, nothing was written: the store's next ordinary open does this, writes included)"
+      : '';
+  }
+
+  /**
+   * A read-only audit writes nothing after its load either. Its memory can
+   * hold repairs the store doesn't, and the merge queue, among others, is
+   * written whole, so a later write would put part of them in the store.
+   * A public call asks this before it changes memory, so that the reads
+   * after a refused one still answer from what the load made.
+   */
+  private refuseReadOnlyWrite(entrypoint: string): void {
+    if (!this.config.readOnlyAudit) return;
+    throw new Error(
+      `AutobiographicalStrategy.${entrypoint} refused: readOnlyAudit opens the store to inspect it and writes nothing; ` +
+        'open it without that option to change it',
+    );
   }
 
   /** Persist the current pins + counter as a single snapshot. */
@@ -4371,6 +4406,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    */
   pinRange(firstMessageId: string, lastMessageId: string, opts?: PinLevelOptions): string {
     this.requireLoadedBranch('pinRange');
+    this.refuseReadOnlyWrite('pinRange');
     const id = `pin-${this.pinIdCounter++}`;
     this.pins.push({
       id,
@@ -4399,6 +4435,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    */
   markDocument(messageId: string, opts?: PinLevelOptions): string {
     this.requireLoadedBranch('markDocument');
+    this.refuseReadOnlyWrite('markDocument');
     const id = `pin-${this.pinIdCounter++}`;
     this.pins.push({
       id,
@@ -4434,6 +4471,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
   /** Remove a pin or document mark by id. Returns true if removed. */
   unpin(pinId: string): boolean {
     this.requireLoadedBranch('unpin');
+    this.refuseReadOnlyWrite('unpin');
     const before = this.pins.length;
     this.pins = this.pins.filter(p => p.id !== pinId);
     if (this.pins.length < before) {
@@ -5899,6 +5937,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
           'its warnings say why',
       );
     }
+    this.refuseReadOnlyWrite(entrypoint);
     if (
       this.isBranchIdentityCurrent(this.loadedBranchIdentity) ||
       this.isBranchIdentityCurrent(this.initializingBranchIdentity)
@@ -6267,6 +6306,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         dropped,
         droppedTokens: dropped.reduce((sum, d) => sum + (d.tokens ?? 0), 0),
         emptyDropped,
+        ...(this.config.readOnlyAudit ? { readOnly: true as const } : {}),
       };
     } catch (error) {
       this.diag.warn('[autobiographical] a load\'s repair drops summaries holding text, and its report couldn\'t be read:', error);
@@ -6575,7 +6615,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
   private async deliverPendingCompressionQuarantineAlerts(
     source: CompressionOperationBranch,
   ): Promise<void> {
-    if (!this.store) return;
+    // A read-only audit can't record an alert as sent, so it sends none.
+    if (!this.store || this.config.readOnlyAudit) return;
     await withCompressionStateLock(
       this.store,
       source.name,
@@ -7963,7 +8004,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
   private readMergeLineage(view?: MergeOfferView): MergeOfferView['lineage'] {
     if (!this.store) return undefined;
     if (view?.lineage !== undefined) return view.lineage;
-    const stored = this.storedSummaries();
+    // A read-only audit answers as if its load had written its repair.
+    const stored = this.config.readOnlyAudit ? this.summaries : this.storedSummaries();
     const byId = Array.isArray(stored) ? new Map<string, SummaryEntry | undefined>() : null;
     if (byId) for (const entry of stored as SummaryEntry[]) {
       // Do not authorize against one arbitrarily chosen copy.
@@ -9145,6 +9187,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    */
   clearMergeQuarantine(key?: string): void {
     this.requireLoadedBranch('clearMergeQuarantine');
+    this.refuseReadOnlyWrite('clearMergeQuarantine');
     this.refreshMergeQuarantine();
     const cleared = key !== undefined
       ? [this.mergeQuarantine.get(key)].filter((r): r is MergeQuarantineRecord => r !== undefined)
@@ -9770,6 +9813,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    * write throws, the next compare reads the state (heldAsStoredAt).
    */
   private writeHeldState(stateId: string, write: () => void): void {
+    this.refuseReadOnlyWrite('writeHeldState');
     const held = this.stillHeldAsStored(stateId);
     this.heldAsStoredAt.delete(stateId);
     write();
@@ -10280,6 +10324,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
 
   async tick(ctx: StrategyContext): Promise<void> {
     const sourceBranch = this.requireLoadedBranch('tick');
+    if (this.config.readOnlyAudit) return; // no compression, merge, sweep or alarm
     phaseChannel.report('compress-tick'); // liveness-watchdog phase
     // Quarantine is deferred debt, never a resting state: every quarantined
     // chunk keeps its span raw, the fold floor creeps, and the picker
@@ -10926,6 +10971,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     // written, an earlier select's must not pose as this one's.
     this._lastSelectStats = null;
     this.requireLoadedBranch('select');
+    if (opts?.dryRun !== true) this.refuseReadOnlyWrite('select (a compile without dryRun: true)');
     const pricing = this.selectPricingOf(opts);
     this._selectStartedAt = performance.now();
     this._selectMessages = store.length();
@@ -17217,6 +17263,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     ctx: StrategyContext,
     options: { apply?: boolean } = {},
   ): Promise<{ item: MemoryWorkItem; applied: boolean; tokens: number; summaryId?: string }> {
+    if (options.apply) this.refuseReadOnlyWrite('importExternalMemory');
     const work = this.externalWorkFor(item.chunkRecordId !== undefined ? { chunkRecordId: item.chunkRecordId } : { level: item.level }, ctx);
     const now = work.item;
     if (
@@ -17268,6 +17315,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    */
   editSummaryText(id: string, body: string, by: Omit<ExternalMemoryProvenance, 'at'>, options: { apply?: boolean } = {}): SummaryTextEdit {
     this.requireLoadedBranch('editSummaryText');
+    if (options.apply) this.refuseReadOnlyWrite('editSummaryText');
     const entry = this.summaries.find((s) => s.id === id);
     if (!entry) throw new Error(`no summary ${id}`);
     if (body.trim().length === 0) throw new Error('the memory text is empty');
