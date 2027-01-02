@@ -294,7 +294,7 @@ try {
   if (left.appendedRecords > 0) {
     console.error(`  the open appended ${left.appendedRecords} chunk record(s)`);
   }
-  console.error(`  ${startCheckLine(chunking, atStart.hidden)}`);
+  console.error(`  ${startCheckLine(chunking, atStart)}`);
   if (atStart.violations.length > 0) {
     console.error(`VERIFICATION FAILED: the repair is written, and nothing chunk records and L1s own is crossed, but the resident's next start would chunk messages no record owns yet, inside ${atStart.violations.length} summar${atStart.violations.length === 1 ? 'y' : 'ies'}:`);
     for (const v of atStart.violations) console.error(`  ${violationLine(v)}`);
@@ -303,7 +303,7 @@ try {
       'If a viewFilter of the host\'s own hides those messages from the agent, they are no damage.');
     process.exit(2);
   }
-  console.error('VERIFIED: the store opens under topologyPolicy reject, and the open changed nothing the repair wrote.');
+  console.error('VERIFIED: the store opens audit-only under topologyPolicy reject, and the open changed nothing the repair wrote. Of the resident\'s next start, only what the line above says was checked.');
 } catch (error) {
   console.error(`VERIFICATION FAILED: ${(error as Error).message}`);
   process.exit(2);

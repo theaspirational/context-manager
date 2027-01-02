@@ -238,6 +238,25 @@ describe('the topology scripts on messages agent-framework hides from the agent'
     assert.equal(audit(legacy).status, 2);
   });
 
+  it('the scripts say that the next start wasn\'t checked where it would halt compression', async () => {
+    // From before chunk records: the scripts' first open records the three hidden L1s too, which the agent's start skips.
+    const hidden = hide(30, 38);
+    const nodes: Node[] = [...HOLED, ...[30, 33, 36].map((at) => ({ id: `L1-${at}`, level: 1, of: span(at, at + 2) }))];
+    const path = join(dir, 'halted');
+    await seed(path, 60, nodes, { metadata: hidden, records: false });
+    assert.equal((await startRefuses(path, SETTINGS, hidden)).length, 1, 'premise: the agent\'s start refuses it');
+    const text = script('audit-topology', path, ...flagsOf(SETTINGS));
+    assert.equal(text.status, 0, text.stderr);
+    assert.match(text.stdout, /what the next start would chunk: not checked: most chunk records hold no message the agent sees/);
+    assert.match((audit(path).out as { startCheckError?: string }).startCheckError ?? '', /most chunk records/);
+
+    const crossed = join(dir, 'halted-repair');
+    await seed(crossed, 60, [...nodes, { id: 'L1-e', level: 1, of: [0, 1, 4] }, { id: 'L1-f', level: 1, of: [2, 3] }, { id: 'L1-39', level: 1, of: span(39, 41) }, { id: 'L1-42', level: 1, of: span(42, 44) }], { metadata: hide(30, 44), records: false });
+    const applied = script('repair-topology', crossed, '--apply', ...flagsOf(SETTINGS));
+    assert.equal(applied.status, 0, applied.stderr);
+    assert.match(applied.stderr, /not checked: most chunk records .*\nVERIFIED: .*only what the line above says was checked/);
+  });
+
   it('audit-topology counts this agent\'s own injection, and a mark that isn\'t whole, as messages the agent sees', async () => {
     const path = join(dir, 'hidden-shown');
     await seed(path, 60, HOLED, { metadata: (i) => (i === 10 ? { contextInjection: { ...STAMPS[2]!.contextInjection as object, agent: 'agent' } } : i === 11 ? { contextInjection: { agent: 'other' } } : undefined) });

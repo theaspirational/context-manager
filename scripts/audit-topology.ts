@@ -105,7 +105,7 @@ async function main(): Promise<void> {
   });
   try {
     const stored = strategy.getTopologyViolations();
-    const atStart: StartAudit & { error?: string } = await auditAsStart(manager.getStore(), namespace, chunking)
+    const atStart: StartAudit = await auditAsStart(manager.getStore(), namespace, chunking)
       .catch((error: unknown) => ({ violations: [], hidden: 0, error: error instanceof Error ? error.message : String(error) }));
     const onlyAtStart = atStart.violations.filter((v) => !stored.some((s) => s.id === v.id));
     const violations = [...stored, ...onlyAtStart.map((v) => ({ ...v, onlyAtStart: true }))];
@@ -121,7 +121,7 @@ async function main(): Promise<void> {
     const seen = `${internals.summaries.length} summaries (${Object.entries(levels).map(([k, v]) => `${k}:${v}`).join(' ') || 'none'}), ` +
       `${internals.chunks.length} chunks (${linked} linked to an L1)`;
     if (internals.summaries.length === 0 || (internals.chunks.length > 0 && linked === 0)) {
-      console.error(`⚠️ audit saw ${seen} — a store with no summaries or no chunk→L1 links has nothing to audit; ` +
+      console.error(`⚠️ audit saw ${seen} — ${internals.summaries.length === 0 ? 'a store with no summaries has nothing to audit' : 'no chunk is linked to an L1'}; ` +
         `check the namespace (--namespace agents/<Name>) and that the copy carries the strategy state.`);
     }
     if (json) {
@@ -131,7 +131,7 @@ async function main(): Promise<void> {
         `${violations.length} topology violation(s), compression debt ${debt.state}`);
       // What the report couldn't read, what that means and what to do, a line each.
       if (debt.error !== undefined) for (const line of debt.error.split('\n')) console.log(`  ${line}`);
-      console.log(atStart.error !== undefined ? `  what the next start would chunk: not checked: ${atStart.error}` : `  ${startCheckLine(chunking, atStart.hidden)}`);
+      console.log(`  ${startCheckLine(chunking, atStart)}`);
       console.log(`  ${runsLine(runs)}`);
       if (stranded.summaries === null) {
         const same = stranded.error === debt.error;

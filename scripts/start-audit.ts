@@ -31,6 +31,10 @@ class StartAuditStrategy extends AutobiographicalStrategy {
   protected override assertStoreTopology(messages: ReadonlyArray<{ id: string }>): void {
     this.found = this.auditStoreTopology(messages);
   }
+  /** Whether the load took the chunk records for orphaned: a start then halts compression and chunks nothing. */
+  get halted(): boolean {
+    return this.chunkRecordsOrphaned;
+  }
 }
 
 export interface StartAudit {
@@ -38,7 +42,12 @@ export interface StartAudit {
   violations: TopologyViolation[];
   /** How many messages of the window the agent doesn't see, by markedHidden. */
   hidden: number;
+  /** Why the messages no record owns weren't checked; unset when they were. */
+  error?: string;
 }
+
+const HALTED = 'most chunk records hold no message the agent sees, so a start of the store as it is now halts compression and chunks nothing. ' +
+  'If the store had no chunk records before, this run wrote them: open an untouched copy as the resident does to see what its start finds';
 
 /**
  * What the topology audit of the agent's next start would find: over the
@@ -56,14 +65,18 @@ export async function auditAsStart(store: JsStore, namespace: string | undefined
     viewFilter: (message) => !markedHidden(message, agent),
   });
   try {
-    return { violations: strategy.found, hidden: manager.getPresentedMessages().filter((message) => markedHidden(message, agent)).length };
+    return {
+      violations: strategy.found, hidden: manager.getPresentedMessages().filter((message) => markedHidden(message, agent)).length,
+      ...(strategy.halted ? { error: HALTED } : {}),
+    };
   } finally {
     manager.close();
   }
 }
 
 /** What the start check read, and what it can't know. */
-export function startCheckLine(chunking: ChunkingConfig, hidden: number): string {
+export function startCheckLine(chunking: ChunkingConfig, { hidden, error }: StartAudit): string {
+  if (error !== undefined) return `what the next start would chunk: not checked: ${error}`;
   return chunkingLine(chunking) +
     (hidden > 0 ? `; it left out ${hidden} message(s) whose metadata says agent-framework hides them from this agent, ` +
       'so an open that sees them (drain-autobiographical, or a host with no viewFilter) wasn\'t checked' : '');
