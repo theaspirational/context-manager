@@ -1247,7 +1247,8 @@ export interface SearchResult {
 
 /**
  * Strategy that supports searching its summary archive. Implemented by
- * AutobiographicalStrategy.
+ * AutobiographicalStrategy. Both methods return the caller's own copies, not
+ * the entries the strategy holds.
  */
 export interface SearchableStrategy extends ContextStrategy {
   searchSummaries(query: SearchQuery): SearchResult[];

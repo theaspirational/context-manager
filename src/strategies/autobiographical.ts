@@ -4441,17 +4441,19 @@ export class AutobiographicalStrategy implements ResettableStrategy {
   /**
    * Look up a single summary by id. Returns null if not found.
    *
-   * This is the stored entry as it is, where `searchSummaries` and
-   * `listSummariesInRange` read the summaries past carried entries
-   * (`carryStrandedSummaries`): it returns an entry marked `carriedFrom` for
-   * that entry's id, the parent it gives a carried summary is the entry
-   * that carries it, and a merge's `sourceIds` name the carried entry it
-   * took. Follow `carriedFrom` down, or the parent up, to reach what the
-   * lists show.
+   * This is a copy of the stored entry as it is: changing it changes nothing
+   * here (`editSummaryText` with `apply` changes a summary's text). Where
+   * `searchSummaries` and `listSummariesInRange` read the summaries past
+   * carried entries (`carryStrandedSummaries`), this returns an entry marked
+   * `carriedFrom` for that entry's id, the parent it gives a carried summary
+   * is the entry that carries it, and a merge's `sourceIds` name the carried
+   * entry it took. Follow `carriedFrom` down, or the parent up, to reach what
+   * the lists show.
    */
   getSummary(id: string): SummaryEntry | null {
     this.requireLoadedBranch('getSummary');
-    return this.summaries.find(s => s.id === id) ?? null;
+    const entry = this.summaries.find(s => s.id === id);
+    return entry ? structuredClone(entry) : null;
   }
 
   /**
@@ -4463,6 +4465,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    * Default behavior: only "live" (unmerged) summaries are searched. Set
    * `includeMerged: true` to also include summaries that have been folded
    * into a higher level.
+   *
+   * Each result's summary is a copy, as `getSummary`'s is.
    */
   searchSummaries(query: SearchQuery): SearchResult[] {
     this.requireLoadedBranch('searchSummaries');
@@ -4514,7 +4518,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       return b.summary.created - a.summary.created;
     });
 
-    return results.slice(0, limit);
+    // Only what is returned is copied.
+    return results.slice(0, limit).map((result) => ({ ...result, summary: structuredClone(result.summary) }));
   }
 
   /**
@@ -4612,7 +4617,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         firstSequence: firstMsg.sequence,
         lastSequence: lastMsg.sequence,
         createdMs: entry.created,
-        sourceIds: entry.sourceIds,
+        sourceIds: [...entry.sourceIds],
         parentId: getSummaryParentId(entry),
       });
     }
@@ -9782,7 +9787,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
   }
 
   /** Whether the stored list has this summary's id where memory has the summary. heldList can't tell:
-   *  a host is handed memory's own entries (getSummary), and can change them. Reads that one item. */
+   *  a subclass has memory's own entries (`summaries`), and can change them. Reads that one item. */
   private storedAtItsPlace(entry: SummaryEntry): boolean {
     if (!this.heldList(this.summariesStateId, this.summaries)) return false;
     try {

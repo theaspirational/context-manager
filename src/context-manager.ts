@@ -4316,6 +4316,7 @@ export class ContextManager {
   /**
    * Search the strategy's summary archive (substring or regex over content).
    * Returns empty array if the strategy doesn't support search.
+   * AutobiographicalStrategy's results are copies.
    *
    * Suitable for building memory-search agent tools at the framework layer
    * — see e.g. agent-framework's MCPL host integration.
@@ -4326,7 +4327,11 @@ export class ContextManager {
     return this.strategy.searchSummaries(query);
   }
 
-  /** Look up a single summary by id. Returns null if not found / unsupported. */
+  /**
+   * Look up a single summary by id. Returns null if not found / unsupported.
+   * AutobiographicalStrategy's answer is a copy: changing it changes nothing
+   * in memory.
+   */
   getSummary(id: string): SummaryEntry | null {
     this.requireInitialized('getSummary');
     if (!isSearchableStrategy(this.strategy)) return null;
@@ -4336,7 +4341,8 @@ export class ContextManager {
   /**
    * List existing summaries whose source span overlaps a time range, as a
    * table-of-contents — no generation, purely a read over what compression
-   * has already produced. Returns `[]` only when the active strategy doesn't
+   * has already produced. AutobiographicalStrategy's entries, `sourceIds`
+   * included, are the caller's own. Returns `[]` only when the active strategy doesn't
    * support this capability (e.g. `PassthroughStrategy`) — with a strategy
    * that DOES support it, this can still throw (via `requireLoadedBranch`)
    * against a stale branch generation, same as any other strategy method;

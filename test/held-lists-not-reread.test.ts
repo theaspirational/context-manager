@@ -251,12 +251,12 @@ describe('summaries held as the store holds them', () => {
     assert.equal(new Set(calls.refused.map((sent) => JSON.stringify((JSON.parse(sent) as { messages: unknown }).messages))).size, calls.refused.length, 'no request was sent twice');
   });
 
-  // getSummary hands out memory's own entry, and nothing tells the strategy that a host changed it.
-  it('an edit of a summary whose id a host changed in memory is written over no stored row', async (t) => {
+  // A subclass has memory's own entries, and nothing tells the strategy that it changed one.
+  it('an edit of a summary whose id a subclass changed in memory is written over no stored row', async (t) => {
     const { manager, store, strategy } = await open(t, 1000);
     await take(manager, 20);
     const before = stored(store);
-    manager.getSummary(before[0]!.id)!.id = 'L1-99';
+    strategy.held()[0]!.id = 'L1-99';
     manager.editSummaryText('L1-99', 'edited', { by: 'test' }, { apply: true });
     assert.deepEqual(stored(store), before);
     // Memory isn't trusted as the store's list any more: the next write looks its place up there.
