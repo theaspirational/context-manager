@@ -514,7 +514,9 @@ takes the count from before its call. Where one of the two answers is a policy
 block, the group's tries on that model are used up, whichever comes first. An
 answer that comes once the group waits for its next try, or once the other
 manager's answer has moved a merge to `compressionFallbackModel`, is no answer
-to what waits there.
+to what waits there. With `compressionMergeSplitFallback` on, a policy block that
+comes once the other manager's refusal has split the group, or moved on to its
+next part, doesn't stop the parts already queued: they still go to that model.
 
 Due isn't sent: with several groups due, a try can come a few landings later.
 
@@ -535,9 +537,10 @@ instruction can be another, as when only its two summaries are witnessed.
 It is rendered apart from the request, when that is sent and at each
 comparison, as a next try renders it anew. So a strategy whose instruction
 comes out different for the same group each time always counts as changed: its
-groups don't wait for more summaries between tries, and still get three at most
-on a model. The tools are the host's, also where an attempt went without them
-after answers that called a tool: the next try starts with them again.
+groups don't wait for more summaries between tries. Each try after the first
+still needs a landing, and a group still gets three at most on a model. The
+tools are the host's, also where an attempt went without them after answers that
+called a tool: the next try starts with them again.
 A line added only after an unusable answer isn't covered, nor is what
 `prepareCompressionRequest` does to a request. While a group refused alone is on
 record, a tick hashes the prompt and tools once, and renders the instruction of
