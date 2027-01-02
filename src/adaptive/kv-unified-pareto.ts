@@ -17,6 +17,7 @@ import {
   fidelityLeafLoss,
   frontierSignature,
   normalizePolicy,
+  servedUnitsAt,
   type ExactPolicySolveOptions,
   type ExactPolicySolveResult,
   type KvUnifiedWelfarePolicy,
@@ -49,6 +50,8 @@ interface ParetoLabel {
   continuityLoss: number;
   fidelityLoss: number;
   cache: CacheState;
+  /** The furthest marker the cut's late results leave served (servedUnitsAt). */
+  served: number;
   /** Cache-relevant units waiting for a chronologically earlier ownership
    * branch. Non-empty only for preserved gap-bearing ownership. */
   pendingEmissions: readonly PendingEmission[];
@@ -230,6 +233,7 @@ export class ParetoKvUnifiedPolicySolver {
       continuityLoss: 0,
       fidelityLoss: 0,
       cache: { intact: cacheRelevant, matchedUnits: 0, cachedTokens: 0, cachedUnits: 0 },
+      served: Number.POSITIVE_INFINITY,
       pendingEmissions: [],
       trace: externalIds.length > 0 ? { parent: null, ids: externalIds, level: 0 } : null,
       approximation: ZERO_APPROXIMATION,
@@ -379,6 +383,7 @@ export class ParetoKvUnifiedPolicySolver {
       continuityLoss: 0,
       fidelityLoss: 0,
       cache: { intact: cacheRelevant, matchedUnits: 0, cachedTokens: 0, cachedUnits: 0 },
+      served: Number.POSITIVE_INFINITY,
       pendingEmissions: [],
       trace: externalIds.length > 0 ? { parent: null, ids: externalIds, level: 0 } : null,
       approximation: ZERO_APPROXIMATION,
@@ -435,7 +440,7 @@ export class ParetoKvUnifiedPolicySolver {
       if (!cacheRelevant) return grid;
       // Once a prefix diverges, future cache cost depends on its last matched
       // marker, not on how many unmarked units happened to match after it.
-      const cacheClass = cacheClasses.get(label.cache.cachedUnits) ?? 0;
+      const cacheClass = cacheClasses.get(Math.min(label.cache.cachedUnits, label.served)) ?? 0;
       // Extension stays a priced dominance/envelope dimension, as on main;
       // keying by its exact value would reintroduce stale-receipt growth.
       return numericCacheKey && typeof grid === 'number'
@@ -516,10 +521,11 @@ export class ParetoKvUnifiedPolicySolver {
       if (participants.length > 0) {
         const metrics = this.summaryMetrics(summary.id, participants, summary.level, policy, options);
         const extension = this.isExtension(summary.leafIds, options);
+        const served = servedUnitsAt(options.cache?.lateResults, participants, summary.level);
         const firstEmission = participants.reduce((first, id) => Math.min(first, this.forest.leaf(id)!.sequence), Infinity);
         selected = incoming.map((label) => {
           if (!label.cache.intact) return appendAction(label, participants, summary.level,
-            metrics.continuity, metrics.fidelity, summary.recallTokens, extension ? summary.recallTokens : 0);
+            metrics.continuity, metrics.fidelity, summary.recallTokens, extension ? summary.recallTokens : 0, served);
           const assigned = this.assignSummary(
             label,
             summary.id,
@@ -572,9 +578,10 @@ export class ParetoKvUnifiedPolicySolver {
           const ids = rawRun.filter((leafId) => !this.forest.leaf(leafId)!.externallyAccounted);
           const rawAllowed = ids.every((leafId) => this.forest.leaf(leafId)!.allowedLevels.includes(0));
           const rawMetrics = this.rawRunMetrics(ids, policy, options);
+          const served = servedUnitsAt(options.cache?.lateResults, ids, 0);
           expanded = rawAllowed ? expanded.map((label) => {
             if (!label.cache.intact) return appendAction(label, ids, 0,
-              rawMetrics.continuity, 0, rawMetrics.tokens, rawMetrics.extensionTokens);
+              rawMetrics.continuity, 0, rawMetrics.tokens, rawMetrics.extensionTokens, served);
             return this.emitRawRun(
               this.assignRawRun(label, ids, policy, options, rawMetrics.continuity),
               ids,
@@ -602,8 +609,9 @@ export class ParetoKvUnifiedPolicySolver {
         if (!leaf.externallyAccounted) {
           const ids = [leaf.id];
           const metrics = this.rawRunMetrics(ids, policy, options);
+          const served = servedUnitsAt(options.cache?.lateResults, ids, 0);
           labels = labels.map((label) => !label.cache.intact
-            ? appendAction(label, ids, 0, metrics.continuity, 0, metrics.tokens, metrics.extensionTokens)
+            ? appendAction(label, ids, 0, metrics.continuity, 0, metrics.tokens, metrics.extensionTokens, served)
             : this.emitRawRun(this.assignRawRun(label, ids, policy, options, metrics.continuity),
                 ids, options, markerByUnit, metrics));
         }
@@ -756,6 +764,7 @@ export class ParetoKvUnifiedPolicySolver {
       ...label,
       active: true,
       remaining,
+      served: Math.min(label.served, servedUnitsAt(options.cache?.lateResults, ids, level)),
       trace: { parent: label.trace, ids, level },
       continuityLoss,
       fidelityLoss,
@@ -774,6 +783,7 @@ export class ParetoKvUnifiedPolicySolver {
     return {
       ...label,
       active: true,
+      served: Math.min(label.served, servedUnitsAt(options.cache?.lateResults, ids, level)),
       trace: { parent: label.trace, ids, level },
       continuityLoss: label.continuityLoss + metrics.continuity,
       fidelityLoss: label.fidelityLoss + metrics.fidelity,
@@ -919,6 +929,7 @@ export class ParetoKvUnifiedPolicySolver {
     return {
       ...label,
       active: true,
+      served: Math.min(label.served, servedUnitsAt(options.cache?.lateResults, ids, 0)),
       trace: { parent: label.trace, ids, level: 0 },
       continuityLoss,
     };
@@ -983,7 +994,7 @@ export class ParetoKvUnifiedPolicySolver {
 /** Fused select/emit for a label whose provider prefix has already broken.
  * All fields retain one object shape; the immutable cache/envelope are shared. */
 function appendAction(label: ParetoLabel, ids: readonly ChunkId[], level: number,
-  continuity: number, fidelity: number, tokens: number, extensionTokens: number): ParetoLabel {
+  continuity: number, fidelity: number, tokens: number, extensionTokens: number, served: number): ParetoLabel {
   if (ids.length === 0) return label;
   return {
     active: true, remaining: label.remaining,
@@ -991,7 +1002,7 @@ function appendAction(label: ParetoLabel, ids: readonly ChunkId[], level: number
     extensionTokens: label.extensionTokens + extensionTokens,
     continuityLoss: label.continuityLoss + continuity,
     fidelityLoss: label.fidelityLoss + fidelity,
-    cache: label.cache, pendingEmissions: label.pendingEmissions,
+    cache: label.cache, served: Math.min(label.served, served), pendingEmissions: label.pendingEmissions,
     trace: { parent: label.trace, ids, level }, approximation: label.approximation,
   };
 }
@@ -1026,6 +1037,7 @@ function stateKey(
     label.cache.intact ? 1 : 0,
     label.cache.intact ? label.cache.matchedUnits : -1,
     label.cache.cachedTokens,
+    label.served,
     label.pendingEmissions
       .map((emission) => `${emission.sequence}/${emission.kind}/${emission.key}`)
       .join(','),

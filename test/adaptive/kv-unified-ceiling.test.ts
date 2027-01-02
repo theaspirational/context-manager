@@ -16,6 +16,9 @@ import {
   type KvUnifiedOptions,
   type KvUnifiedReuse,
 } from '../../src/adaptive/strategies/kv-unified.js';
+import type { LateResult } from '../../src/adaptive/kv-unified-policy.js';
+import { renderLayout } from '../../src/adaptive/render-offsets.js';
+import { SummaryTree } from '../../src/adaptive/summary-tree.js';
 import { MockChronicle } from './harness.js';
 
 // Six leaves, each under its own L1, so the latent-demand candidates are the
@@ -240,6 +243,33 @@ test('a changed continuity multiplier is a new question for a what-if the ceilin
   assert.equal(run(1), 3, 'three what-ifs solved');
   assert.equal(run(1), 1, 'the two stopped are remembered under the same multiplier');
   assert.equal(run(0.5), 3, 'a changed multiplier is a new question');
+});
+
+test('changed late results are a new question for a what-if the ceiling stopped', (t) => {
+  let solved = 0;
+  const original = ParetoKvUnifiedPolicySolver.prototype.solve;
+  t.mock.method(ParetoKvUnifiedPolicySolver.prototype, 'solve', function (this: ParetoKvUnifiedPolicySolver, options: ParetoSolveOptions) {
+    if (isWhatIf(this)) solved++;
+    return original.call(this, options);
+  });
+  const layout = renderLayout(fixture(), new SummaryTree(fixture()), new Map());
+  const reuse: KvUnifiedReuse = {};
+  const run = (...late: [string, LateResult][]) => {
+    solved = 0;
+    new KvUnifiedStrategy({
+      policy: POLICY, ...GRID, labelCeiling: 30, reuse, latentDemand: { ...DEMAND, mode: 'individual' },
+      // For another immutable prefix, so the search itself is the same every time.
+      cache: { immutablePrefixHash: 'other', layout, markers: [{ unitIndex: 6, offset: layout.totalTokens }], lateResults: new Map(late) },
+      currentImmutablePrefixHash: 'same',
+    }).solve(fixture(), WALL);
+    return solved;
+  };
+  assert.equal(run(['latent-3', { raw: true, servedUnits: 1 }]), 3, 'three what-ifs solved');
+  assert.equal(run(['latent-3', { raw: true, servedUnits: 1 }]), 1, 'the two stopped are remembered under the same late results');
+  assert.equal(run(['latent-3', { raw: false, servedUnits: 1 }]), 3, 'a result folded before and raw now is a new question');
+  assert.equal(run(['latent-3', { raw: false, servedUnits: 2 }]), 3, 'a changed last marker is a new question');
+  assert.equal(run(['latent-4', { raw: false, servedUnits: 2 }]), 3, 'another message is a new question');
+  assert.equal(run(), 3, 'none is a new question');
 });
 
 test("one candidate's joint what-if is its own, so once stopped it isn't solved again as one", (t) => {

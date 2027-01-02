@@ -16,6 +16,7 @@ import {
   continuityLeafBase,
   fidelityLeafBase,
   normalizePolicy,
+  servedUnitsAt,
   withBestScoreUnder,
   type KvUnifiedWelfarePolicy,
   type PresentedLeaf,
@@ -81,6 +82,8 @@ interface Label {
   readonly continuity: number;
   readonly fidelity: number;
   readonly cache: CacheState;
+  /** The furthest marker the cut's late results leave served (servedUnitsAt). */
+  readonly served: number;
   /** Cache-relevant units waiting for a chronologically earlier ownership
    * branch; non-empty only for an intact label on a buffered forest. */
   readonly pending: readonly PendingEmission[];
@@ -100,6 +103,8 @@ interface Delta {
   readonly exitIntact: boolean;
   readonly units: number;
   readonly marker: { readonly cachedTokens: number; readonly cachedUnits: number } | null;
+  /** The furthest marker its late results leave served, for any entry. */
+  readonly served: number;
   readonly trace: TraceNode | null;
   readonly approximation: ApproximationEnvelope;
 }
@@ -175,6 +180,8 @@ export interface SubtreeSolveStats {
 
 const ZERO_APPROXIMATION: ApproximationEnvelope = Object.freeze({ token: 0, continuity: 0, fidelity: 0, cache: 0 });
 const BROKEN: CacheState = Object.freeze({ intact: false, matchedUnits: 0, cachedTokens: 0, cachedUnits: 0 });
+/** A broken entry to a subtree, whose own marker the delta doesn't know. */
+const BROKEN_ENTRY: CacheState = Object.freeze({ ...BROKEN, cachedUnits: -1 });
 const NO_PENDING: readonly PendingEmission[] = Object.freeze([]);
 
 export class SubtreeMemoSolver {
@@ -313,6 +320,12 @@ export class SubtreeMemoSolver {
       let b = mix(c1 ^ Math.imul(i + 1, 0xc2b2ae35), f0 ^ r1);
       b = mix(b, f1 ^ Math.imul(allowed, 0x27d4eb2f) ^ (this.previousLevel[i] + 2));
       b = mix(b, c0 ^ (this.previousMatches[i] << 1 | this.external[i]) ^ leaf.availableLevels.length);
+      const late = options.cache?.lateResults?.get(leaf.id);
+      if (late) {
+        const moves = late.servedUnits << 1 | (late.raw ? 1 : 0);
+        a = mix(a, moves);
+        b = mixB(b, moves);
+      }
       this.hashA[i + 1] = this.hashA[i] ^ a;
       this.hashB[i + 1] = this.hashB[i] ^ b;
     }
@@ -385,7 +398,7 @@ export class SubtreeMemoSolver {
     let labels: Label[] = [{
       tokens: 0, extension: 0, continuity: 0, fidelity: 0,
       cache: this.cacheRelevant ? { intact: true, matchedUnits: 0, cachedTokens: 0, cachedUnits: 0 } : BROKEN,
-      pending: NO_PENDING, trace: null, approximation: ZERO_APPROXIMATION,
+      served: Number.POSITIVE_INFINITY, pending: NO_PENDING, trace: null, approximation: ZERO_APPROXIMATION,
     }];
     const externalIds = this.leaves.filter((leaf) => leaf.externallyAccounted).map((leaf) => leaf.id);
     if (externalIds.length > 0) labels = [{ ...labels[0], trace: { parent: null, ids: externalIds, level: 0 } }];
@@ -598,7 +611,7 @@ export class SubtreeMemoSolver {
       return entry.broken;
     }
     this.summariesSolved++;
-    const zero: Label = { tokens: 0, extension: 0, continuity: 0, fidelity: 0, cache: BROKEN, pending: NO_PENDING, trace: null, approximation: ZERO_APPROXIMATION };
+    const zero: Label = { tokens: 0, extension: 0, continuity: 0, fidelity: 0, cache: BROKEN_ENTRY, served: Number.POSITIVE_INFINITY, pending: NO_PENDING, trace: null, approximation: ZERO_APPROXIMATION };
     const before = this.work();
     const t0 = this.diag ? performance.now() : 0, p0 = this.diagPairs;
     // A broken label's walk never flushes, so the limit is immaterial.
@@ -638,7 +651,7 @@ export class SubtreeMemoSolver {
     const zero: Label = {
       tokens: 0, extension: 0, continuity: 0, fidelity: 0,
       cache: { intact: true, matchedUnits: units, cachedTokens: Number.NaN, cachedUnits: -1 },
-      pending: NO_PENDING, trace: null, approximation: ZERO_APPROXIMATION,
+      served: Number.POSITIVE_INFINITY, pending: NO_PENDING, trace: null, approximation: ZERO_APPROXIMATION,
     };
     const before = this.work();
     const t0 = this.diag ? performance.now() : 0, p0 = this.diagPairs;
@@ -720,6 +733,7 @@ export class SubtreeMemoSolver {
         ...start,
         continuity: start.continuity + continuity,
         fidelity: start.fidelity + fidelity,
+        served: Math.min(start.served, this.servedAt(participants, summary.level)),
         trace: { parent: start.trace, ids: participants.map((i) => this.leafIds[i]), level: summary.level },
       };
       selected = [this.emit(assigned, 'recall', summary.id, summary.recallTokens, extension, firstEmission)];
@@ -771,6 +785,11 @@ export class SubtreeMemoSolver {
     return this.continuityBase[i] * Math.max(1, Math.abs(level - previous));
   }
 
+  private servedAt(indices: readonly number[], level: number): number {
+    const late = this.options.cache?.lateResults;
+    return late ? servedUnitsAt(late, indices.map((i) => this.leafIds[i]), level) : Number.POSITIVE_INFINITY;
+  }
+
   private isExtension(indices: ArrayLike<number>): boolean {
     if (!this.options.presentation || indices.length === 0) return false;
     for (let k = 0; k < indices.length; k++) if (this.previousLevel[indices[k]] >= 0) return false;
@@ -786,6 +805,7 @@ export class SubtreeMemoSolver {
     let next: Label = {
       ...label,
       continuity: label.continuity + continuity,
+      served: Math.min(label.served, this.servedAt(run, 0)),
       trace: { parent: label.trace, ids: run.map((i) => this.leafIds[i]), level: 0 },
     };
     if (next.cache.intact) {
@@ -870,8 +890,13 @@ export class SubtreeMemoSolver {
       return `i:${label.cache.matchedUnits}:${label.cache.cachedTokens}:${pending}:${t}:${k}:${f}`;
     }
     // Once a prefix diverges, future cache cost depends on its last matched
-    // marker, not on how many unmarked units happened to match after it.
-    return `b:${label.cache.cachedUnits}:${label.cache.cachedTokens}:${t}:${k}:${f}`;
+    // marker, not on how many unmarked units happened to match after it, and
+    // on no marker past one its late results leave served (an intact label's
+    // units already say which of them moved). An entry whose own marker isn't
+    // known here keeps that limit beside it.
+    const { cachedUnits } = label.cache;
+    const reached = cachedUnits < 0 ? `${cachedUnits}/${label.served}` : Math.min(cachedUnits, label.served);
+    return `b:${reached}:${t}:${k}:${f}`;
   }
 
   private prune(labels: readonly Label[], maxTokens: number): Label[] {
@@ -970,6 +995,7 @@ function toDelta(label: Label, intactEntry: boolean, entryUnits = 0): Delta {
     exitIntact: intactEntry && label.cache.intact,
     units: intactEntry ? label.cache.matchedUnits - entryUnits : 0,
     marker,
+    served: label.served,
     trace: label.trace,
     approximation: label.approximation,
   };
@@ -995,6 +1021,7 @@ function compose(label: Label, delta: Delta): Label {
     continuity: label.continuity + delta.continuity,
     fidelity: label.fidelity + delta.fidelity,
     cache,
+    served: Math.min(label.served, delta.served),
     pending: label.pending,
     trace: delta.trace ? { parent: label.trace, delta: delta.trace } : label.trace,
     approximation,

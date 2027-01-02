@@ -18,6 +18,8 @@ export enum LabelField {
   Intact, CachedUnits, Matched, CachedTokens,
   TokenError, ContinuityError, FidelityError, CacheError,
   Trace, PendingAction,
+  /** The furthest marker the cut's late results leave served (servedUnitsAt). */
+  Served,
 }
 
 /** Immutable trace nodes use two integers. Pages avoid copying a growing
@@ -133,6 +135,7 @@ export class PackedLabels {
     const at = id * LABEL_STRIDE;
     this.data.fill(0, at, at + LABEL_STRIDE);
     this.data[at + LabelField.Intact] = cacheRelevant ? 1 : 0;
+    this.data[at + LabelField.Served] = Number.POSITIVE_INFINITY;
     this.pending[id] = EMPTY_EMISSIONS;
     if (externalIds.length) this.data[at + LabelField.PendingAction] = this.traces.action(externalIds, 0);
     return id;

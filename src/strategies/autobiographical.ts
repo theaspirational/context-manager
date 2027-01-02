@@ -90,7 +90,8 @@ import { renderLayout, type RenderLayout } from '../adaptive/render-offsets.js';
 import { joinBodyParts } from '../adaptive/render.js';
 import { describeFoldDiff, formatFoldDiff, type FoldDiff, type RequestDivergence } from '../adaptive/fold-diff.js';
 import { KvUnifiedReceiptChain, LeafBaseMismatchError } from '../adaptive/kv-unified-receipts.js';
-import type { CacheRenderRecord, PresentedLeaf, ProviderCacheReference } from '../adaptive/kv-unified-policy.js';
+import type { CacheMarker } from '../adaptive/kv-cache-sim.js';
+import type { CacheRenderRecord, LateResult, PresentedLeaf, ProviderCacheReference } from '../adaptive/kv-unified-policy.js';
 import { OldestFirstStrategy } from '../adaptive/strategies/oldest-first.js';
 import type {
   FoldingSolver,
@@ -20459,12 +20460,13 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    *  while one that misses a change the emission makes, such as a pass it
    *  lacks, credits the changed prefix. Where a compile keeps the reference's
    *  presentation, its record compares the two (kvUnifiedSelfCheck). A
-   *  candidate that renders a newer message differently from the reference,
-   *  folded where it was raw or raw where it was folded, can change an
-   *  earlier call's slot, since pairing repair moves a raw message's late
-   *  tool result into its call's stub slot. The rebuild keeps the reference's
-   *  presentation, so it doesn't see that change, and credits the markers
-   *  past the slot, which over-credits them (#295). A candidate that folds
+   *  candidate that renders a message with a late tool result differently
+   *  from the reference, folded where it was raw or raw where it was folded,
+   *  changes the request right after the result's call, where pairing repair
+   *  puts the result or a stub. The rebuild keeps the reference's
+   *  presentation, so it doesn't see that change; the reference names those
+   *  messages instead (kvUnifiedLateResults), and the solver credits such a
+   *  candidate no marker past the call (#295). A candidate that folds
    *  the last user message, or shows raw a later one the reference had
    *  folded, moves the compile's injections to another user message or to the
    *  end, which the rebuild doesn't see either, and it credits the markers
@@ -20501,12 +20503,100 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       if (cache.layout.units[marker.unitIndex - 1]?.kind === 'head' && through !== headLast) return false;
       return now.get(through) === hash;
     });
+    const lateResults = this.kvUnifiedLateResults(messages, cache, markers, window);
     return {
-      cache: markers.length === cache.markers.length
+      cache: markers.length === cache.markers.length && !lateResults
         ? cache
-        : { immutablePrefixHash: cache.immutablePrefixHash, layout: cache.layout, markers },
+        : { immutablePrefixHash: cache.immutablePrefixHash, layout: cache.layout, markers, ...(lateResults ? { lateResults } : {}) },
       rebuilt: { layout: cache.layout, wanted, hashes: now },
     };
+  }
+
+  /** The middle's messages with a tool result that has one of `markers`
+   *  between it and its call, and the last marker that stands when the solve
+   *  renders the message the other way from the reference (LateResult).
+   *  Pairing repair puts a call's first raw answer right after the entry
+   *  that holds the call, or inside it where the entry goes on with a tool
+   *  cycle of its own, and a stub there when no answer is raw. So only the
+   *  answers up to the first raw one can change what stands there, and while
+   *  none of them does, it stays the same. An id another call uses too can
+   *  bring every answer to its call there (gatherRunResults), so then each
+   *  one counts. Where a second copy of a folded result takes its place word
+   *  for word, this leaves out markers that would stand. Messages in the head
+   *  and the recent window always render raw. Undefined when there are none,
+   *  as in most compiles: a result nearly always follows its call, with no
+   *  marker between them. */
+  private kvUnifiedLateResults(
+    messages: readonly StoredMessage[],
+    cache: ProviderCacheReference,
+    markers: readonly CacheMarker[],
+    window: { headStart: number; headEnd: number; recentStart: number },
+  ): Map<MessageId, LateResult> | undefined {
+    if (markers.length === 0) return undefined;
+    const { blocks, where } = toolBlocksIn(messages);
+    const answers = new Map<number, number[]>();
+    answeredCallIndexes(blocks).forEach((call, k) => {
+      if (call === undefined) return;
+      const others = answers.get(call);
+      if (others) others.push(where[k]!.message);
+      else answers.set(call, [where[k]!.message]);
+    });
+    if (answers.size === 0) return undefined;
+    const head = new Set(this.headPositions(messages, window.headStart, window.headEnd));
+    const unitOf = new Map<string, number>();
+    const rawUnits = new Set<string>();
+    cache.layout.units.forEach((unit, at) => {
+      if (unit.kind === 'raw') {
+        unitOf.set(unit.key, at);
+        rawUnits.add(unit.key);
+      } else if (unit.kind === 'recall') {
+        const leaves = new Set<string>();
+        this.kvUnifiedLeaves(unit.key, leaves, new Set());
+        for (const id of leaves) if (!unitOf.has(id)) unitOf.set(id, at);
+      }
+    });
+    const late = new Map<MessageId, LateResult>();
+    const callsWith = new Map<string, number>();
+    for (const block of blocks) if (block.type === 'tool_use') callsWith.set(block.id, (callsWith.get(block.id) ?? 0) + 1);
+    blocks.forEach((block, c) => {
+      if (block.type !== 'tool_use') return;
+      const results = answers.get(c);
+      if (!results) return;
+      const call = where[c]!.message;
+      const inHead = head.has(call);
+      if (!inHead && !rawUnits.has(messages[call]!.id)) return; // folded, or sent after every marker
+      // The entry that holds the call: with a body's parts, the raw ones
+      // after the call's are joined to it, up to where a region ends.
+      const unitAt = (i: number): number => unitOf.get(messages[i]!.id)!;
+      const end = bodyEnd(inHead ? window.headEnd : call < window.headStart ? window.headStart : window.recentStart, (i) => messages[i], call);
+      let last = inHead ? end : call;
+      while (last < end && rawUnits.has(messages[last + 1]!.id) && unitAt(last + 1) === unitAt(last) + 1) last++;
+      let inside = false;
+      for (let k = c + 1; k < blocks.length && where[k]!.message <= last; k++) inside ||= blocks[k]!.type === 'tool_result';
+      // How many leading units end before the place of the call's answer. A
+      // head's one unit ends with the last of its messages.
+      const from = inHead
+        ? (last === window.headEnd - 1 && !inside ? 1 : 0)
+        : inside ? unitAt(call) : unitAt(last) + 1;
+      const servedUnits = Math.max(0, ...markers.filter(({ unitIndex }) => unitIndex <= from).map(({ unitIndex }) => unitIndex));
+      for (const result of results) {
+        // The head is sent first, so a result there can't answer a later call.
+        if (head.has(result) && !inHead) continue;
+        const id = messages[result]!.id;
+        const raw = head.has(result) || result >= window.recentStart || rawUnits.has(id) || !unitOf.has(id);
+        if (!head.has(result) && result < window.recentStart) {
+          // The leading units that can end before the result's own place. A
+          // folded one's recall pair renders where its first folded message
+          // was, so messages kept raw can stand between the two.
+          const to = (raw ? unitOf.get(id) : undefined) ?? cache.layout.units.length;
+          if (markers.some(({ unitIndex }) => unitIndex > from && unitIndex <= to)) {
+            late.set(id, { raw, servedUnits: Math.min(servedUnits, late.get(id)?.servedUnits ?? servedUnits) });
+          }
+        }
+        if (raw && callsWith.get(block.id) === 1) break;
+      }
+    });
+    return late.size > 0 ? late : undefined;
   }
 
   /** Adds to `into` the messages a summary covers, through its sources down

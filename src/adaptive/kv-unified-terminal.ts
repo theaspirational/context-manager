@@ -2,7 +2,7 @@ import type { ChunkId } from './folding-strategy.js';
 import type { PickerInputs } from './picker.js';
 import { CanonicalSummaryForest, type CanonicalLeaf } from './kv-unified.js';
 import {
-  budgetPenalty, continuityLeafBase, fidelityLeafBase, normalizePolicy,
+  budgetPenalty, continuityLeafBase, fidelityLeafBase, normalizePolicy, servedUnitsAt,
   type ExactPolicySolveOptions, type UnscoredCandidate,
   type PresentedLeaf,
 } from './kv-unified-policy.js';
@@ -90,6 +90,8 @@ interface CompiledAction {
   readonly continuity: number;
   readonly matches: boolean;
   readonly leaves: number;
+  /** The furthest marker its late results leave served (servedUnitsAt). */
+  readonly served: number;
   /** Pairs: emitted unit code, earliest assigned leaf index. */
   readonly emissions: Uint32Array;
 }
@@ -355,7 +357,8 @@ export class TerminalPolicyEvaluator {
     const emissions = new Uint32Array(units.size * 2);
     let cursor = 0;
     for (const [code, index] of units) { emissions[cursor++] = code; emissions[cursor++] = index; }
-    const result = { fidelity, continuity, matches, leaves: ids.length, emissions };
+    const served = servedUnitsAt(this.options.cache?.lateResults, ids, level);
+    const result = { fidelity, continuity, matches, leaves: ids.length, served, emissions };
     if (!entry) this.actions.set(ids, { level, action: result });
     else (entry.otherLevels ??= new Map()).set(level, result);
     return result;
@@ -368,12 +371,12 @@ export class TerminalPolicyEvaluator {
   estimate(trace: FrontierTraceReference, renderedTokens: number): BoundedPolicyCandidate {
     let exact: UnscoredCandidate | undefined;
     const refine = () => exact ??= this.candidate(trace, renderedTokens);
-    let fidelity = 0, continuity = 0, matches = true, leaves = 0, unitCount = 0;
+    let fidelity = 0, continuity = 0, matches = true, leaves = 0, unitCount = 0, served = Number.POSITIVE_INFINITY;
     const generation = ++this.generation;
     visitFrontierTrace(trace, (ids, level) => {
       const action = this.compileAction(ids, level);
       fidelity += action.fidelity; continuity += action.continuity;
-      matches &&= action.matches; leaves += action.leaves;
+      matches &&= action.matches; leaves += action.leaves; served = Math.min(served, action.served);
       if (!this.cacheRelevant) return;
       for (let i = 0; i < action.emissions.length; i += 2) {
         const code = action.emissions[i], index = action.emissions[i + 1];
@@ -410,7 +413,7 @@ export class TerminalPolicyEvaluator {
         if (intact) {
           if (this.previousUnits[prefix] === code) {
             prefix++;
-            if (this.markerUnits.has(prefix)) cached = offset;
+            if (prefix <= served && this.markerUnits.has(prefix)) cached = offset;
           } else intact = false;
         }
       };
@@ -464,6 +467,11 @@ export class TerminalPolicyEvaluator {
     // use CURRENT offsets, since recalibration can change costs without
     // changing representation identities.
     const warm = this.cacheRelevant;
+    let served = Number.POSITIVE_INFINITY;
+    if (warm) for (const [id, late] of this.options.cache!.lateResults ?? []) {
+      const index = this.leafIndex(id);
+      if (index !== undefined && late.raw !== (this.levels[index] === 0)) served = Math.min(served, late.servedUnits);
+    }
     const generation = ++this.generation;
     let offset = 0;
     let prefixUnits = 0;
@@ -477,7 +485,7 @@ export class TerminalPolicyEvaluator {
       if (intact) {
         if (this.previousUnits[prefixUnits] === code) {
           prefixUnits++;
-          if (this.markerUnits.has(prefixUnits)) cachedTokens = offset;
+          if (prefixUnits <= served && this.markerUnits.has(prefixUnits)) cachedTokens = offset;
         } else intact = false;
       }
     };

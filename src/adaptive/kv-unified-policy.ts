@@ -38,6 +38,40 @@ export interface ProviderCacheReference {
    *  prefix that changed in place under the same unit keys. Absent on a
    *  reference an earlier version wrote. */
   readonly render?: CacheRenderRecord;
+  /** Late tool results whose folding or unfolding changes the request before
+   *  them, by message id. Made for one solve, never stored; absent when there
+   *  are none. */
+  readonly lateResults?: ReadonlyMap<ChunkId, LateResult>;
+}
+
+/**
+ * A message with a tool result stored away from its call. Pairing repair sends
+ * the result right after the call while its message renders raw, and a stub
+ * there while it's folded. So a cut that renders the message the other way
+ * from the reference changes the request at the call, under unit keys that
+ * stay the same, and no marker past that place is served.
+ */
+export interface LateResult {
+  /** Whether the message is raw where the reference's presentation is kept. */
+  readonly raw: boolean;
+  /** The last marker still served when the message renders the other way, by
+   *  its `unitIndex`; 0 for none. */
+  readonly servedUnits: number;
+}
+
+/** The furthest marker (by `unitIndex`) a cut can still be served once `ids`
+ *  render at `level`, as far as the late results among them say: Infinity
+ *  where none renders another way than in the reference. */
+export function servedUnitsAt(
+  lateResults: ProviderCacheReference['lateResults'], ids: readonly ChunkId[], level: number,
+): number {
+  let served = Number.POSITIVE_INFINITY;
+  if (!lateResults) return served;
+  for (const id of ids) {
+    const late = lateResults.get(id);
+    if (late && late.raw !== (level === 0)) served = Math.min(served, late.servedUnits);
+  }
+  return served;
 }
 
 /**
@@ -465,7 +499,10 @@ export class ExactKvUnifiedPolicySolver {
     presentation: AcceptedPresentationReference | undefined,
     policy: KvUnifiedWelfarePolicy,
   ): number {
-    const hit = evaluateCacheHit(cache.layout, cache.markers, layout);
+    const raw = new Set(cache.lateResults ? layout.units.flatMap((unit) => (unit.kind === 'raw' ? [unit.key] : [])) : []);
+    let served = Number.POSITIVE_INFINITY;
+    for (const [id, late] of cache.lateResults ?? []) if (late.raw !== raw.has(id)) served = Math.min(served, late.servedUnits);
+    const hit = evaluateCacheHit(cache.layout, cache.markers.filter((marker) => marker.unitIndex <= served), layout);
     const extensionTokens = presentation ? this.extensionTokens(layout, presentation) : 0;
     const avoidableRecompute = Math.max(0, hit.recomputedTokens - extensionTokens);
     return avoidableRecompute * Math.max(0, policy.cacheWritePrice - policy.cacheReadPrice);

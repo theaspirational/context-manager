@@ -2,7 +2,7 @@ import type { PickerInputs } from './picker.js';
 import { CanonicalSummaryForest, SparseLabelCeilingError, type MinimumTokenResult, type OrderedChild } from './kv-unified.js';
 import { tailUnits } from './render-offsets.js';
 import {
-  ExactKvUnifiedPolicySolver, continuityLeafBase, fidelityLeafBase, fidelityLeafLoss, frontierSignature, normalizePolicy, withBestScoreUnder } from './kv-unified-policy.js';
+  ExactKvUnifiedPolicySolver, continuityLeafBase, fidelityLeafBase, fidelityLeafLoss, frontierSignature, normalizePolicy, servedUnitsAt, withBestScoreUnder } from './kv-unified-policy.js';
 import { TerminalPolicyEvaluator, type FrontierTraceReference } from './kv-unified-terminal.js';
 import { scoreBoundedCandidates } from './kv-unified-selective.js';
 import { PackedBuckets, PackedLabels, LABEL_STRIDE, LabelField } from './kv-unified-packed-storage.js';
@@ -18,6 +18,7 @@ interface Action {
   continuity: number;
   tokens: number;
   extension: number;
+  served: number;
   key?: string;
   sequence: number;
 }
@@ -138,7 +139,7 @@ export class PackedDagSolver {
       k >= 0 && k < this.kBins && f >= 0 && f < this.fBins;
     const grid = numeric ? (t * this.kBins + k) * this.fBins + f : `${t}:${k}:${f}`;
     if (!this.cacheRelevant) return grid;
-    const c = this.cacheClasses.get(s.data[(id) * LABEL_STRIDE + LabelField.CachedUnits]) ?? 0;
+    const c = this.cacheClasses.get(Math.min(s.data[(id) * LABEL_STRIDE + LabelField.CachedUnits], s.data[(id) * LABEL_STRIDE + LabelField.Served])) ?? 0;
     return this.numericCache && typeof grid === 'number' ? c * this.gridKeys + grid : `broken:${c}:${grid}`;
   }
 
@@ -321,13 +322,15 @@ export class PackedDagSolver {
       tokens = summary.recallTokens;
       if (presentation && summary.leafIds.length > 0 && summary.leafIds.every((id) => !presentation.leaves.has(id))) extension = tokens;
     }
-    return { trace: ids.length ? this.s.traces.action(ids, level) : 0, ids, indices, level, fidelity, continuity, tokens, extension, key: summaryId, sequence };
+    const served = servedUnitsAt(this.options.cache?.lateResults, ids, level);
+    return { trace: ids.length ? this.s.traces.action(ids, level) : 0, ids, indices, level, fidelity, continuity, tokens, extension, served, key: summaryId, sequence };
   }
 
   private apply(id: number, action: Action): void {
     const s = this.s;
     if (!action.trace) return;
     s.assign(id, action.trace, action.fidelity, action.continuity);
+    if (action.served < s.data[(id) * LABEL_STRIDE + LabelField.Served]) s.data[(id) * LABEL_STRIDE + LabelField.Served] = action.served;
     if (!s.data[(id) * LABEL_STRIDE + LabelField.Intact]) { s.data[(id) * LABEL_STRIDE + LabelField.Tokens] += action.tokens; s.data[(id) * LABEL_STRIDE + LabelField.Extension] += action.extension; return; }
     if (action.key) this.emit(id, 'recall', action.key, action.tokens, action.extension > 0, action.sequence);
     else for (let k = 0; k < action.ids.length; k++) {

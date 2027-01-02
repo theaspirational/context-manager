@@ -684,6 +684,186 @@ describe('with history folded', () => {
     });
   }
 
+  // Pairing repair sends a late result right after its call while its message
+  // is raw, and a stub there once it's folded. Both change the request ahead
+  // of markers whose units stay the same (#295).
+  type LateCase = {
+    start: (manager: Manager, strategy: AutobiographicalStrategy) => Promise<(k: number) => void>;
+    /** Which way the call's answer changes at a marker's cost, at least once. */
+    moves: Array<'folded' | 'raised'>;
+    config?: Record<string, unknown>;
+    budget?: number;
+  };
+  const LATER = 'FOUND it '.repeat(20);
+  const LATE: Record<string, LateCase> = {
+    'a result that came nine messages after its call, in the head, folded and raw again': { moves: ['folded', 'raised'], start: async (manager) => {
+      add(manager, [['u', [text('look')]], ['a', [call('late', 'x')]], ['u', [text('there? ' + 'word '.repeat(200))]]]);
+      return (k) => { if (k === 9) add(manager, [['u', [result('late', LATER)]]]); };
+    } },
+    'a result stored right after its call, which a reset head sends ahead of the older history, folded': { moves: ['folded'], start: async (manager) => {
+      for (let k = 100; k < 112; k++) add(manager, [turn(k)]);
+      await manager.resetHeadWindow('a new topic');
+      add(manager, [['u', [text('look')]]]);
+      // Pinned raw, or the head would leave the call to the middle, with its result.
+      const asked = manager.addMessage('a', [call('late', 'x')]);
+      manager.pinRange(asked, asked);
+      add(manager, [['u', [result('late', 'FOUND it '.repeat(200))]]]);
+      return () => {};
+    } },
+    'a result whose call sits amid a head that ends on a marker': {
+      moves: ['folded'], config: { headWindowTokens: 1_006, targetChunkTokens: 338, recentWindowTokens: 266 }, start: async (manager) => {
+        add(manager, [['u', [text('look')]], ['a', [call('late', 'x')]], ...Array.from({ length: 14 }, (_, k) => turn(k + 100))]);
+        return (k) => { if (k === 7) add(manager, [['u', [result('late', LATER)]]]); };
+      },
+    },
+    'a result whose call sits in the part of a reply before a reset head': {
+      moves: ['folded'], config: { headWindowTokens: 0, targetChunkTokens: 347, recentWindowTokens: 237 }, start: async (manager, strategy) => {
+        add(manager, [['u', [text('look')]], ['a', [call('late', 'x'), text('long '.repeat(1_046))]]]);
+        strategy.resetHeadWindow(ids(manager)[2]!);
+        return (k) => { if (k === 6) add(manager, [['u', [result('late', LATER)]]]); };
+      },
+    },
+    'a result stored twice, word for word, of which folding the first lets the second up': {
+      moves: ['folded', 'raised'], config: { targetChunkTokens: 388, recentWindowTokens: 440 }, start: async (manager) => {
+        add(manager, [['u', [text('look')]], ['a', [call('late', 'x')]]]);
+        return (k) => { if (k === 10 || k === 12) add(manager, [['u', [result('late', LATER)]]]); };
+      },
+    },
+    'a result whose call sits in one message with another call and its result': {
+      moves: ['folded'], budget: 4_100, config: { headWindowTokens: 0, targetChunkTokens: 309, recentWindowTokens: 319 }, start: async (manager) => {
+        add(manager, [['u', [text('look')]], ['a', [call('near', 'x'), call('late', 'x'), result('near', 'here '.repeat(386)), text('after '.repeat(139))]]]);
+        return (k) => { if (k === 4) add(manager, [['u', [result('late', LATER)]]]); };
+      },
+    },
+    'a result whose call sits in the first part of a reply stored in parts': {
+      moves: ['folded'], budget: 2_700, config: { headWindowTokens: 0, targetChunkTokens: 246, recentWindowTokens: 440 }, start: async (manager) => {
+        add(manager, [['u', [text('look')]], ['a', [call('late', 'x'), text('long '.repeat(602))]]]);
+        return (k) => { if (k === 7) add(manager, [['u', [result('late', LATER)]]]); };
+      },
+    },
+  };
+  for (const [name, { start, moves, config, budget = 3_000 }] of Object.entries(LATE)) {
+    it(`${name}, costs every marker past the call`, async () => {
+      let made = 0;
+      const { dir, strategy, manager } = await open({ ...FOLDED, headWindowTokens: 300, ...config }, undefined, {
+        complete: async () => ({
+          stopReason: 'end_turn', content: [{ type: 'text', text: `summary ${++made} ` + 'word '.repeat(20) }], usage: { inputTokens: 100, outputTokens: 30 },
+        }),
+      });
+      try {
+        manager.setToolDefinitions([{ name: 'lookup', description: 'Looks it up.', inputSchema: { type: 'object', properties: {} } }] as never);
+        const step = await start(manager, strategy);
+        const answered = (wire: Wire[]): { at: number; real: boolean } => {
+          const at = wire.findIndex((m) => m.content.some((b) => b.type === 'tool_result'));
+          return { at, real: at >= 0 && JSON.stringify(wire[at]).includes('FOUND') };
+        };
+        let before: Wire[] | null = null;
+        let known = new Set<string>();
+        const costly = { folded: 0, raised: 0 };
+        for (let k = 0; k < 80; k += 2) {
+          for (const turnAt of [k, k + 1]) {
+            step(turnAt);
+            add(manager, [turn(turnAt)]);
+          }
+          for (let i = 0; i < 16; i++) await manager.tick();
+          const ref = reference(strategy);
+          const wire = (await manager.compile(at(budget), undefined, HASH)).messages as Wire[];
+          if (before && ref) {
+            const { layout, cacheChurn } = solved(strategy)!.selected!;
+            const points = breakpoints(before);
+            const changed = firstChange(before, wire);
+            const end = (units: number): number => (units === 0 ? 0 : layout.units[units - 1]!.offset + layout.units[units - 1]!.tokens);
+            const cached = Math.max(0, ...ref.markers.filter((_, i) => points[i]! < changed).map((m) => end(m.unitIndex)));
+            const fresh = layout.units.filter((unit) => unit.kind === 'raw' && !known.has(unit.key)).reduce((n, unit) => n + unit.tokens, 0);
+            assert.ok(Math.abs(cacheChurn - Math.max(0, layout.totalTokens - cached - fresh) * CHURN_PRICE) < 1e-6,
+              `after ${k + 2} turns: ${cacheChurn} churn, with ${cached} tokens served`);
+            const [was, is] = [answered(before), answered(wire)];
+            const same = ref.layout.units.findIndex((unit, i) => unit.key !== layout.units[i]?.key);
+            if (was.real !== is.real && changed === was.at && ref.markers.some((m, i) => m.unitIndex <= same && points[i]! >= changed)) {
+              costly[is.real ? 'raised' : 'folded']++;
+            }
+          }
+          accept(strategy, wire);
+          before = wire;
+          known = new Set(ids(manager));
+        }
+        assert.ok(moves.every((way) => costly[way] > 0),
+          `premise: with a marker's units kept, the call's answer became a stub (${costly.folded}) and the result again (${costly.raised})`);
+      } finally {
+        await manager.close();
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+  }
+
+  it("a folded late result pinned raw costs the marker on a pinned message that its chunk's summary renders before", async () => {
+    let made = 0;
+    const { dir, strategy, manager } = await open({ headWindowTokens: 0, recentWindowTokens: 600, targetChunkTokens: 260 }, undefined, {
+      complete: async () => ({
+        stopReason: 'end_turn', content: [{ type: 'text', text: `summary ${++made} ` + 'word '.repeat(20) }], usage: { inputTokens: 100, outputTokens: 30 },
+      }),
+    });
+    try {
+      manager.setToolDefinitions([{ name: 'lookup', description: 'Looks it up.', inputSchema: { type: 'object', properties: {} } }] as never);
+      add(manager, [['u', [text('look')]], ['a', [call('late', 'x')]], ...Array.from({ length: 15 }, (_, k) => turn(k)),
+        ['u', [result('late', LATER)]], ...Array.from({ length: 20 }, (_, k) => turn(k + 15))]);
+      for (let i = 0; i < 60; i++) await manager.tick();
+      const [asked, beside, late] = [1, 16, 17].map((i) => ids(manager)[i]!) as [string, string, string];
+      manager.pinRange(asked, asked);
+      manager.pinRange(beside, beside);
+      const before = (await manager.compile(at(3_000), undefined, HASH)).messages as Wire[];
+      accept(strategy, before);
+      const ref = reference(strategy)!;
+      manager.pinRange(late, late);
+      const wire = (await manager.compile(at(3_000), undefined, HASH)).messages as Wire[];
+      const { layout, cacheChurn } = solved(strategy)!.selected!;
+      const same = ref.layout.units.findIndex((unit, i) => unit.key !== layout.units[i]?.key);
+      const points = breakpoints(before);
+      const changed = firstChange(before, wire);
+      assert.ok(ref.markers.some((m, i) => m.unitIndex <= same && points[i]! >= changed), "premise: a marker past the change, its units kept");
+      const end = (units: number): number => (units === 0 ? 0 : layout.units[units - 1]!.offset + layout.units[units - 1]!.tokens);
+      const cached = Math.max(0, ...ref.markers.filter((_, i) => points[i]! < changed).map((m) => end(m.unitIndex)));
+      assert.ok(Math.abs(cacheChurn - (layout.totalTokens - cached) * CHURN_PRICE) < 1e-6, `${cacheChurn} churn, with ${cached} of ${layout.totalTokens} tokens served`);
+    } finally {
+      await manager.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("the check names each late result that can change its call's answer, and rebuilds the request once however many there are", async () => {
+    const { dir, strategy, manager } = await open({ ...FOLDED, headWindowTokens: 0 }, undefined, membrane);
+    try {
+      for (let k = 0; k < 20; k++) add(manager, [turn(k)]);
+      const asked = [0, 1, 2, 3, 4].map((n) => call(`late-${n}`, 'x'));
+      // Two calls with one id: the repair brings every answer to them up.
+      add(manager, [['a', [...asked, call('twin', 'x'), call('twin', 'y')]], ...Array.from({ length: 20 }, (_, k) => turn(k + 20))]);
+      for (let n = 0; n < 5; n++) add(manager, [['u', [result(`late-${n}`, 'FOUND it')]], turn(41 + 2 * n)]);
+      // A second answer to one call, which the repair drops while the first is raw.
+      add(manager, [['u', [result('late-0', 'FOUND it twice')]], turn(51), ['u', [result('twin', 'FOUND one')]], turn(53), ['u', [result('twin', 'FOUND two')]], ...Array.from({ length: 12 }, (_, k) => turn(k + 55))]);
+      accept(strategy, await compile(manager));
+      const inner = strategy as unknown as { kvUnifiedKeepEntries(...args: unknown[]): unknown };
+      const rebuild = inner.kvUnifiedKeepEntries;
+      let rebuilds = 0;
+      inner.kvUnifiedKeepEntries = function (...args) {
+        rebuilds++;
+        return rebuild.apply(this, args);
+      };
+      add(manager, SMALL);
+      await compile(manager);
+      const ref = reference(strategy)!;
+      const calling = ids(manager)[20]!;
+      const at20 = ref.layout.units.findIndex((unit) => unit.key === calling);
+      const before = Math.max(0, ...ref.markers.map((m) => m.unitIndex).filter((units) => units <= at20 + 1));
+      assert.ok(ref.markers.some((m) => m.unitIndex > at20 + 1 && m.unitIndex <= 41), 'premise: a marker between the calls and their results');
+      const late = (internals(strategy).kvUnifiedSolveCache as unknown as { lateResults: Map<string, { raw: boolean; servedUnits: number }> }).lateResults;
+      assert.deepEqual([...late], [41, 43, 45, 47, 49, 53, 55].map((i) => [ids(manager)[i]!, { raw: true, servedUnits: before }]));
+      assert.equal(rebuilds, 1);
+    } finally {
+      await manager.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("an image in a folded chunk takes its live slot in the rebuild as in the emission, which strips an older raw one for it", async () => {
     // The head window holds the first turn's image, and a later turn that the
     // solve folds holds a newer one. With one live image, the adaptive

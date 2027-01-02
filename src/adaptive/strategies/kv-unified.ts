@@ -916,7 +916,7 @@ function latentHigherLevelCandidates(
  * stamp's suffix): the leaves (sizes, salience, levels, owning L1s, pins,
  * locks, head and tail membership), the summaries (levels, costs, ranges,
  * parents), the presentation and receipt (every cached unit's identity,
- * size and offset, and the markers), the ceiling, the wall, the grid,
+ * size and offset, the markers and the late results), the ceiling, the wall, the grid,
  * adoptEpsilon, whether the compile uses the certificate (which decides
  * whether a joint settling search runs at all), the engine, the forest
  * options, the policy and the multiplier. Any of them can change how many
@@ -969,6 +969,8 @@ function ceilingFailureSignature(inputs: PickerInputs, options: KvUnifiedOptions
     num(cache.layout.units.length); num(cache.layout.totalTokens);
     for (const unit of cache.layout.units) { str(unit.kind); str(unit.key); num(unit.tokens); num(unit.offset); }
     for (const marker of cache.markers) { num(marker.unitIndex); num(marker.offset); }
+    num(cache.lateResults?.size ?? 0);
+    for (const [id, late] of cache.lateResults ?? []) { str(id); num(late.raw ? 1 : 0); num(late.servedUnits); }
   }
   return `${(a >>> 0).toString(16)}:${(b >>> 0).toString(16)}`;
 }
