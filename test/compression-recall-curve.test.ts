@@ -4930,10 +4930,9 @@ describe('tool-prose hoist admission', () => {
       });
     }
 
-    it('a thinking-only recall expansion logs unusable_empty before the plain-prose retry', async () => {
+    it('a thinking-only recall expansion logs unusable_empty and ends that rung', async () => {
       const mock = flexibleMembrane([
         { stop: 'refusal' }, { stop: 'end_turn', text: '<thinking>hidden memory</thinking>' },
-        { stop: 'end_turn', text: 'plain memory' },
       ]);
       const fx = await fixture(mock.membrane, options('expansion', 1_000_000));
       try {
@@ -4941,7 +4940,7 @@ describe('tool-prose hoist admission', () => {
         for (const event of ['compression:curve-attempt', 'compression:attempt']) {
           assert.equal(logs.find(log => log.event === event && log.metadata?.curveLabel === label('expansion'))?.metadata?.outcome, 'unusable_empty');
         }
-        assert.equal(mock.calls.length, 3);
+        assert.equal(mock.calls.length, 2);
       } finally { fx.manager.close(); }
     });
 
@@ -6310,4 +6309,107 @@ describe("a host's withdrawal of a compression call (CompressionWithdrawn)", () 
     assert.ok(!logs.some((line) => line.includes('split-stitch abandoned')), 'no split was abandoned on it');
     fx.manager.close();
   });
+});
+
+describe('an answer that is all thinking wrapper, on a rung after the canonical stage (#396)', () => {
+  beforeEach(cleanup);
+  after(cleanup);
+
+  const WRAPPED: AttemptHandler = { stop: 'end_turn', text: '<thinking>all of it went here</thinking>' };
+  const REFUSED: AttemptHandler = { stop: 'refusal' };
+  const PROSE_HOIST = { compressionToolProseFallback: { intoTool: 'journal', fromTools: ['skip_reply'] } };
+
+  const isProse = (call: RecordedCall) => JSON.stringify(call.request).includes('plain prose');
+  const keptOutcomes = (fx: Fixture) => (fx.manager.getStore().getStateJson('default/autobio:compression-family-progress') as
+    Array<{ outcomes: Array<{ curveLabel: string; outcome: string }> }>)[0]!.outcomes
+    .map((o) => `${o.curveLabel}:${o.outcome}`);
+  const minted = (fx: Fixture) => fx.strategy.summariesView().find((s) => s.id === fx.target.summaryId)?.content;
+
+  /** A tool round whose call carries the long prose the hoist rungs rewrite. */
+  function toolRound(fx: Fixture): void {
+    fx.manager.setToolDefinitions(['journal', 'skip_reply'].map((name) => ({
+      name, description: name, inputSchema: { type: 'object' },
+    })));
+    fx.target.messages = fx.target.messages.map((m, i) => ({
+      ...m, participant: i ? 'User' : 'Claude',
+      content: i ? [{ type: 'tool_result', toolUseId: 't', content: '{"skipped":true}' } as ContentBlock]
+        : [{ type: 'tool_use', id: 't', name: 'skip_reply', input: { reason: 'a private note '.repeat(40) } } as ContentBlock],
+    }));
+  }
+
+  it("a recall variant's is that variant's failure: the next variant is asked, with no plain-prose retry", async () => {
+    const mock = flexibleMembrane([REFUSED, WRAPPED, { stop: 'end_turn', text: 'second variant memory' }]);
+    const fx = await fixture(mock.membrane);
+    try {
+      await fx.strategy.run(fx.target, managerContext(fx.manager));
+      assert.equal(mock.calls.length, 3);
+      assert.ok(!mock.calls.some(isProse), 'no plain-prose retry');
+      assert.deepEqual(recallIds(mock.calls[2]!.request), ['L1-100', 'L1-101', 'L2-201'], 'the other variant');
+      assert.equal(minted(fx), 'second variant memory');
+    } finally { fx.manager.close(); }
+  });
+
+  it("a ladder interrupted after a recall variant's takes the same steps when it resumes", async () => {
+    const outage = Object.assign(new Error('zz network failure'), { type: 'network', retryable: true });
+    const mock = flexibleMembrane([REFUSED, WRAPPED, { error: outage }, { stop: 'end_turn', text: 'source-only memory' }]);
+    const fx = await fixture(mock.membrane, { compressionRefusalCurveFallbacks: 1, compressionSourceOnlyFallback: true });
+    try {
+      await assert.rejects(fx.strategy.run(fx.target, managerContext(fx.manager)), /zz network failure/);
+      assert.deepEqual(keptOutcomes(fx), ['canonical:refusal', 'expand:L2-201:unusable_empty']);
+      await fx.strategy.run(fx.target, managerContext(fx.manager));
+      assert.equal(mock.calls.length, 4);
+      assert.deepEqual(mock.calls[3]!.request, mock.calls[2]!.request, 'the resume asks for the interrupted rung');
+      assert.deepEqual(recallIds(mock.calls[2]!.request), [], "and that is source-only-final's");
+      assert.ok(!mock.calls.some(isProse), 'neither run asks for plain prose');
+      assert.equal(minted(fx), 'source-only memory');
+    } finally { fx.manager.close(); }
+  });
+
+  it("opt-in recovery still takes a recall variant's whole-wrapped answer as its memory", async () => {
+    const mock = flexibleMembrane([REFUSED, { stop: 'end_turn', text: '<thinking>\nA memory wrapped whole.\n</thinking>' }]);
+    const fx = await fixture(mock.membrane, { recoverLiteralThinkingWrappedCompression: true });
+    try {
+      await fx.strategy.run(fx.target, managerContext(fx.manager));
+      assert.equal(mock.calls.length, 2);
+      assert.equal(minted(fx), 'A memory wrapped whole.');
+    } finally { fx.manager.close(); }
+  });
+
+  for (const { rung, options, before, then, nextRecall, split } of [
+    {
+      rung: 'tool-prose-hoist', options: { compressionRefusalCurveFallbacks: 1, ...PROSE_HOIST },
+      before: [REFUSED], then: 'the recall variants', nextRecall: ['L2-200', 'L1-102', 'L1-103'], split: false,
+    },
+    {
+      rung: 'source-only-tool-prose-hoist',
+      options: { compressionRefusalCurveFallbacks: 0, compressionSourceOnlyFallback: true, compressionSplitFallback: true, ...PROSE_HOIST },
+      before: [REFUSED, REFUSED, REFUSED], then: 'split-stitch', nextRecall: [], split: true,
+    },
+    {
+      rung: 'fallback-model',
+      options: { compressionRefusalCurveFallbacks: 0, compressionSourceOnlyFallback: true, compressionSplitFallback: true, compressionFallbackModel: 'other-model' },
+      before: [REFUSED, REFUSED], then: 'split-stitch', nextRecall: [], split: true,
+    },
+  ]) {
+    it(`the ${rung} rung's is that rung's failure: the ladder goes on to ${then}`, async () => {
+      const mock = flexibleMembrane([...before, WRAPPED, { stop: 'end_turn', text: 'a later memory' }]);
+      const fx = await fixture(mock.membrane, options);
+      toolRound(fx);
+      // One tool round can't be cut, so the split case gets a message on each side of it.
+      if (split) {
+        const plain = managerContext(fx.manager).messageStore.getAll().filter((m) => fx.ids.slice(12, 14).includes(m.id));
+        fx.target.messages = [...fx.target.messages, ...plain];
+      }
+      try {
+        await fx.strategy.run(fx.target, managerContext(fx.manager));
+        assert.ok(mock.calls.length > before.length + 1, 'the ladder went on');
+        assert.deepEqual(recallIds(mock.calls[before.length + 1]!.request), nextRecall);
+        assert.ok(!mock.calls.some(isProse), 'no plain-prose retry');
+        assert.equal(fx.target.compressed, true);
+        const entry = fx.strategy.summariesView().find((s) => s.id === fx.target.summaryId)!;
+        assert.match(entry.content, /^a later memory/);
+        assert.equal((entry as { stitched?: object }).stitched !== undefined, split);
+      } finally { fx.manager.close(); }
+    });
+  }
 });

@@ -57,7 +57,7 @@ This demonstrates a prefix/KV-shape boundary, not a content-presence boundary. E
 
 Build and issue the request exactly as current `compressChunkHierarchical()` does.
 
-If the canonical stage answers `end_turn` with persistable text, mint it as before. A refusal or an incomplete answer takes the bounded curve below. A request-attributable rejection, or a rung its failures decided, goes to source-only-final once (see Durable refusal quarantine), and an answer whose text strips to empty gets one plain-prose retry.
+If the canonical stage answers `end_turn` with persistable text, mint it as before. A refusal or an incomplete answer takes the bounded curve below. A request-attributable rejection, or a rung its failures decided, goes to source-only-final once (see Durable refusal quarantine), and a canonical-stage answer whose text strips to empty gets one plain-prose retry.
 
 On a refusal or an incomplete answer, retain the complete canonical request and canonical selected recall frontier for variant construction.
 
@@ -139,7 +139,8 @@ fallback limit of provider attempts. An over-budget variant is recorded and
 skipped without preventing a later eligible variant.
 
 Stop at the first non-refusal response containing persistable nonempty memory
-text. A refused, empty, or deterministically rejected variant (a provider error
+text, counted once a thinking wrapper is stripped from it: an answer that is all
+wrapper is empty. A refused, empty, or deterministically rejected variant (a provider error
 attributable to the request: `context_length`, `invalid_request`, `safety`,
 `unsupported`) is recorded and the bounded curve continues. A transient provider
 failure (capacity, transport, credentials, or anything unclassified) is not by
@@ -208,7 +209,8 @@ canonical request and its tool-call retries (`canonical-no-tools`,
 `canonical-toolless`), recall variants, tool-prose hoists, a carrier-stripped
 resend of each request the transport rejects for its reasoning blocks,
 source-only-final, split pieces, and the plain-prose resend
-(`canonical-plain-prose`) of an answer that strips to empty. So the number of
+(`canonical-plain-prose`) of a canonical-stage answer that strips to empty. So
+the number of
 fallback sends for one blocked chunk is that of a full ladder, not one or two,
 and it can reach dozens. As an example of a bad configuration: with three
 admitted recall variants, both tool-prose hoists, split with placeholders at
@@ -306,15 +308,17 @@ ways:
   to the canonical request. Source-only-final is tried once where it is
   configured, and the family exhausts if it ends without a summary, or at
   once where it isn't configured;
-- the answer the ladder accepted strips to empty. The canonical stage's
-  `end_turn` answer, or a later rung's `end_turn` answer with text, ends the
-  ladder, and a thinking wrapper is stripped from its text only after that,
-  so an answer that strips to empty takes this exit whichever rung gave it,
-  except split-stitch, which strips each piece's answer before it keeps it.
-  After the canonical stage's or a recall variant's, the
-  canonical's plain-prose retry is asked once, and the family exhausts if it
-  ends without a summary too. After source-only-final's, a tool-prose
-  hoist's or the fallback-model rung's, the family exhausts at once.
+- the canonical stage's `end_turn` answer strips to empty. That answer ends
+  the ladder, and a thinking wrapper is stripped from its text only after
+  that, so no variant or later rung follows it: the canonical's plain-prose
+  retry is asked once, and the family exhausts if it ends without a summary
+  too.
+
+A later rung's answer, unlike the canonical stage's, has its thinking wrapper
+stripped before the ladder takes it (split-stitch does so with each piece's).
+One that strips to empty is that rung's failure, as one with no text is: it is
+recorded as `unusable_empty`, gets no plain-prose retry, and the ladder goes
+on. So a ladder interrupted after it takes the same steps when it resumes.
 
 A rung ends without a summary when it refuses, answers incompletely or with
 no persistable text, throws a request-attributable provider error or one its

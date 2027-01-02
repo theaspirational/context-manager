@@ -2788,8 +2788,8 @@ export interface AutobiographicalConfig {
    * ends any other way (a provider error, or an answer that is cut off, empty or a tool
    * call), the chunk is quarantined as with this option off. A canonical answer that was cut
    * off doesn't stop it, nor does a recall variant, tool-prose hoist or fallback-model rung
-   * that ended in a provider error or a cut-off answer. A canonical request the provider
-   * rejects never reaches it. A provider's policy block is handled apart: see
+   * that ended in a provider error, or in an answer that was cut off or empty. A canonical
+   * request the provider rejects never reaches it. A provider's policy block is handled apart: see
    * compressionFallbackModel.
    */
   compressionSplitFallback?: boolean;
@@ -2848,8 +2848,8 @@ export interface AutobiographicalConfig {
    * L1, the canonical request and its tool-call retries, recall variants,
    * tool-prose hoists, a carrier-stripped resend of each request the transport
    * rejects for its reasoning blocks, source-only-final, split pieces and the
-   * plain-prose resend of an answer that strips to empty. So the fallback's
-   * sends for one blocked chunk are those of a full ladder, not one or two,
+   * plain-prose resend of a canonical answer that strips to empty. So the
+   * fallback's sends for one blocked chunk are those of a full ladder, not one or two,
    * and can reach dozens. As an example of a bad configuration, three
    * admitted recall variants, both tool-prose hoists, split with placeholders
    * at the default cap of 40 split calls and every answer a refusal came to 48

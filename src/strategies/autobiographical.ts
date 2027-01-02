@@ -14114,16 +14114,16 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         }
       };
 
-      // Classification uses the assessment's existing text snapshot, never
-      // another read of a live response. Disabled logging does no extra work.
-      const classifyFallbackTrace = (
-        assessment: { text: string; onlyTextBlocks: boolean }, trace: CompressionAttemptTrace,
-      ): void => {
-        withCompressionLog(() => {
-          const extracted = extractCompressionSummaryText(assessment.text,
-            this.config.recoverLiteralThinkingWrappedCompression === true && assessment.onlyTextBlocks);
-          trace.outcome = extracted.text.trim() ? 'success' : 'unusable_empty';
-        }, this.ns, `compression outcome diagnostic failed: rung=${trace.curveLabel} chunk=${quarantineRecord.chunkSourceHash}`);
+      /** What an answer's text says once a thinking wrapper is read off it. */
+      const readAnswerText = (rawText: string, onlyTextBlocks: boolean): { text: string; recoveredWholeWrapper: boolean } => {
+        // An operator's text (externalWork) is stored as given: only a
+        // model's answer is read for a thinking wrapper, so no text of
+        // theirs strips to an empty answer the ladder would record.
+        if (this.externalWork?.by) return { text: rawText, recoveredWholeWrapper: false };
+        // The opt-in reads an answer of text blocks alone; one with native
+        // reasoning beside its text is read as before.
+        const recoveryEnabled = this.config.recoverLiteralThinkingWrappedCompression === true;
+        return extractCompressionSummaryText(rawText, recoveryEnabled && onlyTextBlocks);
       };
 
       const extractSummaryText = (r: NormalizedResponse, trace?: CompressionAttemptTrace): { text: string; recoveredWholeWrapper: boolean } => {
@@ -14132,15 +14132,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
             .filter((b): b is { type: 'text'; text: string } => b.type === 'text')
             .map(b => b.text)
             .join('\n');
-          // An operator's text (externalWork) is stored as given: only a
-          // model's answer is read for a thinking wrapper, so no text of
-          // theirs strips to an empty answer the ladder would record.
-          if (this.externalWork?.by) return { text: rawText, recoveredWholeWrapper: false };
-          // The opt-in reads an answer of text blocks alone; one with native
-          // reasoning beside its text is read as before.
-          const onlyTextBlocks = r.content.every((block) => block.type === 'text');
-          const recoveryEnabled = this.config.recoverLiteralThinkingWrappedCompression === true;
-          return extractCompressionSummaryText(rawText, recoveryEnabled && onlyTextBlocks);
+          return readAnswerText(rawText, r.content.every((block) => block.type === 'text'));
         } catch (error) {
           if (trace) {
             trace.outcome = 'provider_error';
@@ -14148,6 +14140,23 @@ export class AutobiographicalStrategy implements ResettableStrategy {
           }
           throw error;
         }
+      };
+
+      /**
+       * What a rung after the canonical stage answered. Text that is all
+       * thinking wrapper is no text, so such an answer is that rung's
+       * failure, as one with no text is, and the ladder goes on; only the
+       * canonical stage's gets the plain-prose retry. It is decided here,
+       * before the ladder takes the answer, so that a resumed ladder, which
+       * reads the rung's recorded outcome, takes the same steps. Reads the
+       * assessment's text snapshot, never a live response again.
+       */
+      const assessRungAnswer = (answer: unknown) => {
+        const assessment = this.assessFallbackCompressionResponse(answer);
+        if (assessment.outcome !== 'valid' || readAnswerText(assessment.text, assessment.onlyTextBlocks).text.trim()) {
+          return assessment;
+        }
+        return { outcome: 'unusable_empty' as const, stopReason: 'end_turn' };
       };
 
       // ---- Canonical stage: the canonical request, then its tool_use retries ----
@@ -14417,9 +14426,9 @@ export class AutobiographicalStrategy implements ResettableStrategy {
           if (process.env.CONTEXT_MANAGER_COMPRESSION_LOG) withCompressionLog(() => {
             trace.admission = this.compressionAdmissionTrace(admission, base.curveLabel, base.providerInputTokens);
           }, this.ns, `compression admission diagnostic failed: rung=${trace.curveLabel} chunk=${quarantineRecord.chunkSourceHash}`);
-          const assessment = this.assessFallbackCompressionResponse(result.response);
+          const assessment = assessRungAnswer(result.response);
           if (assessment.outcome === 'valid') {
-            classifyFallbackTrace(assessment, trace);
+            trace.outcome = 'success';
             fallbackResponse = assessment.response;
             response = assessment.response;
             successfulTrace = trace;
@@ -14543,9 +14552,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
           }, this.ns, `compression admission diagnostic failed: rung=${trace.curveLabel} chunk=${quarantineRecord.chunkSourceHash}`);
           trace.admittedTokens = admittedTokens;
           trace.budgetTokens = contextBudget;
-          const assessment = this.assessFallbackCompressionResponse(variantResponse);
-          if (assessment.outcome === 'valid') classifyFallbackTrace(assessment, trace);
-          else trace.outcome = assessment.outcome;
+          const assessment = assessRungAnswer(variantResponse);
+          trace.outcome = assessment.outcome === 'valid' ? 'success' : assessment.outcome;
           if (assessment.outcome === 'provider_error') trace.errorType = assessment.errorType;
           logCompressionCall({
             event: 'compression:curve-attempt',
@@ -14609,10 +14617,10 @@ export class AutobiographicalStrategy implements ResettableStrategy {
             }, this.ns, quarantineRecord.chunkSourceHash);
           } else {
             const trace = attemptTraces[attemptTraces.length - 1]!;
-            const assessment = this.assessFallbackCompressionResponse(result.response);
+            const assessment = assessRungAnswer(result.response);
             progressSourceOnlyInputTokens = baseInputTokens(result.response);
             if (assessment.outcome === 'valid') {
-              classifyFallbackTrace(assessment, trace);
+              trace.outcome = 'success';
               fallbackResponse = assessment.response;
               response = assessment.response;
               successfulTrace = trace;
@@ -14694,7 +14702,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
           } else {
             const trace = attemptTraces[attemptTraces.length - 1]!;
             trace.model = fallbackModel;
-            const assessment = this.assessFallbackCompressionResponse(result.response);
+            const assessment = assessRungAnswer(result.response);
             if (assessment.outcome === 'valid') {
               trace.outcome = 'success';
               fallbackResponse = assessment.response;
@@ -15137,41 +15145,27 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       if (successfulTrace) {
         successfulTrace.outcome = summaryText.trim() ? 'success' : 'unusable_empty';
       }
-      /** The plain-prose rung's own outcome, when it ran (or was known) and gave no memory. */
-      let proseOutcome: CompressionRefusalOutcomeRecord | undefined;
-      /** The rung whose answer stripped to empty, as recorded before the plain-prose retry. */
-      let emptyRung: { curveLabel: string; requestHash: string } | undefined;
-
       // A generation whose whole text was a literal <thinking> wrapper strips
       // to empty (Opus-3-class habit — see PLAIN_PROSE_RETRY_LINE), unless
       // recoverLiteralThinkingWrappedCompression recovered it above. The memory
       // content exists; ask once, explicitly, for it as plain prose before
       // giving up. Retry-only: first attempts stay byte-canonical.
-      const sourceOnlyFinalWon = successfulTrace?.curveLabel === 'source-only-final';
-      // A tool-prose rung follows a refusal: the canonical's, or
-      // source-only-final's, which can come after the canonical's incomplete
-      // answer. The plain-prose retry below resends the canonical with one
-      // more line, which mends neither a refusal nor a truncation, so it
-      // would be a burned call. The same holds after the fallback-model rung,
-      // which follows the canonical's refusal.
-      const toolProseWonTrace =
-        successfulTrace?.curveLabel === 'tool-prose-hoist' ||
-        successfulTrace?.curveLabel === 'source-only-tool-prose-hoist' ||
-        successfulTrace?.curveLabel === 'fallback-model'
-          ? successfulTrace
-          : undefined;
+      // Only the canonical stage's answer can be empty here: a later rung's
+      // counts only with text (assessRungAnswer, and split-stitch's own check
+      // of each piece).
       const proseRequest = withPlainProseLine(request);
       const proseRequestHash = sha256Json(proseRequest);
-      if (!summaryText.trim() && !sourceOnlyFinalWon && !toolProseWonTrace) {
+      if (!summaryText.trim()) {
         // The canonical answered, but with nothing usable: a deterministic
         // answer like any other, kept so a resumed ladder never pays for it
         // again. The plain-prose retry is then a rung of the same ladder: its
         // known answer is reused, a rejection is its outcome, a transient
         // failure interrupts here and a later tick resumes at it.
-        emptyRung = answeredRung
-          ?? (successfulTrace ? { curveLabel: successfulTrace.curveLabel, requestHash: successfulTrace.requestHash } : undefined)
-          ?? { curveLabel: 'canonical', requestHash: canonicalRequestHash };
-        noteOutcome({ ...emptyRung, outcome: 'unusable_empty', stopReason: 'end_turn' });
+        noteOutcome({
+          ...(answeredRung ?? { curveLabel: 'canonical', requestHash: canonicalRequestHash }),
+          outcome: 'unusable_empty',
+          stopReason: 'end_turn',
+        });
         this.diag.warn(
           `[autobiographical] L1 summary stripped to empty (thinking-wrapped generation) — retrying once with plain-prose instruction`,
         );
@@ -15195,16 +15189,13 @@ export class AutobiographicalStrategy implements ResettableStrategy {
             summaryText = proseExtraction.text;
             successfulTrace = attemptTraces[attemptTraces.length - 1];
           } else {
-            proseOutcome = {
+            noteOutcome({
               curveLabel: 'canonical-plain-prose',
               requestHash: proseRequestHash,
               outcome: proseStop === 'end_turn' ? 'unusable_empty' : proseStop === 'refusal' ? 'refusal' : 'incomplete',
               ...(proseStop !== undefined ? { stopReason: proseStop } : {}),
-            };
-            noteOutcome(proseOutcome);
+            });
           }
-        } else {
-          proseOutcome = proseStep.outcome;
         }
       }
 
@@ -15234,26 +15225,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         // exhaustion path as the refusal curves; the record is sticky by
         // chunk hash and clears via success-clear / sweep / operator.
         if (this.isCompressionBranchCurrent(sourceBranch)) {
-          // The empty answers that ended the family, noted beside every
-          // answer it was given before them (the canonical stage's among
-          // them), so the record keeps them all, each rung once.
-          const ended: CompressionRefusalOutcomeRecord[] = toolProseWonTrace
-            ? [{
-                curveLabel: toolProseWonTrace.curveLabel,
-                outcome: 'unusable_empty',
-                requestHash: toolProseWonTrace.requestHash,
-              }]
-            : sourceOnlyFinalWon
-            ? [{
-                curveLabel: 'source-only-final',
-                outcome: 'unusable_empty',
-                requestHash: sourceOnlyFallbackRequestHash!,
-              }]
-            : [
-                { ...(emptyRung ?? { curveLabel: 'canonical', requestHash: canonicalRequestHash }), outcome: 'unusable_empty' },
-                proseOutcome ?? { curveLabel: 'canonical-plain-prose', outcome: 'unusable_empty', requestHash: proseRequestHash },
-              ];
-          for (const outcome of ended) noteOutcome(outcome);
+          // The record keeps every answer the family was given, each rung
+          // noted as it answered, the empty ones among them.
           const exhaustion = await this.exhaustCompressionRequestFamily(sourceBranch, policyBlocked ? { ...quarantineRecord, category: 'cyber' } : quarantineRecord, familyRecord, familyOpen, spanInWindow);
           if (this.isCompressionBranchCurrent(sourceBranch)) settleExhaustion(exhaustion);
         }
