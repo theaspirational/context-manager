@@ -802,11 +802,10 @@ export class ContextManager {
       store = config.store;
       ownsStore = false;
     } else if ('path' in config && config.path) {
-      // Create new store - we own it
-      store = JsStore.openOrCreate({
-        path: config.path,
-        blobCacheSize: config.blobCacheSize ?? 1000,
-      });
+      // Create new store - we own it. A read-only audit has nothing to
+      // inspect in a new one, so it opens only a store that exists.
+      const options = { path: config.path, blobCacheSize: config.blobCacheSize ?? 1000 };
+      store = config.strategy?.readOnlyAudit ? JsStore.open(options) : JsStore.openOrCreate(options);
       ownsStore = true;
     } else {
       throw new Error('ContextManagerConfig must have either "path" or "store"');
@@ -846,9 +845,14 @@ export class ContextManager {
       ? namespaceDiagnostics(() => messageNamespace)
       : console;
 
+    // A strategy that only inspects the store gets it as it is: nothing below
+    // is registered, retuned or saved. Chronicle reads a slot that isn't
+    // registered as empty.
+    const inspects = config.strategy?.readOnlyAudit === true;
+
     // Register states if needed. A slot that already exists is kept; any
     // other registration failure propagates (see isStateExistsFor).
-    try {
+    if (!inspects) try {
       MessageStore.register(store, messageNamespace);
     } catch (error) {
       if (!isStateExistsFor(error, messageSlot)) throw error;
@@ -881,7 +885,7 @@ export class ContextManager {
       }
     }
 
-    try {
+    if (!inspects) try {
       ContextLog.register(store, config.namespace);
     } catch (error) {
       if (!isStateExistsFor(error, ContextLog.stateIdFor(config.namespace))) throw error;
@@ -891,12 +895,13 @@ export class ContextManager {
     // so strategies always have something to scope state IDs by, even when
     // the caller didn't supply a namespace.
     const strategyNamespace = config.namespace ?? 'default';
-    registerBindingState(store, strategyNamespace);
+    if (!inspects) registerBindingState(store, strategyNamespace);
     const plansFromFacts = config.strategy?.plansFromFacts;
     const messageStore = new MessageStore(store, {
       estimator: config.tokenEstimator,
       namespace: messageNamespace,
       plansFromFacts,
+      inspects,
     });
     const contextLog = new ContextLog(store, {
       estimator: config.tokenEstimator,
@@ -924,7 +929,7 @@ export class ContextManager {
       }
       if (seenAuxSlots.has(slotId)) return [];
       seenAuxSlots.add(slotId);
-      try {
+      if (!inspects) try {
         MessageStore.register(store, aux.namespace);
       } catch (error) {
         if (!isStateExistsFor(error, slotId)) throw error;
@@ -933,6 +938,7 @@ export class ContextManager {
         estimator: config.tokenEstimator,
         namespace: aux.namespace,
         plansFromFacts,
+        inspects,
       })];
     });
 

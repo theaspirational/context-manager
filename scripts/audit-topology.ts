@@ -57,9 +57,8 @@
  * also listed (`loadRepair` under --json, null when there are none). They
  * don't change the exit code.
  * Opening a chronicle store still takes its lock and may rewrite its index
- * files, and the manager registers its own slots where the store has none
- * (see `readOnlyAudit`). So run it on a stopped resident's store, and on a
- * copy to keep the files as they were.
+ * files (see `readOnlyAudit`). So run it on a stopped resident's store, and
+ * on a copy to keep the files as they were.
  */
 
 import { ContextManager, AutobiographicalStrategy } from '../src/index.js';

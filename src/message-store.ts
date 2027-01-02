@@ -408,6 +408,8 @@ export class MessageStore {
       namespace?: string;
       /** Whether what plans from this store goes by facts (ContextStrategy.plansFromFacts). */
       plansFromFacts?: boolean;
+      /** Whether it saves nothing for a later open: no history index registrations (a query makes its own), no facts. */
+      inspects?: boolean;
       /** @internal Seed for a derived store; use {@link deriveOnto}. */
       seed?: MessageStoreSeed;
     } = {}
@@ -454,8 +456,9 @@ export class MessageStore {
     this.reader = new LightReader(blobManager.handles, (internal) =>
       blobManager.resolveBlobs(wellFormedContent(internal.content, `message ${internal.id}`, malformedLogged, log)));
     recordBaselineRevision(store, this.stateId);
+    this.inspects = options.inspects ?? false;
     this.rebuildIndex();
-    this.registerHistoryIndexes();
+    if (!this.inspects) this.registerHistoryIndexes();
   }
 
   /**
@@ -2339,6 +2342,7 @@ export class MessageStore {
   private lightUpTo = 0;
   private savedParts = 0;
   private planned = false;
+  private inspects = false;
   private reader!: LightReader;
 
   /** Another strategy plans from this store now. */
@@ -2419,6 +2423,7 @@ export class MessageStore {
   private factsName(): string { return `${this.stateId}#facts`; }
 
   private saveFacts(store: PlacedStore, fresh: LightMessage[]): void {
+    if (this.inspects) return;
     const whole = this.savedParts >= 16 || fresh.length * 2 > this.light!.length;
     store.putDerived(this.factsName(), Buffer.from(encode(whole ? [...this.light!, ...this.aside.values()] : fresh)), whole);
     this.savedParts = whole ? 1 : this.savedParts + 1;

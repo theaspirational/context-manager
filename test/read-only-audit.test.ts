@@ -1,18 +1,18 @@
 /**
  * `readOnlyAudit` (issue #329): the load makes its repair in memory, reports
- * it, and the strategy writes nothing to the store, then or later. Each test
- * compares every state the store holds, and its sequence, before and after.
+ * it, and neither the open nor the strategy writes anything to the store, then
+ * or later. Each test compares every state the store holds, and its sequence, before and after.
  */
 
 import { after, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { cpSync, mkdtempSync, rmSync } from 'node:fs';
+import { cpSync, existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { JsStore } from '@animalabs/chronicle';
 
-import { AutobiographicalStrategy, ContextManager, KnowledgeStrategy, StoreTopologyError } from '../src/index.js';
+import { AutobiographicalStrategy, ContextManager, KnowledgeStrategy, MessageStore, StoreTopologyError } from '../src/index.js';
 import type { AutobiographicalOptions, LoadRepairReport } from '../src/index.js';
 
 const NS = 'agents/agent';
@@ -184,14 +184,18 @@ describe('readOnlyAudit', () => {
     assert.deepEqual(held(path), before);
   });
 
-  it('keeps its summaries where the host takes a row out of the window after the load', async () => {
+  it('keeps its summaries where the host takes a row out of the window after the load', async (t) => {
     const { path, m } = await seed('retracted-later', damage, true);
     const before = held(path);
-    const { strategy, manager } = await open(path, { readOnlyAudit: true });
-    const loaded = answers(strategy);
+    const { strategy, reports, manager } = await open(path, { readOnlyAudit: true });
+    const memory = (): unknown => { const { summaries, chunkRecords, mergeQueue } = strategy as unknown as Mirrors; return structuredClone({ summaries, chunkRecords, mergeQueue }); };
+    const loaded = memory();
+    const errors = t.mock.method(console, 'error');
     manager.retractRows([m[2]!]);
     await new Promise((resolve) => setImmediate(resolve));
-    assert.deepEqual((answers(strategy) as Mirrors).summaries, (loaded as Mirrors).summaries);
+    assert.deepEqual(memory(), loaded);
+    assert.equal(reports.length, 1, 'the repair is reported once');
+    assert.equal(errors.mock.callCount(), 0, 'and nothing is logged as failed');
     manager.close();
     assert.ok(changed(before, held(path)).every((id) => !id.startsWith(state(''))), 'only the window, which is the manager\'s, is written');
   });
@@ -210,6 +214,50 @@ describe('readOnlyAudit', () => {
     assert.ok(!(state('summaries') in unregistered.states), 'premise: the strategy has no slots');
     (await open(bare, { readOnlyAudit: true })).manager.close();
     assert.deepEqual(held(bare), unregistered);
+  });
+
+  it('writes none of the manager\'s own setup, and makes no store where there is none', async (t) => {
+    const path = join(dir, 'messages-only');
+    const store = JsStore.openOrCreate({ path });
+    MessageStore.register(store);
+    new MessageStore(store).append('user', [{ type: 'text', text: 'hello' }]);
+    store.close();
+    const before = held(path);
+    assert.deepEqual(Object.keys(before.states), ['messages'], 'premise: the other slots are missing');
+    const setup = (['registerState', 'updateStateStrategy', 'registerStateFieldIndex'] as const).map((name) => t.mock.method(JsStore.prototype, name));
+    const calls = (): number[] => setup.map((method) => method.mock.callCount());
+
+    // The shared slot, then a mistyped namespace's own, with another agent's beside it.
+    for (const [isolate, messages] of [[false, 1], [true, 0]] as const) {
+      const strategy = new AutobiographicalStrategy({ ...CONFIG, readOnlyAudit: true });
+      const manager = await ContextManager.open({ path, namespace: 'agents/typo', isolate, auxiliaryMessageViews: [{ namespace: 'agents/other' }], strategy, membrane: MEMBRANE });
+      assert.equal(manager.getMessageCount(), messages);
+      await manager.compile(undefined, undefined, { dryRun: true });
+      manager.close();
+    }
+    assert.deepEqual(calls(), [0, 0, 0]);
+    assert.deepEqual(held(path), before);
+
+    (await ContextManager.open({ path, namespace: 'agents/typo', strategy: new AutobiographicalStrategy({ ...CONFIG, auditOnly: true }), membrane: MEMBRANE })).close();
+    assert.ok(calls().every((count) => count > 0), 'an auditOnly open makes each of them');
+
+    const none = join(dir, 'no-store');
+    await assert.rejects(open(none, { readOnlyAudit: true }));
+    assert.ok(!existsSync(none));
+  });
+
+  it('lets settings held only in memory change, and writes none of them', async () => {
+    const { path, m } = await seed('settings', damage);
+    const before = held(path);
+    const { strategy, manager } = await open(path, { readOnlyAudit: true });
+    assert.equal(manager.updateHotContextSettings({ tailTokens: 1 }).tailTokens, 1);
+    strategy.resetHeadWindow(m[20]!);
+    const frontier = strategy.exportRenderingFrontier();
+    strategy.prepareFromRenderingFrontier({ ...frontier, recentWindowTokens: 9 });
+    strategy.adoptRenderingFrontier({ ...frontier, recentWindowTokens: 11 });
+    await manager.compile(undefined, undefined, { dryRun: true });
+    manager.close();
+    assert.deepEqual(held(path), before);
   });
 
   it('keeps what a start lets go of in a presented window, whatever auditOnly says, and so does KnowledgeStrategy', async () => {
@@ -245,5 +293,9 @@ describe('readOnlyAudit', () => {
     assert.equal(json.loadRepair.readOnly, true);
     assert.equal(json.summaries, 2);
     assert.deepEqual(held(path), before);
+    const typo = spawnSync(process.execPath, [join(process.cwd(), 'dist/scripts/audit-topology.js'), path, '--namespace', 'agents/typo', '--json'], { encoding: 'utf8' });
+    assert.equal(typo.status, 0, typo.stderr);
+    assert.match(typo.stderr, /check the namespace/);
+    assert.deepEqual(held(path), before, 'a mistyped namespace gets no slots');
   });
 });

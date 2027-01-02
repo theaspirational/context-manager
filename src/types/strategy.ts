@@ -255,6 +255,12 @@ export interface ContextStrategy {
    * it is until it's read; any other gets every message whole in memory.
    */
   readonly plansFromFacts?: boolean;
+  /**
+   * Whether it opens the store only to inspect it. `ContextManager.open`
+   * then opens a store that exists, never a new one, and writes none of the
+   * manager's own setup to it (see `AutobiographicalConfig.readOnlyAudit`).
+   */
+  readonly readOnlyAudit?: boolean;
   /** Strategy name for identification */
   readonly name: string;
 
@@ -2603,8 +2609,8 @@ export interface AutobiographicalConfig {
    */
   auditOnly?: boolean;
   /**
-   * An `auditOnly` open whose strategy writes nothing to the store. Default
-   * false. Setting it sets `auditOnly`.
+   * An `auditOnly` open that writes nothing to the store. Default false.
+   * Setting it sets `auditOnly`.
    *
    * The load makes the repairs `auditOnly` lists, and for a store from before
    * chunk records the records it makes from the L1s, in memory only. Each
@@ -2621,18 +2627,22 @@ export interface AutobiographicalConfig {
    *
    * After the load, reads (the topology and debt reports, summaries, a
    * compile with `dryRun: true`) answer from the repaired memory. A compile
-   * without `dryRun` and any call that would change the strategy's state
-   * throw, and `tick` does nothing. The strategy doesn't let go of a row that
-   * leaves the window meanwhile.
+   * without `dryRun` and any call that would write the strategy's state
+   * throw, and `tick` does nothing. Settings kept only in memory (the
+   * hot-context settings, the strategy's head window start, an adopted
+   * rendering frontier) can still be changed. The strategy doesn't let go of
+   * a row that leaves the window meanwhile.
    *
-   * It covers what the strategy writes, not the whole open. Opening a
-   * Chronicle store takes its lock and may rewrite its index files, and
-   * `ContextManager.open` registers its own slots (messages, context log,
-   * thinking binding) where the store has none, sets the message slot's
-   * snapshot cadence, and can save measurements of a long message list beside
-   * it. So run it on a stopped resident's store, and on a copy where the
-   * files must stay byte for byte the same. Messages that the host adds,
-   * edits or removes are written as usual.
+   * `ContextManager.open` writes none of its own setup either: it registers
+   * no slot, leaves the message slot's snapshot cadence, saves no
+   * measurements or history indexes of the messages, and refuses a path that
+   * holds no store. That is decided at the open, so `setStrategy` with such a
+   * strategy doesn't undo an ordinary open's setup. Opening a Chronicle store
+   * still takes its lock and may rewrite its index files, so run it on a
+   * stopped resident's store, and on a copy where the files must stay byte
+   * for byte the same. What the host then asks of the manager itself is
+   * written as usual: messages it adds, edits or removes, rows it presents or
+   * takes out, a topic transition, a branch.
    */
   readOnlyAudit?: boolean;
   /** Legacy first-choice target-only merge request. Default false. */

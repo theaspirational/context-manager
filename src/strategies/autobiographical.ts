@@ -1398,8 +1398,7 @@ export interface TopologyViolation {
  * the chunk records it cuts at the frontier, the merge queue it sanitizes
  * and, in presented mode, what it demotes and lets go of. Repair the store
  * before running a resident on it. An open with `topologyPolicy: 'report'`
- * and `readOnlyAudit: true` records the violations, and the strategy then
- * writes nothing.
+ * and `readOnlyAudit: true` records the violations and writes nothing.
  */
 export class StoreTopologyError extends Error {
   constructor(readonly violations: TopologyViolation[]) {
@@ -2483,6 +2482,9 @@ export interface StrandedSummary {
 export class AutobiographicalStrategy implements ResettableStrategy {
   readonly name: string = 'autobiographical';
   get plansFromFacts(): boolean { return true; }
+
+  /** Whether the manager's open writes nothing either (ContextStrategy.readOnlyAudit). */
+  get readOnlyAudit(): boolean { return this.config.readOnlyAudit === true; }
   /** History renders raw, through summaries, or (uncovered) not at all. */
   readonly renderedForms: ReadonlyArray<'raw' | 'summary' | 'omitted'> = ['raw', 'summary', 'omitted'];
   /** Why the last committed select changed resolutions (takeSelectionCause). */
@@ -9725,6 +9727,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     info: { undone: boolean; removed: boolean; ids?: readonly MessageId[] },
   ): Promise<void> {
     this.requireLoadedBranch('onRetracted');
+    if (this.config.readOnlyAudit) return this.rebuildChunks(ctx.messageStore); // lets go of nothing: the repairs in memory stay
     const leaving = new Set<MessageId>(info?.ids ?? []);
     for (const row of rows) leaving.add(row.id);
     // Another instance sharing the store may have let go of rows of its own

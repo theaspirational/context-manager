@@ -35,6 +35,21 @@ describe('messages whose content stays in the store', () => {
     });
   }
 
+  it('a read-only audit reads light messages and saves no facts', async () => {
+    clean();
+    const seen = placeItems();
+    const open = (readOnlyAudit: boolean) => ContextManager.open({ path: PATH, strategy: new AutobiographicalStrategy({ readOnlyAudit }) });
+    const manager = await open(false);
+    for (let i = 0; i < 9; i++) manager.addMessage('user', [{ type: 'text', text: `line ${i}` }]);
+    manager.close();
+    for (const readOnlyAudit of [true, false]) {
+      seen.forget();
+      (await open(readOnlyAudit)).close();
+      assert.ok(seen.read.length > 0, 'premise: messages were measured');
+      assert.equal(seen.derived.size > 0, !readOnlyAudit);
+    }
+  });
+
   it('images are stripped and priced as they are with whole messages', async () => {
     const png = (n: number): string => Buffer.concat([Buffer.from('89504e470d0a1a0a', 'hex'), Buffer.alloc(300 * (1 + n % 7), n)]).toString('base64');
     const image = (n: number) => ({ type: 'image', source: { type: 'base64', mediaType: 'image/png', data: png(n) } });
