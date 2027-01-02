@@ -10,14 +10,19 @@ import type {
 } from '@animalabs/membrane';
 import type { BlobReference, StoredContentBlock } from './types/index.js';
 import { blockForWrite } from './well-formed-content.js';
-import { blobKindOf, blobMediaType, imageMediaTypeOfBase64, sniffRasterImageMediaType } from './stored-media.js';
+import { blobKindOf, blobMediaType, documentTokenEstimate, imageMediaTypeOfBase64, sniffRasterImageMediaType } from './stored-media.js';
 
 function canonicalImageMediaTypeFromBase64(data: string, declared: string): string {
   return imageMediaTypeOfBase64(data) ?? declared;
 }
 
-/** The block a blob reads back as, from its base64 data and its reference's media type. */
-function blockFromBlob(kind: BlobReference['originalType'], data: string, mediaType: string): ContentBlock {
+/** The block a blob reads back as, from its base64 data and what its reference keeps. */
+function blockFromBlob(
+  kind: BlobReference['originalType'],
+  data: string,
+  mediaType: string,
+  tokenEstimate?: number,
+): ContentBlock {
   const source: Base64Source = {
     type: 'base64',
     data,
@@ -30,7 +35,7 @@ function blockFromBlob(kind: BlobReference['originalType'], data: string, mediaT
     case 'image':
       return { type: 'image', source } as ImageContent;
     case 'document':
-      return { type: 'document', source } as DocumentContent;
+      return { type: 'document', source, ...(tokenEstimate !== undefined && { tokenEstimate }) } as DocumentContent;
     case 'audio':
       return { type: 'audio', source } as AudioContent;
     case 'video':
@@ -53,8 +58,10 @@ function blockFromBlob(kind: BlobReference['originalType'], data: string, mediaT
  * `{ type, source: { type: 'base64', data, mediaType } }` and nothing else:
  * its data is re-encoded from the decoded bytes, and an image's media type
  * is taken from its bytes' signature where they have one (png, jpeg, gif,
- * webp), any other type staying as declared. A URL image is kept as given,
- * like every other block, which comes back as it was given. This is built
+ * webp), any other type staying as declared. The one exception is a
+ * document's `tokenEstimate`, which comes back where it is a finite number, 0
+ * or more, since the store prices the document at it. A URL image is kept as
+ * given, like every other block, which comes back as it was given. This is built
  * from the same helpers as the store's own write and read, and no option
  * shapes that round trip: `resolveBlobs: false` only skips the read side, and
  * a blob reference never equals this.
@@ -101,7 +108,7 @@ export function blockAsStored(block: ContentBlock): ContentBlock {
   // boundary has refused by name above.
   const bytes = Buffer.from(data, 'base64');
   const type = blobMediaType(kind, mediaType, () => sniffRasterImageMediaType(bytes)) ?? mediaType;
-  return blockFromBlob(kind, bytes.toString('base64'), type);
+  return blockFromBlob(kind, bytes.toString('base64'), type, documentTokenEstimate(block));
 }
 
 /**
@@ -195,7 +202,12 @@ export class BlobManager {
     // blockAsStored, so the store and that export can't disagree.
     const kind = blobKindOf(block);
     if (!kind) return block as StoredContentBlock;
-    return { type: 'blob_ref', ref: this.storeBase64((block as { source: Base64Source }).source, kind) };
+    const ref = this.storeBase64((block as { source: Base64Source }).source, kind);
+    // The one field of a document kept beside its bytes: without it, a stored
+    // document is priced at the flat default whatever its writer counted.
+    const tokenEstimate = kind === 'document' ? documentTokenEstimate(block) : undefined;
+    if (tokenEstimate !== undefined) ref.tokenEstimate = tokenEstimate;
+    return { type: 'blob_ref', ref };
   }
 
   private storeBase64(
@@ -229,7 +241,7 @@ export class BlobManager {
       throw new Error(`Blob not found: ${ref.hash}`);
     }
 
-    return blockFromBlob(ref.originalType, data, ref.mediaType);
+    return blockFromBlob(ref.originalType, data, ref.mediaType, documentTokenEstimate(ref));
   }
 
   /**

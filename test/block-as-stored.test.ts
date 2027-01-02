@@ -48,6 +48,8 @@ const FIXTURES: Array<[string, ContentBlock]> = [
   ['an image whose source is a file', { type: 'image', source: { type: 'file', mediaType: 'image/jpeg', data: b64(PNG) } } as unknown as ContentBlock],
   ['a URL image', { type: 'image', source: { type: 'url', url: 'https://example.com/b.png' }, tokenEstimate: 85 } as ContentBlock],
   ['a document', { type: 'document', source: { type: 'base64', mediaType: 'application/pdf', data: b64(PDF) }, filename: 'a.pdf', rawItem: { type: 'input_file' } } as ContentBlock],
+  ['a document with its token estimate', { type: 'document', source: { type: 'base64', mediaType: 'application/pdf', data: b64(PDF) }, tokenEstimate: 9000, filename: 'a.pdf' } as unknown as ContentBlock],
+  ['a document whose estimate is no count', { type: 'document', source: { type: 'base64', mediaType: 'application/pdf', data: b64(PDF) }, tokenEstimate: -1 } as unknown as ContentBlock],
   ['audio', { type: 'audio', source: { type: 'base64', mediaType: 'audio/wav', data: b64('52494646') }, duration: 2 } as ContentBlock],
   ['video', { type: 'video', source: { type: 'base64', mediaType: 'video/mp4', data: b64('0000001866747970') }, duration: 3 } as ContentBlock],
   ['text', { type: 'text', text: 'plain' }],
@@ -272,6 +274,16 @@ describe('blockAsStored', () => {
     // Only images are relabeled: a document keeps its declared type whatever its bytes.
     const pngAsDocument = { type: 'document', source: { type: 'base64', mediaType: 'application/pdf', data: b64(PNG) } } as ContentBlock;
     assert.equal(typeOf(blockAsStored(pngAsDocument)), 'application/pdf');
+  });
+
+  it("keeps a document's token estimate, where it is a count, and no other media's", () => {
+    const named = (name: string): ContentBlock => FIXTURES.find(([n]) => n === name)![1];
+    const source = { type: 'base64', data: b64(PDF), mediaType: 'application/pdf' };
+    assert.deepStrictEqual(blockAsStored(named('a document with its token estimate')), { type: 'document', source, tokenEstimate: 9000 });
+    assert.deepStrictEqual(blockAsStored(named('a document whose estimate is no count')), { type: 'document', source });
+    for (const name of ['audio', 'video']) {
+      assert.ok(!('tokenEstimate' in blockAsStored({ ...named(name), tokenEstimate: 9000 } as ContentBlock)), name);
+    }
   });
 
   it('keeps inline media as its source alone, with base64 rewritten from the bytes', () => {

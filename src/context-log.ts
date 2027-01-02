@@ -13,6 +13,7 @@ import { MessageStore } from './message-store.js';
 import { MalformedContentError, contentForWrite, malformedContentPlaces, wellFormedContent } from './well-formed-content.js';
 import { storedJson } from './stored-json.js';
 import { imagePrice, isImageBlock } from './inline-images.js';
+import { documentTokenEstimate } from './stored-media.js';
 
 const DEFAULT_CONTEXT_STATE_ID = 'context';
 
@@ -340,7 +341,8 @@ export class ContextLog {
         return block.tokenEstimate ?? 1600; // ~1568px image ≈ 1600 tokens (Anthropic)
       case 'generated_image': // as MessageStore prices it: an image without a stamp
         return 1600;
-      case 'document':
+      case 'document': // as MessageStore prices it
+        return documentTokenEstimate(block) ?? 1000;
       case 'audio':
       case 'video':
         return 1000;

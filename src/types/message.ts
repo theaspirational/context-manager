@@ -135,6 +135,8 @@ export interface BlobReference {
   mediaType: string;
   /** Original content block type */
   originalType: 'image' | 'document' | 'audio' | 'video';
+  /** The `tokenEstimate` of the document this refers to, where its writer gave one */
+  tokenEstimate?: number;
 }
 
 /**

@@ -23,6 +23,7 @@ import { BlobManager } from './blob-manager.js';
 import { bodyBoundsIn, bodyEnd, bodyStart, continuesBody } from './body-runs.js';
 import { contentForWrite, wellFormedContent } from './well-formed-content.js';
 import { imagePrice, isImageBlock } from './inline-images.js';
+import { documentTokenEstimate } from './stored-media.js';
 import { storedJson } from './stored-json.js';
 
 /** Whether content, written or stored, holds a top-level block of `type`; content that isn't an array holds none. */
@@ -1568,6 +1569,8 @@ export class MessageStore {
       case 'generated_image':
         return 1600;
       case 'document':
+        // Only the block's writer can know what it holds, such as its pages.
+        return documentTokenEstimate(block) ?? 1000;
       case 'audio':
       case 'video':
         return 1000; // Default estimate for media

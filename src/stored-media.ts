@@ -1,9 +1,9 @@
 /**
  * Which blocks the store keeps as blobs, the media type a blob is written
- * under, and what of a source the store can't keep: one rule each, shared by
- * the store's write (blob-manager.ts) and the write boundary
- * (well-formed-content.ts), so the boundary refuses exactly what the store's
- * own write refuses.
+ * under, what else of the block it keeps, and what of a source the store can't
+ * keep: one rule each, shared by the store's write (blob-manager.ts) and the
+ * write boundary (well-formed-content.ts), so the boundary refuses exactly what
+ * the store's own write refuses.
  */
 
 import type { ContentBlock } from '@animalabs/membrane';
@@ -68,6 +68,17 @@ export function blobKindOf(block: ContentBlock): BlobReference['originalType'] |
     default:
       return null;
   }
+}
+
+/**
+ * The `tokenEstimate` a document block carries, or a stored reference to one
+ * does: its writer's count of what it costs, before calibration. Undefined
+ * without one that is a finite number, 0 or more. membrane's DocumentContent
+ * declares no such field.
+ */
+export function documentTokenEstimate(holder: object): number | undefined {
+  const stamp = (holder as { tokenEstimate?: unknown }).tokenEstimate;
+  return typeof stamp === 'number' && Number.isFinite(stamp) && stamp >= 0 ? stamp : undefined;
 }
 
 /**
