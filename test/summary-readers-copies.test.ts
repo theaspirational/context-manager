@@ -58,6 +58,7 @@ const ENTRY_CHANGES: Change<SummaryEntry>[] = [
   ['content', (summary) => { summary.content = 'changed by a caller'; }],
   ['sourceIds', (summary) => { summary.sourceIds.splice(0, summary.sourceIds.length, 'gone'); }],
   ['sourceRange', (summary) => { Object.assign(summary.sourceRange, { first: 'gone', last: 'gone' }); }],
+  ['id', (summary) => { summary.id = 'renamed'; }],
 ];
 
 const LISTED_CHANGES: Change<TimeRangeSummaryEntry>[] = [
