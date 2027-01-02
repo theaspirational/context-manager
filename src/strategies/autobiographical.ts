@@ -1915,6 +1915,14 @@ interface CompressionPreparation extends PreparationCounts {
   request: NormalizedRequest;
 }
 
+/** What one serialization of a compression request tells of it, without the text. */
+interface CompressionRequestMeasure {
+  /** sha256Json of the request. */
+  hash: string;
+  jsonChars: number;
+  jsonBytes: number;
+}
+
 interface RecallCurveVariant {
   parent: SummaryEntry;
   children: SummaryEntry[];
@@ -3827,6 +3835,9 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       return await membrane.complete(request, { formatter: this.nativeFormatter, signal: call.signal });
     } finally {
       this.callsOut.delete(call);
+      // The host's hooks and adapter are handed the request itself, whose
+      // blocks other requests share, and can change it while the call is out.
+      this.compressionRequestMeasures = new WeakMap();
     }
   }
 
@@ -5129,17 +5140,49 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     failed: { request: NormalizedRequest; latencyMs: number },
   ): Pick<CompressionAttemptTrace, 'requestHash' | 'messageCount' | 'estimatedTokens' | 'latencyMs'> {
     return {
-      requestHash: sha256Json(failed.request),
+      requestHash: this.measureCompressionRequest(failed.request).hash,
       messageCount: failed.request.messages.length,
       estimatedTokens: this.estimateCompressionRequestTokens(failed.request),
       latencyMs: failed.latencyMs,
     };
   }
 
+  /** The requests measured since a provider call last came back (callProvider). */
+  private compressionRequestMeasures = new WeakMap<NormalizedRequest, CompressionRequestMeasure>();
+
+  /**
+   * A compression request's hash and size. A request carries every summary it
+   * recalls, so serializing one costs as much as all their text, and the L1
+   * ladder asks for these several times between two calls: each request object
+   * is serialized once, and measured again only after a provider call has come
+   * back, which can have changed it. Nothing else may change a request once
+   * it's measured. A copy, as preparing a retry makes, is measured on its own.
+   */
+  private measureCompressionRequest(request: NormalizedRequest): CompressionRequestMeasure {
+    const known = this.compressionRequestMeasures.get(request);
+    if (known) return known;
+    // Serialize the COMPLETE normalized request rather than maintaining a
+    // hand-picked field list that can silently fall behind Membrane's request
+    // type. Every enumerable field actually dispatched is therefore counted,
+    // including generation config, participant/streaming controls, tools,
+    // provider params, raw blocks, and future normalized fields.
+    const serialized = JSON.stringify(request);
+    if (typeof serialized !== 'string') {
+      throw new Error('Compression request is not serializable');
+    }
+    const measure: CompressionRequestMeasure = {
+      hash: createHash('sha256').update(serialized, 'utf8').digest('hex'),
+      jsonChars: serialized.length,
+      jsonBytes: Buffer.byteLength(serialized, 'utf8'),
+    };
+    this.compressionRequestMeasures.set(request, measure);
+    return measure;
+  }
+
   private estimateCompressionRequestTokens(request: NormalizedRequest): number {
     // Metadata-only observability and a conservative budget check. The ordinary
     // formatter/provider remains authoritative for rendered token accounting.
-    return Math.ceil(JSON.stringify(request).length / 4);
+    return Math.ceil(this.measureCompressionRequest(request).jsonChars / 4);
   }
 
   /**
@@ -5153,28 +5196,27 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    *   - a block whose rawItem outweighs its fields, on the Responses API
    *     route, which sends the item: the item's own overhead, such as its id
    *     and status, unmeasured.
+   * Only a block its route sends otherwise is serialized here: the rest count
+   * in the sent form's JSON as in the request's own.
    */
   private sentBoundTokens(request: NormalizedRequest): number {
-    return this.compressionRequestInputBoundTokens({
-      ...request,
-      messages: request.messages.map((m) => ({ ...m, content: m.content.map(sentForm) })),
-    });
+    const jsonBytes = (block: ContentBlock): number => Buffer.byteLength(JSON.stringify(block), 'utf8');
+    let unsentBytes = 0;
+    for (const message of request.messages) {
+      for (const block of message.content) {
+        const sent = sentForm(block);
+        if (sent !== block) unsentBytes += jsonBytes(block) - jsonBytes(sent);
+      }
+    }
+    return this.compressionRequestInputBoundTokens(request) - unsentBytes;
   }
 
   private compressionRequestInputBoundTokens(request: NormalizedRequest): number {
-    // Serialize the COMPLETE normalized request rather than maintaining a
-    // hand-picked field list that can silently fall behind Membrane's request
-    // type. Every enumerable field actually dispatched is therefore counted,
-    // including generation config, participant/streaming controls, tools,
-    // provider params, raw blocks, and future normalized fields. UTF-8 bytes
-    // conservatively dominate ordinary tokenizer vocabulary pieces. The fixed
-    // and per-message reserve covers formatter/provider role envelopes and
-    // special tokens that are not represented by normalized JSON itself.
-    const serialized = JSON.stringify(request);
-    if (typeof serialized !== 'string') {
-      throw new Error('Compression request is not serializable');
-    }
-    return Buffer.byteLength(serialized, 'utf8') + 512 + request.messages.length * 128;
+    // The complete request's JSON (measureCompressionRequest) in UTF-8 bytes,
+    // which conservatively dominate ordinary tokenizer vocabulary pieces. The
+    // fixed and per-message reserve covers formatter/provider role envelopes
+    // and special tokens that are not represented by normalized JSON itself.
+    return this.measureCompressionRequest(request).jsonBytes + 512 + request.messages.length * 128;
   }
 
   private refusalCategory(response: NormalizedResponse): string | undefined {
@@ -5544,7 +5586,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
           children,
           leafCoverageHash,
           request: preparedRequest,
-          requestHash: sha256Json(preparedRequest),
+          requestHash: this.measureCompressionRequest(preparedRequest).hash,
           deterministicInputBoundTokens: this.compressionRequestInputBoundTokens(preparedRequest),
         });
       } catch {
@@ -13341,9 +13383,9 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     // Retain the exact prepared canonical request and authored frontier. Variants are
     // derived solely by replacing one isolated recall pair; the canonical call
     // below is always issued first and is never rebuilt through fallback code.
-    const canonicalRequestHash = sha256Json(request);
+    const canonicalRequestHash = this.measureCompressionRequest(request).hash;
     const sourceOnlyFallbackRequestHash = sourceOnlyFallbackRequest
-      ? sha256Json(sourceOnlyFallbackRequest)
+      ? this.measureCompressionRequest(sourceOnlyFallbackRequest).hash
       : undefined;
     const variants = this.buildRecallCurveVariants(
       authoredRequest,
@@ -13694,15 +13736,14 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         let attemptHash: string;
         let plannedTrace: Pick<CompressionAttemptTrace, 'requestHash' | 'messageCount' | 'estimatedTokens'> | undefined;
         {
-          // Reuse the required carrier-identity serialization for the log-only
-          // snapshot, before hooks can mutate the plan. Retain only scalars.
-          const attemptJson = JSON.stringify(attemptRequest);
-          attemptHash = createHash('sha256').update(attemptJson, 'utf8').digest('hex');
+          // Measured before hooks can mutate the plan; the log-only snapshot
+          // retains only scalars.
+          attemptHash = this.measureCompressionRequest(attemptRequest).hash;
           if (process.env.CONTEXT_MANAGER_COMPRESSION_LOG) withCompressionLog(() => {
             plannedTrace = {
               requestHash: attemptHash,
               messageCount: attemptRequest.messages.length,
-              estimatedTokens: Math.ceil(attemptJson.length / 4),
+              estimatedTokens: this.estimateCompressionRequestTokens(attemptRequest),
             };
           }, this.ns, `compression planned-attempt diagnostic failed: rung=${curveLabel} chunk=${quarantineRecord.chunkSourceHash}`);
         }
@@ -13826,7 +13867,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
           ...(expandedParentId ? { expandedParentId } : {}),
           ...(expandedChildIds ? { expandedChildIds } : {}),
           leafCoverageHash,
-          requestHash: sha256Json(acceptedRequest),
+          requestHash: this.measureCompressionRequest(acceptedRequest).hash,
           messageCount: acceptedRequest.messages.length,
           estimatedTokens: this.estimateCompressionRequestTokens(acceptedRequest),
           renderedTokens: this.compressionResponseInputTokens(response),
@@ -14305,7 +14346,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
           `[autobiographical] canonical L1 mint rejected on tool_use — retrying once with no-tools instruction`,
         );
         const noToolsRequest = withNoToolsLine(request);
-        const noToolsHash = sha256Json(noToolsRequest);
+        const noToolsHash = this.measureCompressionRequest(noToolsRequest).hash;
         const retryStep = await ladderStep('canonical-no-tools', noToolsHash, () => runAttempt(
           noToolsRequest,
           'canonical-no-tools',
@@ -14348,7 +14389,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
             `[autobiographical] no-tools retry also rejected on tool_use — escalating to tools-less request`,
           );
           const toolslessRequest = withoutToolsParam(withNoToolsLine(request));
-          const toolslessHash = sha256Json(toolslessRequest);
+          const toolslessHash = this.measureCompressionRequest(toolslessRequest).hash;
           const toolslessStep = await ladderStep('canonical-toolless', toolslessHash, () => runAttempt(
             toolslessRequest,
             'canonical-toolless',
@@ -14442,7 +14483,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         ): Promise<void> => {
           // Hashed as prepared; runAttempt logs what was replaced as it sends it.
           hoistedRequest = this.prepareCompressionAhead(hoistedRequest);
-          const requestHash = sha256Json(hoistedRequest);
+          const requestHash = this.measureCompressionRequest(hoistedRequest).hash;
           const admission = this.compressionAdmission(
             base.request,
             hoistedRequest,
@@ -14680,7 +14721,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         let sourceOnlyOutcome: CompressionAttemptOutcome | 'incomplete' | undefined;
         if (!fallbackResponse && sourceOnlyFallbackRequest) {
           const curveLabel = 'source-only-final';
-          const requestHash = sha256Json(sourceOnlyFallbackRequest);
+          const requestHash = this.measureCompressionRequest(sourceOnlyFallbackRequest).hash;
           const result = await ladderStep(curveLabel, requestHash, () => runAttempt(
             sourceOnlyFallbackRequest!, curveLabel, [], [],
             sha256Json(chunk.messages.map((message) => message.id)),
@@ -14757,7 +14798,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         ) {
           const curveLabel = 'fallback-model';
           const fallbackModelRequest: NormalizedRequest = { ...request, config: { ...request.config, model: fallbackModel } };
-          const requestHash = sha256Json(fallbackModelRequest);
+          const requestHash = this.measureCompressionRequest(fallbackModelRequest).hash;
           if (!knownOutcomes.has(`${curveLabel}\u0000${requestHash}`)) {
             this.diag.warn(
               `[autobiographical] L1 compression of chunk ${chunk.index} refused on every rung by ${model}: ` +
@@ -15228,9 +15269,9 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       // Only the canonical stage's answer can be empty here: a later rung's
       // counts only with text (assessRungAnswer, and split-stitch's own check
       // of each piece).
-      const proseRequest = withPlainProseLine(request);
-      const proseRequestHash = sha256Json(proseRequest);
       if (!summaryText.trim()) {
+        const proseRequest = withPlainProseLine(request);
+        const proseRequestHash = this.measureCompressionRequest(proseRequest).hash;
         // The canonical answered, but with nothing usable: a deterministic
         // answer like any other, kept so a resumed ladder never pays for it
         // again. The plain-prose retry is then a rung of the same ladder: its

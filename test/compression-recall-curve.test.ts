@@ -4501,13 +4501,13 @@ describe('tool-prose hoist admission', () => {
           const mock = flexibleMembrane([{ stop: 'end_turn', text: 'a memory' }]);
           const fx = await fixture(mock.membrane, options('expansion', 1_000_000));
           const seam = fx.strategy as unknown as {
-            prepareCompressionCandidate(request: NormalizedRequest, label: string): NormalizedRequest;
+            prepareCompressionRequest(request: NormalizedRequest): { request: NormalizedRequest };
           };
-          const prepare = seam.prepareCompressionCandidate;
+          const prepare = seam.prepareCompressionRequest;
           let serializations = 0;
-          seam.prepareCompressionCandidate = function (request, label) {
-            const prepared = prepare.call(this, request, label);
-            Object.defineProperty(prepared, 'serializationProbe', {
+          seam.prepareCompressionRequest = function (request) {
+            const prepared = prepare.call(this, request);
+            Object.defineProperty(prepared.request, 'serializationProbe', {
               configurable: true, enumerable: true,
               get() { serializations++; return undefined; },
             });
@@ -4882,7 +4882,7 @@ describe('tool-prose hoist admission', () => {
           assert.equal(mock.calls.length, 3);
           assert.equal(strippedDispatch, true);
           assert.equal(fx.target.compressed, true);
-          assert.equal(serializations, 2, 'only the success trace hash and token estimate serialize the stripped request');
+          assert.equal(serializations, 1, 'only the success trace serializes the stripped request, once');
         } finally {
           JSON.stringify = stringify;
           if (previous === undefined) delete process.env.CONTEXT_MANAGER_COMPRESSION_LOG;
