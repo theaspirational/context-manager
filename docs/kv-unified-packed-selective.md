@@ -139,9 +139,11 @@ The replay counts the recent window in tokens at every prefix. Where the
 strategy holds the store's window at its last chunk instead, past the head
 window, `scripts/export-kv-replay-metadata.mjs` refuses the store and names a
 `recentWindowTokens` setting to use for both the capture and the export. After
-a token calibration fell, that setting can be refused once more, with a lower
-one. Only the whole store is checked: a window held at an earlier prefix is
-still replayed by its count.
+a token calibration fell, that setting can be refused again, with a lower one,
+several times over: repeat until the export passes. The setting that passes can
+be far below the configured one, and the replay then measures that window. Only
+the whole store is checked: a window held at an earlier prefix is still
+replayed by its count.
 
 ### 500-message replay
 
