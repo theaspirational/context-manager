@@ -189,19 +189,26 @@ describe('an answer that is not kept is recorded alike on the canonical rung and
     }
   });
 
-  it("the compression log's attempt line says the same", async () => {
+  it("the compression log's attempt lines say the same", async () => {
     const logPath = `${freshPath()}-trace.jsonl`;
     paths.push(logPath);
     const previous = process.env.CONTEXT_MANAGER_COMPRESSION_LOG;
     process.env.CONTEXT_MANAGER_COMPRESSION_LOG = logPath;
     try {
-      const fx = await ladder([NO_STOP_REASON]);
-      await fx.attempt();
-      const attempt = readFileSync(logPath, 'utf8').trim().split('\n').map((line) => JSON.parse(line))
-        .find((entry) => entry.event === 'compression:attempt');
-      assert.equal(attempt.metadata.outcome, 'provider_error');
-      assert.equal(attempt.metadata.errorType, 'malformed_response');
-      await fx.manager.close();
+      // An end_turn answer's lines are settled only once its text is read.
+      for (const given of [NO_STOP_REASON, MALFORMED_END_TURN]) {
+        const fx = await ladder([given]);
+        await fx.attempt();
+        await fx.manager.close();
+      }
+      const attempts = readFileSync(logPath, 'utf8').trim().split('\n').map((line) => JSON.parse(line))
+        .filter((entry) => entry.event === 'compression:attempt')
+        .map(({ metadata }) => [metadata.curveLabel, metadata.outcome, metadata.errorType]);
+      assert.deepEqual(attempts, [
+        ['canonical', 'provider_error', 'malformed_response'],
+        ['canonical', 'provider_error', 'malformed_content_block'],
+        ['canonical-plain-prose', 'provider_error', 'malformed_content_block'],
+      ]);
     } finally {
       if (previous === undefined) delete process.env.CONTEXT_MANAGER_COMPRESSION_LOG;
       else process.env.CONTEXT_MANAGER_COMPRESSION_LOG = previous;
