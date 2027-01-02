@@ -479,20 +479,27 @@ describe("the strategy never takes its list for the store's where the two differ
     });
   }
 
-  it('a chunk record marked where the stored records cannot be read', async (t) => {
-    const { manager, store, strategy } = await open(t, 1000);
-    await take(manager, 20);
-    const chunks = strategy as unknown as {
-      chunkRecords: Array<{ id: string }>;
-      markChunkRecordCompressed(recordId: string, summaryId: string): void;
-    };
-    const held = () => inside(strategy).heldList('default/autobio:chunks', chunks.chunkRecords);
-    assert.equal(held(), true, 'premise: the records are held');
-    const read = store.getStateJson;
-    store.getStateJson = () => { throw new Error('zz no read'); };
-    try { assert.throws(() => chunks.markChunkRecordCompressed(chunks.chunkRecords[0]!.id, 'L1-999'), /zz no read/); } finally { store.getStateJson = read; }
-    assert.equal(held(), false);
-  });
+  for (const [what, spoil, error] of [
+    ['where the stored records cannot be read', (store: JsStore) => { store.getStateJson = () => { throw new Error('zz no read'); }; }, /zz no read/],
+    // A load gives a BigInt for a very large integer.
+    ['that cannot be made JSON', (_store: JsStore, record: object) => { Object.assign(record, { extra: 1n }); }, TypeError],
+  ] as const) {
+    it(`a mark of a chunk record ${what}`, async (t) => {
+      const { manager, store, strategy } = await open(t, 1000);
+      await take(manager, 20);
+      const chunks = strategy as unknown as {
+        chunkRecords: Array<{ id: string }>;
+        markChunkRecordCompressed(recordId: string, summaryId: string): void;
+      };
+      const held = () => inside(strategy).heldList('default/autobio:chunks', chunks.chunkRecords);
+      assert.equal(held(), true, 'premise: the records are held');
+      const record = chunks.chunkRecords[0]!;
+      const read = store.getStateJson;
+      spoil(store, record);
+      try { assert.throws(() => chunks.markChunkRecordCompressed(record.id, 'L1-999'), error); } finally { store.getStateJson = read; }
+      assert.equal(held(), false);
+    });
+  }
 
   // The store gives null as the revision of a list never written. A read that fails gives none, which isn't that.
   for (const [when, fails, run] of [
