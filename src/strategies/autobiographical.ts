@@ -517,8 +517,8 @@ class CompressionModelBlocked extends Error {
 function compressionFailureKind(error: unknown): CompressionFailureKind {
   // A host's withdrawal is no outcome of the call, as an abort is none: it is
   // rethrown with nothing recorded, and the work keeps its place. So is a
-  // hold's stop, which made no call.
-  if (isCompressionWithdrawn(error) || error instanceof CompressionHoldDiscard) return 'abort';
+  // hold's stop, and an edit's, which made no call.
+  if (isCompressionWithdrawn(error) || error instanceof CompressionHoldDiscard || error instanceof CompressionEditDiscard) return 'abort';
   if (error instanceof Error && error.name === 'AbortError') return 'abort';
   if (isCompressionPolicyBlock(error)) return 'rejection';
   const type = compressionErrorType(error);
@@ -1246,8 +1246,9 @@ type CompressionAttemptOutcome =
  * next tick with no attempt accounting).
  */
 /**
- * A merge whose result or retry a compression hold keeps out. No failure
- * is counted or paused: the entry stays queued for the hold's release.
+ * A merge whose result or retry a compression hold keeps out, or an edit of a
+ * message its request showed raw. No failure is counted or paused: the entry
+ * stays queued, for the hold's release or to be asked for from the new text.
  */
 class MergeHoldDiscard extends Error {
   override name = 'MergeHoldDiscard';
@@ -1259,6 +1260,15 @@ class MergeHoldDiscard extends Error {
  */
 class CompressionHoldDiscard extends Error {
   override name = 'CompressionHoldDiscard';
+}
+
+/**
+ * A message of an L1's chunk was edited while its ladder ran: the ladder
+ * makes no further call, writes no summary of the old text and quarantines
+ * nothing, and the chunk is cut again from the store. No failure.
+ */
+class CompressionEditDiscard extends Error {
+  override name = 'CompressionEditDiscard';
 }
 
 class SummariesAcrossWindows extends Error {
@@ -1878,8 +1888,9 @@ interface LoadedBranchIdentity extends CompressionOperationBranch {
 interface CompressionInFlightResult {
   error?: unknown;
   /** The producer's strategy generation moved (a detach or a
-   *  reinitialization) before it settled. It may have written nothing, so a
-   *  waiter still current that finds neither an L1 nor a quarantine of the
+   *  reinitialization) before it settled, or it threw its work away for an
+   *  edit of the chunk (CompressionEditDiscard). It may have written nothing,
+   *  so a waiter still current that finds neither an L1 nor a quarantine of the
    *  request family hands the chunk back to its tick (onJoinedWorkDiscarded),
    *  to start at a later scan. */
   discarded?: boolean;
@@ -10291,11 +10302,19 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       // Resolve against the current queue: a rebuild may renumber chunks or
       // withdraw one (e.g. holdback). Never resurrect withdrawn work or use a
       // stale chunk object. Newly queued source identities wait for next tick.
-      const queueIndex = this.compressionQueue.findIndex((index) => {
+      const findQueued = (): number => this.compressionQueue.findIndex((index) => {
         const chunk = this.chunks[index];
         return chunk !== undefined && this.chunkKey(chunk) === key;
       });
+      let queueIndex = findQueued();
       if (queueIndex < 0) continue;
+      // An edit tells the strategy nothing: a chunk cut before one is cut
+      // again, so its request carries the text the store holds.
+      if (this.messagesEditedSince(this.chunks[this.compressionQueue[queueIndex]!]!.messages, ctx.messageStore).length > 0) {
+        this.rebuildChunks(ctx.messageStore);
+        queueIndex = findQueued();
+        if (queueIndex < 0) continue;
+      }
       // A chunk whose split-stitch rung waits for its call window stays
       // queued and lets the work behind it run.
       const notBefore = this.compressionNotBefore.get(key);
@@ -10413,9 +10432,9 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       if (!this.isCompressionBranchCurrent(sourceBranch)) return;
       if (joinedWorkDiscarded) {
         // The work this compression joined was thrown away, its strategy let
-        // go of, and nothing here asked the provider. The chunk goes back at
-        // the head, unless a rebuild during the wait re-decided it, and the
-        // scan goes on to the work behind it, as after a joined call's split
+        // go of or the chunk edited, and nothing here asked the provider. The
+        // chunk goes back at the head, unless a rebuild during the wait
+        // re-decided it, and the scan goes on to the work behind it, as after a joined call's split
         // window wait: the next scan starts the chunk through the gates above.
         this.requeuePendingChunk(key, 'head', this.compressionQueueGeneration !== queueGeneration);
         continue;
@@ -10567,9 +10586,10 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         // pre-existing semantics: rethrow, entry stays queued, next tick
         // retries with no attempt accounting.
         if (error instanceof MergeHoldDiscard) {
-          // A new hold keeps the result or the retry out. No pause or
-          // attempt is recorded, and the entry waits at the head for
-          // release. End any failure run on the now-held request.
+          // A new hold, or an edit, keeps the result or the retry out. No
+          // pause or attempt is recorded, and the entry waits at the head,
+          // for the release or the next tick. End any failure run on the
+          // now-held or outdated request.
           if (!this.isCompressionBranchCurrent(sourceBranch)) return;
           this.mergeFailureOrder.delete(mergeFailureKey(merge));
           this.mergeFailureRuns.delete(mergeFailureKey(merge));
@@ -12488,8 +12508,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     // on it (endChunkFailureRuns).
     onRequestStopped?: () => void,
     // The work this compression joined was thrown away, its strategy let go
-    // of, and left no L1 and no quarantine: no call was made here, and the
-    // chunk is still to do. tick puts it back at the head of its queue,
+    // of or the chunk edited, and left no L1 and no quarantine: no call was
+    // made here, and the chunk is still to do. tick puts it back at the head of its queue,
     // unless a rebuild during the wait decided otherwise. An override that
     // doesn't pass it on leaves the chunk to the next rebuild, as a return
     // that made no call does.
@@ -12794,6 +12814,10 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     // delete) while the chunk holding it waits in the queue. -1 only when
     // none of its messages is left (startInStore).
     const chunkStartIdx = this.startInStore(chunk.messages.map((m) => m.id), messageOrder);
+    // The chunk's messages as the store holds them now, which an edit during
+    // the work is told by (requireChunkCurrent). Not the chunk's own copies:
+    // an override may compress other text than the store's.
+    const storedAtStart = chunk.messages.flatMap((m) => allMessages[messageOrder.get(m.id) ?? -1] ?? []);
     // The head as of the chunk (headAsOf): after a head-window reset, history
     // from before it is given the head it followed, not the new topic's, which
     // came after it. Clipped at a hold there, as before.
@@ -13461,9 +13485,9 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         return;
       }
       // Past the checks above, a producer whose strategy was let go of
-      // (detached, or reinitialized) left no L1 for this chunk, and the
-      // ledger holds no quarantine of its request family. The chunk goes
-      // back to tick, which starts it at its next scan through its own gates,
+      // (detached, or reinitialized), or whose chunk was edited, left no L1
+      // for this chunk, and the ledger holds no quarantine of its request
+      // family. The chunk goes back to tick, which starts it at its next scan through its own gates,
       // from the chunk its table holds then: a rebuild during the wait may
       // have replaced this one or withdrawn it.
       if (result.discarded) onJoinedWorkDiscarded?.();
@@ -13575,6 +13599,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     let inFlightError: unknown;
     /** The ladder stopped for a policy block, to run again on the fallback model, which settles the in-flight call. */
     let blockedRerun: CompressionModelBlocked | undefined;
+    /** The work was thrown away because a message of the chunk was edited. */
+    let chunkEdited = false;
     /**
      * Accepted attempt requests by their `requestHash`, so the one that
      * authored the summary can be persisted as a preimage once the
@@ -13595,14 +13621,28 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     let stitchedFoldRequestHashes: string[] | undefined;
 
     try {
+      /** Throws where a message of the chunk was edited since the work began (requireChunkCurrent). */
+      const requireUnedited = (): void => {
+        const edited = this.externalWork ? [] : this.messagesEditedSince(storedAtStart, ctx.messageStore);
+        if (edited.length === 0) return;
+        this.diag.warn(
+          `[autobiographical] message(s) [${edited.join(', ')}] of the chunk were edited mid-request: ` +
+            'nothing is written from the old text, and the chunk is compressed again from the new',
+        );
+        throw new CompressionEditDiscard('chunk edited mid-request');
+      };
       /**
-       * Throws where a hold was placed on the chunk's span since tick looked:
-       * asked before each call and before an exhaustion, either of which
-       * would act on the held message. Work an operator runs (externalWork)
-       * sends nothing to a provider.
+       * Throws where a hold was placed on the chunk's span since tick looked,
+       * or a message of the chunk was edited since the work began, which a hold
+       * released meanwhile no longer shows: asked before each call and before
+       * an exhaustion, either of which would act on the held message or the
+       * old text, and before the summary is written. Work an operator runs
+       * (externalWork) sends nothing to a provider, and its text answers the
+       * request exported for it.
        */
-      const requireUnheld = (): void => {
-        if (this.externalWork || !this.chunkHasHeldMessage(chunk, this.holdBlockedIds(ctx.messageStore))) return;
+      const requireChunkCurrent = (): void => {
+        if (this.externalWork) return;
+        if (!this.chunkHasHeldMessage(chunk, this.holdBlockedIds(ctx.messageStore))) return requireUnedited();
         this.diag.warn(
           '[autobiographical] a compression hold was placed on the chunk\'s span mid-request: ' +
             'no further call and no quarantine until it is released',
@@ -13630,7 +13670,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
             name: 'CompressionBranchDiscard',
           });
         }
-        requireUnheld();
+        requireChunkCurrent();
         // Not sent: a provider blocked the chunk for this model. The rung is
         // answered as the block was (ladderStep, the split rung's pieces).
         const attemptModel = this.compressionRequestModel(attemptRequest);
@@ -13753,7 +13793,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
           // Stripping removes only blocks and the messages it empties, so the
           // prepared request stays prepared.
           failedAttempt = undefined;
-          requireUnheld();
+          requireChunkCurrent();
           acceptedRequest = stripReasoningFromRequest(attemptRequest);
           attemptStripped = true;
           try {
@@ -13883,8 +13923,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       const spanInWindow = (): boolean => {
         if (this._spanLeftWindow.has(chunk) || this.spanLetGoElsewhere(chunk, recordSources, ctx, spanOrdinals)) return false;
         // Both exhaustions ask this under the lock, which a hold can be
-        // placed while they await: it stops them here.
-        requireUnheld();
+        // placed, or an edit made, while they await: it stops them here.
+        requireChunkCurrent();
         return true;
       };
       /** The opt-in compression log's line for an exhaustion, at either exit: the record the ladder wrote. */
@@ -13948,6 +13988,10 @@ export class AutobiographicalStrategy implements ResettableStrategy {
        * refusal, and the ladder goes on without that model.
        */
       const noteModelBlocked = (error: unknown): void => {
+        // The block is kept by the chunk's message ids, so one of a text
+        // edited since would keep the new text from the model too. A hold
+        // alone changes no text, and the block stands.
+        requireUnedited();
         policyBlocked = true;
         const blockedModel = (error !== null && typeof error === 'object' ? dispatchedCompressionModel.get(error) : undefined) ?? model;
         if (blockedModels.has(blockedModel)) return;
@@ -15249,7 +15293,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       // Leave the chunk raw rather than poisoning memory with an empty summary.
       if (!summaryText.trim()) {
         if (this.spanLeftWindowMidRequest(chunk)) return;
-        requireUnheld();
+        requireChunkCurrent();
         this.diag.warn(`[autobiographical] empty L1 summary for chunk of ${chunk.messages.length} msgs — quarantining (chunk stays raw)`);
         // Durable accounting (cm #55): without it, an all-thinking chunk
         // that survived the prose retry was re-attempted on every
@@ -15319,6 +15363,10 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         await this.clearQuarantineForCompressedChunk(chunk, sourceBranch);
         return;
       }
+
+      // A message of the chunk edited while the request was in flight, under
+      // a hold already released or none: the summary is of the old text.
+      requireChunkCurrent();
 
       const messageIds = chunk.messages.map(m => m.id);
       const entry: SummaryEntry = {
@@ -15423,6 +15471,13 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       if (error instanceof Error && error.name === 'CompressionBranchDiscard') return;
       // The chunk stays uncompressed and is re-queued when the hold is released.
       if (error instanceof CompressionHoldDiscard) return;
+      // An edit tells the strategy nothing, so the chunk is cut again here,
+      // from the store's text, which queues it.
+      if (error instanceof CompressionEditDiscard) {
+        chunkEdited = true;
+        this.rebuildChunks(ctx.messageStore);
+        return;
+      }
       // No failure: compressChunkHierarchical runs the chunk again on the
       // fallback model, and settles this call's waiters with that run's end.
       if (error instanceof CompressionModelBlocked) {
@@ -15473,7 +15528,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       if (blockedRerun) blockedRerun.settleJoined = settleInFlight;
       else settleInFlight({
         ...(inFlightError !== undefined ? { error: inFlightError, membrane: ctx.membrane } : {}),
-        ...(inFlightError === undefined && this.compressionBranchGeneration !== sourceBranch.strategyGeneration
+        ...(inFlightError === undefined && (chunkEdited || this.compressionBranchGeneration !== sourceBranch.strategyGeneration)
           ? { discarded: true }
           : {}),
       });
@@ -16063,7 +16118,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    * the entry from that queue, if it holds it. Any answer
    * from the provider resumes the lane, a refusal included, but only a
    * written merge is a landing (noteCompressionLanded). A hold placed on the
-   * span during the call keeps a valid answer out (MergeHoldDiscard).
+   * span during the call keeps a valid answer out (MergeHoldDiscard); an edit
+   * of a message under the sources that the request showed raw, any answer.
    */
   protected async executeMerge(
     targetLevel: SummaryLevel,
@@ -16478,6 +16534,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         sources: sourceIds,
       }, this.ns);
     }
+    // The sources' messages shown raw, as sent (requireUnchanged).
+    const rawShown: StoredMessage[] = [];
     for (const src of sources) {
       if (refusalFallback) {
         // Emit the source itself as a recall pair, whatever its level.
@@ -16495,6 +16553,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
           const m = messageById.get(messageId);
           if (m) {
             llmMessages.push({ participant: m.participant, content: compressionInputContent(m.content) });
+            rawShown.push(m);
           }
         }
       } else {
@@ -16736,11 +16795,20 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       logDiscardReason = 'stale_branch';
       return true;
     };
-    const requireUnheld = (): void => {
+    const requireUnedited = (): void => {
+      // An operator's text (externalWork) answers the request exported for it.
+      const edited = this.externalWork ? [] : this.messagesEditedSince(rawShown, ctx.messageStore);
+      if (edited.length > 0) {
+        logDiscardReason = 'source_edited';
+        throw new MergeHoldDiscard(`L${targetLevel} merge deferred: message(s) [${edited.join(', ')}] under it, which its request shows raw, were edited since; the merge stays queued, to be asked for from the new text`);
+      }
+    };
+    const requireUnchanged = (): void => {
       if (this.mergeBlockedByHold(sourceIds, ctx.messageStore)) {
         logDiscardReason = 'compression_hold';
-        throw new MergeHoldDiscard(`L${targetLevel} merge deferred: a compression hold was placed on its span`);
+        throw new MergeHoldDiscard(`L${targetLevel} merge deferred: a compression hold was placed on its span; the merge stays queued until the hold is released`);
       }
+      requireUnedited();
     };
     const mergeStillCurrent = (outcome: string, checkHold = true, refusedAlone?: MergeAsk): boolean => {
       if (!this.isCompressionBranchCurrent(sourceBranch)) {
@@ -16751,15 +16819,19 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         logDiscardReason = 'superseded_sources';
         return false;
       }
-      if (checkHold) requireUnheld();
+      if (checkHold) requireUnchanged();
       return sourcesRunnable(outcome, false, refusedAlone);
     };
-    const rejectedObsolete = (error: unknown): boolean =>
-      compressionFailureKind(error) === 'rejection' &&
-      !mergeStillCurrent(
+    const rejectedObsolete = (error: unknown): boolean => {
+      if (compressionFailureKind(error) !== 'rejection') return false;
+      if (!mergeStillCurrent(
         'its rejection is not counted, and nothing is written', false,
         isCompressionPolicyBlock(error) || compressionErrorType(error) === 'safety' ? askedAlone : undefined,
-      );
+      )) return true;
+      // A rejection of the old text says nothing about the new one.
+      requireUnedited();
+      return false;
+    };
     // Preparing the request can run a subclass's prepareCompressionRequest(),
     // so the currency is checked again just before the call, as each L1
     // attempt checks it: a generation ended there makes no call.
@@ -16802,7 +16874,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         ) throw error;
         // A carrier rejection still has a same-attempt retry available.
         // A hold defers that attempt instead of spending the retry budget.
-        requireUnheld();
+        requireUnchanged();
         this.diag.error(
           `[autobiographical] transport rejected reasoning carriers on L${targetLevel} merge ` +
             `(${String(error).slice(0, 200)}) — retrying ONCE with text-only recall pairs (degraded mode)`,
@@ -16844,6 +16916,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       // turn with no intervening host callbacks. Chronicle excludes other
       // opens of this store; managers on the open handle share this writer.
       if (!mergeStillCurrent('its summary is not written', false, response.stopReason === 'refusal' ? askedAlone : undefined)) return false;
+      // Nor does any answer to the old text, a refusal included, count.
+      requireUnedited();
 
       // Terminal-disposition gate (2026-08-01): a consolidation may become
       // canonical only after a COMPLETE accepted disposition — `end_turn` +
@@ -16914,7 +16988,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       }
 
       // A late hold forbids landing, not accounting for a terminal rejection.
-      requireUnheld();
+      requireUnchanged();
 
       // Provenance the auditor can READ: store the accepted request under the
       // hash the entry carries, before the entry itself lands. The optional
@@ -16988,7 +17062,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       // Disposition rejections already warned + receipted above — don't
       // double-log them as crashes; tick() consumes them for retry policy.
       if (error instanceof MergeHoldDiscard) {
-        this.diag.warn(`[autobiographical] ${error.message}; the merge stays queued until the hold is released`);
+        this.diag.warn(`[autobiographical] ${error.message}`);
       } else if (!(error instanceof MergeDispositionRejection) && !withdrawn) {
         this.diag.error(`Failed to merge summaries into L${targetLevel}: ${describeCompressionFailure(error)}`);
       }
@@ -23925,6 +23999,30 @@ export class AutobiographicalStrategy implements ResettableStrategy {
   protected chunkHasHeldMessage(chunk: Chunk, blocked: Set<string> | null): boolean {
     if (!blocked) return false;
     return chunk.messages.some((m) => blocked.has(m.id));
+  }
+
+  /**
+   * The messages of `sent`, as the store held them when they were read, whose
+   * text a summary sees has changed there since. Compared is what a request
+   * shows of a message (compressionInputContent, and the clean-up each request
+   * gets), so an edit of its thinking alone, or back to what it was, counts as
+   * none. A message no longer stored wasn't edited.
+   */
+  private messagesEditedSince(sent: readonly StoredMessage[], store: MessageStoreView): MessageId[] {
+    if (sent.length === 0) return [];
+    const shown = (message: StoredMessage): string => {
+      const copy = { participant: message.participant, content: stripEmptyTextBlocks(compressionInputContent(message.content)) };
+      this.applyMintCacheSeams([copy], [], false); // drops a stored cache_control, where requests do
+      return JSON.stringify(copy);
+    };
+    const stored = store.getAll();
+    const position = this.positionIndex(stored);
+    return sent.filter((before) => {
+      const at = position.get(before.id);
+      const now = at === undefined ? undefined : stored[at];
+      // The store keeps a message's object until an edit, so most need no comparing.
+      return now !== undefined && now !== before && shown(now) !== shown(before);
+    }).map((message) => message.id);
   }
 
   /**

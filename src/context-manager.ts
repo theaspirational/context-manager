@@ -1546,9 +1546,14 @@ export class ContextManager {
    * A hold placed while a chunk is compressing lets the call that is out
    * finish. While the hold is in place, no further call is made for the chunk,
    * no summary is written and it isn't quarantined; its compression resumes
-   * after the release. A hold released before that call comes back stops
-   * nothing, and the chunk can still be summarized from the text it had before
-   * an edit.
+   * after the release. If a message of the chunk was edited by the time a
+   * call comes back, what was written from its old text is dropped and the
+   * chunk is compressed again from the new one, also when the hold was
+   * released meanwhile. The same goes for a merge over the edited message
+   * whose request shows that message raw. Each edit made during a call costs
+   * another request that way, so keep a message you edit repeatedly on hold. An
+   * edit of a message that a request shows only as earlier history drops
+   * nothing.
    *
    * Holds are in-memory only and are not persisted; a reopened manager starts
    * with none. Unknown ids are ignored. Removing a message drops its hold.
