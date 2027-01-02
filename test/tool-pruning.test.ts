@@ -204,8 +204,8 @@ describe('AutobiographicalStrategy — tool pruning (gap #4)', () => {
   });
 
   for (const [select, config] of [['hierarchical select', { adaptiveResolution: false }], ['adaptive select', { adaptiveResolution: true }]] as const) {
-    for (const reach of ['within', 'beyond'] as const) {
-      it(`${select}: a result counts toward the call that made it where an earlier unanswered call has its id, ${reach} the repair's look-ahead`, async () => {
+    for (const reach of ['near', 'far from'] as const) {
+      it(`${select}: a result counts toward the call that made it where an earlier unanswered call, ${reach} it, has its id`, async () => {
         const strategy = new AutobiographicalStrategy({
           autoTickOnNewMessage: false,
           headWindowTokens: 0,
@@ -217,7 +217,7 @@ describe('AutobiographicalStrategy — tool pruning (gap #4)', () => {
         manager.addMessage('User', [{ type: 'text', text: 'Please look something up.' }]);
         manager.addMessage('Claude', [toolUse('call_1', 'lookup', { q: 'first' })]);
         manager.addMessage('User', [{ type: 'text', text: 'Never mind that one.' }]);
-        if (reach === 'beyond') {
+        if (reach === 'far from') {
           for (let i = 0; i < 8; i++) manager.addMessage(i % 2 ? 'User' : 'Claude', [{ type: 'text', text: `aside ${i}` }]);
         }
         manager.addMessage('Claude', [toolUse('call_9', 'lookup', { q: 'other' })]);

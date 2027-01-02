@@ -25,7 +25,8 @@ export interface ContextEntry {
   sourceMessageId?: MessageId;
   /**
    * FULL provenance when this entry stands for more than one message — e.g. a
-   * composite produced by merging adjacent body-group shards. `sourceMessageId`
+   * composite produced by merging adjacent body-group shards, or an entry
+   * named with those dropped into it (`relocatedFrom`). `sourceMessageId`
    * names only the first, which made merged shards look unrepresented to the
    * coverage invariant. Populate this wherever N entries collapse into one.
    */
@@ -52,7 +53,8 @@ export interface ContextEntry {
   summaries?: Array<{ id: string; level: number; partial?: true }>;
   /**
    * The tool_use ids whose results a structural repair moved out of this
-   * entry into the entry that answers their tool_use. The request still
+   * entry into the entry that answers their tool_use, or to another place
+   * within this one. The request still
    * carries each result, in that other entry: attribution looks for it by
    * its tool_use id among every result in the request, so moving a result
    * is not a loss, while a moved result that was later altered, or is
@@ -72,6 +74,14 @@ export interface ContextEntry {
    * wherever it covers the moved result.
    */
   relocatedBlocks?: ContentBlock[];
+  /**
+   * The entries a structural repair dropped into this one: moving their
+   * results, into this entry at least in part, left them empty, and they
+   * directly followed it. The request holds none of them. `sourceMessageIds`
+   * names their messages after this entry's own, and attribution judges those
+   * messages by what each dropped entry recorded.
+   */
+  relocatedFrom?: ContextEntry[];
 }
 
 /**

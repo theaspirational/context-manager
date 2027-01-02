@@ -226,7 +226,7 @@ test('legacy: a keyless entry that is not a generated stub ends the run, even on
 
 test('legacy: a genuine result moved next to its call ends the stub pass, so there is no band', () => {
   const s = new Exposed({}).withSummaries(LEVELS);
-  // The call's result arrives a few entries down, within enforceToolPairing's look-ahead.
+  // The call's result arrives a few entries down.
   const result = {
     sourceMessageId: 'r1', participant: 'user',
     content: [{ type: 'tool_result', toolUseId: 'c1', content: 'file contents' }],
@@ -244,8 +244,8 @@ test('legacy: a genuine result moved next to its call ends the stub pass, so the
 
 test('legacy: an entry holding a moved genuine result beside a generated stub ends the stub pass, so there is no band', () => {
   const s = new Exposed({}).withSummaries(LEVELS);
-  // The head ends in two parallel calls: c1's result arrives a few entries down, within
-  // enforceToolPairing's look-ahead, and c2's never does. Repair puts both answers into the one
+  // The head ends in two parallel calls: c1's result arrives a few entries down,
+  // and c2's never does. Repair puts both answers into the one
   // entry after the head: c1's genuine result, moved up, and a generated stub for c2.
   const twoCalls = {
     sourceMessageId: 'h1', participant: 'agent',

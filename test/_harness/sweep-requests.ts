@@ -9,8 +9,6 @@ import {
 
 // recallPairCost in src/strategies/autobiographical.ts prices a memory at 19 to 27 tokens over its text here; the rest is slack.
 const PAIR_TOKENS = 35;
-// LOOKAHEAD in lookAheadEnd, src/strategies/autobiographical.ts.
-const LOOK_AHEAD = 6;
 const sum = (tokens: readonly number[]): number => tokens.reduce((total, t) => total + t, 0);
 
 interface Request extends Reading { by: string; windows: Windows | null; owners: ReadonlyMap<string, string> }
@@ -26,7 +24,7 @@ const isEdge = (view: StoreView, request: Request, a: StoredMessage, b: StoredMe
     step.owners.has(b.id) && step.owners.get(a.id) !== step.owners.get(b.id) && (step.owners.has(a.id) || wasInHead(step, a))));
 
 function causeOf(view: StoreView, request: Request, a: StoredMessage, b: StoredMessage | undefined): string {
-  // #564: pinPositions widens a pin to a message's shards, not to the other half of a call.
+  // #564: KnowledgeStrategy stores a pin on one half of a call as named; AutobiographicalStrategy widens it.
   if (b && view.now.pinned.has(a) !== view.now.pinned.has(b)) return 'a pin covers only part of a call and its results';
   // #315: headWindowTokens ends the head window at any message.
   if (b && isHeadEdge(view, request, b)) return `the head window ends ${has(a, 'call') ? 'between a call and its results' : 'between the results of a call'}`;
@@ -81,29 +79,13 @@ function isLeftApart({ now: { turn: { stored, snapshot } } }: StoreView, unit: U
   return edges.length > 0 && places.every((shown) => shown.length === 1 && shown[0] !== 'cut');
 }
 
-// #319: enforceToolPairing looks for a result LOOK_AHEAD entries past its call and puts a stub where it finds none.
-function isFarFromCall({ now: { turn: { compiled } } }: StoreView, { rows }: Unit, id: string): boolean {
-  const { messages, provenance } = compiled!;
-  const call = messages.findIndex((m) => m.content.some((b) => b.type === 'tool_use' && b.id === id));
-  const row = rows.find((r) => partsOf(r).some((p) => p.type === 'result' && p.id === id));
-  const bodiesAt = (at: number): string[] => {
-    const sources = provenance!.messages[at];
-    return sources?.kind === 'raw' ? sources.bodies.map((body) => body.messageId) : [];
-  };
-  const result = messages.findIndex((_, at) => row !== undefined && bodiesAt(at).includes(row.id));
-  const inserted = bodiesAt(call + 1).length === 0 ? 1 : 0;
-  return result - inserted > call + 1 + LOOK_AHEAD;
-}
-
 function brokenUnit(view: StoreView, request: Request, unit: Unit, show: (part: Part) => Shown): Violation[] {
   const { edges, places, isParted } = piecesOf(unit, show, (a, b) => isEdge(view, request, a, b));
   const parts = unit.rows.flatMap(partsOf);
   const as = (kind: string): Violation => ({ tracker: '#457', kind, detail: `${request.by}: ${parts.map((p) => `${p.key} ${show(p)}`).join(', ')}` });
-  // Cut inside a piece, where nothing ends. Two causes are known; the rest is a new failure.
+  // Cut inside a piece, where nothing ends. One cause is known; the rest is a new failure.
   const allRaw = places.every((shown) => shown.length === 1 && shown[0] === 'raw');
   if (parts.some((p) => show(p) === 'cut') || places.some((shown) => shown.length > 1) || (allRaw && unit.waiting.size === 0 && parts.some((p) => show(p) !== 'raw'))) {
-    const odd = parts.filter((p) => show(p) !== 'raw' && !(p.type === 'result' && request.by === 'compile' && request.stubbed.has(p.id) && isFarFromCall(view, unit, p.id)));
-    if (edges.length > 0 && odd.length === 0) return [{ ...as('a result sent far from its call is replaced by a stub'), tracker: '#319' }];
     if (isLeftApart(view, unit, show)) return [as('a summary lost a message, and a call it covers is sent apart from its results')];
     return [as('a call and its results are cut where nothing ends')];
   }
