@@ -2642,7 +2642,8 @@ export interface AutobiographicalConfig {
    * stopped resident's store, and on a copy where the files must stay byte
    * for byte the same. What the host then asks of the manager itself is
    * written as usual: messages it adds, edits or removes, rows it presents or
-   * takes out, a topic transition, a branch.
+   * takes out, a topic transition, a branch, and the store's id where it has
+   * none (`getStoreId`).
    */
   readOnlyAudit?: boolean;
   /** Legacy first-choice target-only merge request. Default false. */

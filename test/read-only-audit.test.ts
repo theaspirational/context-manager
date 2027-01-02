@@ -200,11 +200,32 @@ describe('readOnlyAudit', () => {
     assert.ok(changed(before, held(path)).every((id) => !id.startsWith(state(''))), 'only the window, which is the manager\'s, is written');
   });
 
-  it('makes a store\'s first chunk records in memory, and registers no slot of the strategy\'s', async () => {
+  it('exports the same memory requests as an auditOnly open, from the repaired memory', async () => {
+    const { path } = await seed('exported', damage);
+    const before = held(path);
+    const requests = async (at: string, config: AutobiographicalOptions) => {
+      const { strategy, reports, manager } = await open(at, { ...config, compressionModel: 'm', mergeThreshold: 2 });
+      try {
+        const loaded = answers(strategy);
+        const exported = [await manager.exportMemoryRequest({ level: 2 }), await manager.exportMemoryRequest({ chunkRecordId: 'c-2' })];
+        assert.equal((await manager.importExternalMemory(exported[1]!.item, 'new', { by: 'op' })).applied, false);
+        assert.deepEqual(answers(strategy), loaded);
+        assert.equal(reports.length, 1);
+        return exported;
+      } finally { manager.close(); }
+    };
+    const written = await requests(copyOf(path), { auditOnly: true });
+    assert.deepEqual(await requests(path, { readOnlyAudit: true }), written);
+    assert.deepEqual(held(path), before);
+  });
+
+  it('makes a store\'s first chunk records in memory, and registers no slot of the strategy\'s', async (t) => {
     const { path } = await seed('no-records', (store, m) => store.setStateJson(state('summaries'), [l1('L1-0', m.slice(0, 4))]));
     const before = held(path);
+    const warnings = t.mock.method(console, 'warn');
     const { strategy, manager } = await open(path, { readOnlyAudit: true });
     assert.equal((strategy as unknown as Mirrors).chunkRecords.length, 1);
+    assert.ok(warnings.mock.calls.some(({ arguments: [line] }) => /chunk-persistence migration: .*nothing was written/.test(String(line))));
     manager.close();
     assert.deepEqual(held(path), before);
 

@@ -2484,7 +2484,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
   get plansFromFacts(): boolean { return true; }
 
   /** Whether the manager's open writes nothing either (ContextStrategy.readOnlyAudit). */
-  get readOnlyAudit(): boolean { return this.config.readOnlyAudit === true; }
+  get readOnlyAudit(): boolean { return Boolean(this.config.readOnlyAudit); }
   /** History renders raw, through summaries, or (uncovered) not at all. */
   readonly renderedForms: ReadonlyArray<'raw' | 'summary' | 'omitted'> = ['raw', 'summary', 'omitted'];
   /** Why the last committed select changed resolutions (takeSelectionCause). */
@@ -4936,6 +4936,9 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    * as stored. Callers must not mutate what it returns.
    */
   private storedSummaries(read = (): unknown => this.store?.getStateJson(this.summariesStateId)): unknown {
+    // A read-only audit answers as if its load had written its repair: the
+    // store without it isn't another writer's change to take up.
+    if (this.config.readOnlyAudit) return this.summaries;
     const store = this.store as (JsStore & PlacedStore) | undefined | null;
     const places = store && placesOf(store, this.summariesStateId);
     if (!places) return read();
@@ -6768,6 +6771,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    */
   private chunkRecordChangedInStore(recordId: string | undefined, sources: readonly MessageId[] | undefined): boolean {
     if (recordId === undefined || sources === undefined || !this.chunkPersistenceEnabled || !this.store) return false;
+    if (this.config.readOnlyAudit) return false; // as storedSummaries
     const stored = this.store.getStateJson(this.chunksStateId);
     if (!Array.isArray(stored)) return false;
     const key = sources.join('\u0000');
@@ -8006,8 +8010,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
   private readMergeLineage(view?: MergeOfferView): MergeOfferView['lineage'] {
     if (!this.store) return undefined;
     if (view?.lineage !== undefined) return view.lineage;
-    // A read-only audit answers as if its load had written its repair.
-    const stored = this.config.readOnlyAudit ? this.summaries : this.storedSummaries();
+    const stored = this.storedSummaries();
     const byId = Array.isArray(stored) ? new Map<string, SummaryEntry | undefined>() : null;
     if (byId) for (const entry of stored as SummaryEntry[]) {
       // Do not authorize against one arbitrarily chosen copy.
@@ -9816,7 +9819,6 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    * write throws, the next compare reads the state (heldAsStoredAt).
    */
   private writeHeldState(stateId: string, write: () => void): void {
-    this.refuseReadOnlyWrite('writeHeldState');
     const held = this.stillHeldAsStored(stateId);
     this.heldAsStoredAt.delete(stateId);
     write();
