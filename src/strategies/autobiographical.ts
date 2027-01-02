@@ -105,6 +105,7 @@ import { isThinkingBlock, withoutThinking } from '../thinking-binding.js';
 import { isOpaqueCarrier, releaseEditedRawForms, releaseSharedRawFormsOnMove, releaseTrailingReasoning, releaseVanishedRawForms, withoutRawForms } from '../raw-forms.js';
 import { CompressionWithdrawn, isCompressionWithdrawn } from '../compression-withdrawn.js';
 import { hasImage, imagePayload, imagesIn, inlineImageBytes, isImageBlock, replaceImages, strippedImageSaving } from '../inline-images.js';
+import { documentTokenEstimate } from '../stored-media.js';
 import { CAP_OMISSION_TEXT, capContent, cappedPriceExtra, cappedWhole, isCapMarker, isEmptyTextBlock } from './message-cap.js';
 import {
   DEFAULT_IMAGE_CEILING,
@@ -816,6 +817,18 @@ function sameMarkers(a: ReadonlyMap<number, string> | undefined, b: ReadonlyMap<
   if (a.size !== b.size) return false;
   for (const [index, marker] of b) if (a.get(index) !== marker) return false;
   return true;
+}
+
+/** Whether the content holds a document, nested in a `tool_result` or not,
+ *  that its `tokenEstimate` prices at other than the flat 1,000. Epoch 9's
+ *  predicate. */
+function holdsRepricedDocument(content: readonly ContentBlock[]): boolean {
+  return content.some((block) => {
+    if (block.type === 'tool_result') return Array.isArray(block.content) && holdsRepricedDocument(block.content);
+    if (block.type !== 'document') return false;
+    const stamp = documentTokenEstimate(block);
+    return stamp !== undefined && stamp !== 1000;
+  });
 }
 
 /** `block` with its input truncated, when its serialized input is over
@@ -19329,6 +19342,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    *      that text left out was dropped after the plan counted it
    *   8: a Responses `image_generation_call` holding its image priced as an
    *      image, where the text block that carries it had estimated as 0
+   *   9: a `document` priced at its `tokenEstimate`, nested in a tool result
+   *      too, where each was 1,000 whatever it carried
    *
    * A record without a stamp was written by 0.13.0 or earlier: by 0.11.0 to
    * 0.13.0 under epoch 1's pricing, or by a release before 0.11.0, under
@@ -19362,7 +19377,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    * (reportRealInputTokens); rolling forward again treats that as an older
    * record.
    */
-  static readonly CALIBRATION_PRICING_EPOCH = 8;
+  static readonly CALIBRATION_PRICING_EPOCH = 9;
 
   /**
    * For each pricing epoch, the content it repriced: a predicate over the
@@ -19467,6 +19482,10 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       for (const image of imagesIn(m.content)) if (image.type === 'text') return true;
       return false;
     }),
+    // 9: a document whose `tokenEstimate` isn't the 1,000 every one cost
+    // before. A top-level one carries its stamp only if this epoch's write
+    // stored it, which an older binary can have priced at 1,000 since.
+    9: (messages) => messages.some((m) => holdsRepricedDocument(m.content)),
   };
 
   /** Whether any epoch in (fromEpoch, CALIBRATION_PRICING_EPOCH] repriced content in this store. */

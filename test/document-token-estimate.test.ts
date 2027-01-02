@@ -105,6 +105,44 @@ describe("a document block's tokenEstimate", () => {
     }
   });
 
+  it('discards an epoch-8 multiplier where a stored document changed price, and keeps it elsewhere', async () => {
+    const epoch = AutobiographicalStrategy.CALIBRATION_PRICING_EPOCH;
+    const budget = { maxTokens: 11_000, reserveForResponse: 0 };
+    const result = (extra: object): ContentBlock => ({ type: 'tool_result', toolUseId: 't', content: [document(extra)] }) as ContentBlock;
+    /** The first compile of a store holding `held`, pinned raw, beside a multiplier of 1.5 learned under epoch 8. */
+    const upgraded = async (held: ContentBlock) => {
+      clean();
+      const strategy = () => new AutobiographicalStrategy({ adaptiveResolution: true });
+      type Internals = { calibrationStateId: string; store: { setStateJson(id: string, value: unknown): void; getStateJson(id: string): unknown } };
+      let manager = await ContextManager.open({ path: PATH, strategy: strategy() });
+      const first = manager.addMessage('user', [text('read it')]);
+      if (held.type === 'tool_result') manager.addMessage('agent', [{ type: 'tool_use', id: 't', name: 'read', input: {} }]);
+      manager.addMessage('user', [held]);
+      const last = manager.addMessage('agent', [text('read')]);
+      manager.pinRange(first, last);
+      await manager.close();
+      const loading = strategy();
+      const internals = loading as unknown as Internals;
+      manager = await ContextManager.open({ path: PATH, strategy: loading });
+      internals.store.setStateJson(internals.calibrationStateId, { multiplier: 1.5, at: 1, pricing: 8 });
+      await manager.compile(budget);
+      const { multiplier, pricingEpoch, reset } = manager.getRenderStats()!.calibration!;
+      assert.equal(pricingEpoch, epoch);
+      assert.equal((internals.store.getStateJson(internals.calibrationStateId) as { pricing: number }).pricing, epoch);
+      await manager.close();
+      return [multiplier, reset?.discardedMultiplier];
+    };
+    // At 1.5 the 9,000-token document doesn't fit the budget, so keeping the multiplier refuses the compile.
+    assert.deepEqual(await upgraded(result({ tokenEstimate: 9000 })), [1, 1.5], 'in a tool result');
+    // At the top level the stamp is there where an older release ran after this one, and left the reference as it was.
+    assert.deepEqual(await upgraded(document({ tokenEstimate: 9000 })), [1, 1.5], 'at the top level');
+    assert.deepEqual(await upgraded(result({ tokenEstimate: 0 })), [1, 1.5], 'priced lower than before');
+    for (const extra of [{}, { tokenEstimate: 1000 }, { tokenEstimate: -1 }]) {
+      assert.deepEqual(await upgraded(result(extra)), [1.5, undefined], JSON.stringify(extra));
+      assert.deepEqual(await upgraded(document(extra)), [1.5, undefined], JSON.stringify(extra));
+    }
+  });
+
   it('is measured again where the facts kept beside a message are of the release before', async () => {
     const seen = placeItems();
     const autobiographical = () => ContextManager.open({ path: PATH, strategy: new AutobiographicalStrategy({ hierarchical: true, adaptiveResolution: true }) });

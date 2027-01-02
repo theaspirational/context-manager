@@ -11,4 +11,8 @@
   its estimate then, and stays at 1,000, so a digest of `blockAsStored` for the
   same block with its estimate no longer matches that stored copy. One inside a
   tool result kept its estimate and is now priced at it, which can change what
-  such a store folds or drops; its learned calibration multiplier is kept.
+  such a store folds or drops.
+- **Hosts whose stores hold such documents:** the calibration's pricing epoch is
+  9. A multiplier learned before the upgrade is discarded in a store that holds
+  a document with an estimate other than 1,000, in a tool result or not, and
+  learned again from the next provider sample. Other stores keep theirs.
