@@ -6,7 +6,7 @@
  * Usage:
  *   node dist/scripts/repair-topology.js <store-path> --namespace <ns> [--apply] [--release-head[=moved|all]] [--release-head-limit <n>] [--mode lossless|compact|rebuild] [--rebuild-since <messageId|ISO date>] [--json] [--messages-state <id>] [chunking settings] [run settings]
  *
- * Both opens (verification, and the audit) are audit-only: they enqueue no
+ * Every open here is audit-only: they enqueue no
  * merges, and mint chunk records only as every open migrates a store that
  * has L1s and none. --release-head=all also releases
  * pre-existing unparented root L1s at the prefix (the head must be able to
@@ -88,9 +88,9 @@
  * copy once with the resident's own settings and viewFilter, but
  * `topologyPolicy: 'report'` and `autoTickOnNewMessage: false` (not
  * `auditOnly`), and close it: that records the messages and drops no summary
- * for being crossed. Then repair that copy. A named summary that still has
- * two adjacent sources without the hole is kept, another is dissolved: the
- * dry run shows which. (A plain start would refuse the store or, once a host
+ * for being crossed. Then repair that copy: it splits a named L1, and keeps a
+ * named summary above L1 that still has two adjacent sources without the
+ * hole, or dissolves it; the dry run shows which. (A plain start would refuse the store or, once a host
  * presents rows, drop the named summaries and those above them.)
  * With nothing to do, or in a dry run, this isn't checked: run audit-topology.
  * Exit 0 = nothing crossed is left, or a dry run's plan leaves nothing

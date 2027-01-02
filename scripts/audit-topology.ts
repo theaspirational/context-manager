@@ -46,9 +46,10 @@
  * It writes nothing more than the audit-only open already does.
  *
  * Exit code 0 = no topology violation, 2 = violations found, 1 = could not
- * open. Stranded summaries, and a stranded check that couldn't run, are
- * reported, not counted in the exit code.
- * Opens the store audit-only: no frontier chunking, no merge enqueue, and no
+ * open. Stranded summaries, and a stranded check or a second audit that
+ * couldn't run, are reported, not counted in the exit code.
+ * Opens the store audit-only: no frontier chunk recorded (the second audit
+ * cuts them in memory), no merge enqueue, and no
  * dropping of queued merges the grouping grammar refuses. The open still
  * writes. Opening a chronicle store takes its lock and may rewrite its state
  * index, and loading persists the strategy's repair of what readers can't
@@ -58,7 +59,7 @@
 
 import { ContextManager, AutobiographicalStrategy } from '../src/index.js';
 import { flagValue, positionalArg, runsFromArgs, runsLine, RUN_VALUE_FLAGS, RUNS_USAGE, chunkingFromArgs, CHUNKING_VALUE_FLAGS, CHUNKING_USAGE } from './run-flags.js';
-import { auditAsStart, startCheckLine, violationLine } from './start-audit.js';
+import { auditAsStart, startCheckLine, violationLine, type StartAudit } from './start-audit.js';
 
 async function main(): Promise<void> {
   const args = process.argv.slice(2);
@@ -104,11 +105,12 @@ async function main(): Promise<void> {
   });
   try {
     const stored = strategy.getTopologyViolations();
-    const atStart = await auditAsStart(manager.getStore(), namespace, chunking);
+    const atStart: StartAudit & { error?: string } = await auditAsStart(manager.getStore(), namespace, chunking)
+      .catch((error: unknown) => ({ violations: [], hidden: 0, error: error instanceof Error ? error.message : String(error) }));
     const onlyAtStart = atStart.violations.filter((v) => !stored.some((s) => s.id === v.id));
     const violations = [...stored, ...onlyAtStart.map((v) => ({ ...v, onlyAtStart: true }))];
     const debt = strategy.getCompressionDebt();
-    // As the start's own report would have it under topologyPolicy 'report'.
+    // The debt counts what either audit names, and crossed ownership is critical.
     if (onlyAtStart.length > 0 && debt.topologyViolations !== null) Object.assign(debt, { state: 'critical', topologyViolations: violations.length });
     const stranded = strategy.getStrandedSummaries();
     const preview = previewAs === undefined ? undefined : strategy.previewCarries({ asDrain: previewAs === '--carry-preview=drain' });
@@ -123,13 +125,13 @@ async function main(): Promise<void> {
         `check the namespace (--namespace agents/<Name>) and that the copy carries the strategy state.`);
     }
     if (json) {
-      console.log(JSON.stringify({ store: storePath, namespace, messages: manager.getMessageCount(), summaries: internals.summaries.length, levels, chunks: internals.chunks.length, linkedChunks: linked, runs, chunking, hiddenMessages: atStart.hidden, violations, debt, stranded, ...(preview ? { carryPreview: preview } : {}) }, null, 2));
+      console.log(JSON.stringify({ store: storePath, namespace, messages: manager.getMessageCount(), summaries: internals.summaries.length, levels, chunks: internals.chunks.length, linkedChunks: linked, runs, chunking, ...(atStart.error !== undefined ? { startCheckError: atStart.error } : { hiddenMessages: atStart.hidden }), violations, debt, stranded, ...(preview ? { carryPreview: preview } : {}) }, null, 2));
     } else {
       console.log(`${storePath}${namespace ? ` (${namespace})` : ''}: ${manager.getMessageCount()} messages, ${seen}, ` +
         `${violations.length} topology violation(s), compression debt ${debt.state}`);
       // What the report couldn't read, what that means and what to do, a line each.
       if (debt.error !== undefined) for (const line of debt.error.split('\n')) console.log(`  ${line}`);
-      console.log(`  ${startCheckLine(chunking, atStart.hidden)}`);
+      console.log(atStart.error !== undefined ? `  what the next start would chunk: not checked: ${atStart.error}` : `  ${startCheckLine(chunking, atStart.hidden)}`);
       console.log(`  ${runsLine(runs)}`);
       if (stranded.summaries === null) {
         const same = stranded.error === debt.error;

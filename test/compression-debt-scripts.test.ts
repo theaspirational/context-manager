@@ -290,6 +290,7 @@ describe('the scripts on a store whose compression quarantine ledger can\'t be r
     const r = run(AUDIT, [pending, '--namespace', 'probe'], UNREADABLE_LEDGER);
     assert.equal(r.status, 0, r.stderr);
     assert.match(r.stdout, /\n  stranded summaries: not checked \(see above\)\n/, r.stdout);
+    assert.match(r.stdout, /\n  what the next start would chunk: not checked: ledger unreadable \(test\)\n/, r.stdout);
     assert.equal(r.stdout.split("couldn't read this agent's compression quarantine ledger").length, 2, 'the ledger error is printed once');
   });
 
