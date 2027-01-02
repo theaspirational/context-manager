@@ -118,8 +118,11 @@ const finalInputs = inputsAt(full.length);
 if (finalInputs.headTokens !== fixture.inputs.headTokens || finalInputs.tailTokens !== fixture.inputs.tailTokens ||
   [...finalInputs.tailChunkIds].some((id) => !fixture.inputs.tailChunkIds.has(id))) throw new Error('reconstructed final raw windows differ');
 const finalForest = new CanonicalSummaryForest(finalInputs, fixture.forestOptions);
-const saved = new Map(full.map((chunk) => [chunk.id, chunk.currentResolution]));
 const originalForest = new CanonicalSummaryForest(fixture.inputs, fixture.forestOptions);
+// The recorded layout, except where a pin set since the last compile rules a
+// recorded level out: any layout both forests allow compares their accounting.
+const saved = new Map(originalForest.orderedLeaves().map(({ id, carriedLevel, allowedLevels }) =>
+  [id, allowedLevels.includes(carriedLevel) ? carriedLevel : allowedLevels[0]]));
 if (finalForest.tokensForFrontier(saved) !== originalForest.tokensForFrontier(saved)) throw new Error('reconstructed final accounting differs');
 
 fs.mkdirSync(output, { recursive: true });
@@ -130,7 +133,9 @@ const config = {
   fromTimestamp: new Date(metadata.messages[first].timestamp).toISOString(),
   toTimestamp: new Date(metadata.messages[first + limit - 1].timestamp).toISOString(),
   prefixMessages: first, snapshotMessages: full.length, maxTokens: fixture.options.maxTokens,
-  tailWindowTokens: metadata.recentWindowTokens, certificateEnabled: false,
+  // Smaller than configured where the strategy holds the store's window at its last chunk.
+  tailWindowTokens: metadata.recentWindowTokens, configuredTailWindowTokens: metadata.configuredRecentWindowTokens,
+  certificateEnabled: false,
   referenceVerification: verifyEvery > 0 ? `object engine every ${verifyEvery} samples, at warm-up, and on every movement; outside solve timing` : 'disabled',
   presentation: 'one initial warm-up excluded; each successful message-prefix solve accepted before the next',
   cache: 'previous accepted atomic layout; fresh token-weighted markers; stable immutable prefix; no wall-clock TTL simulation',

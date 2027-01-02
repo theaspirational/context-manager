@@ -7,6 +7,9 @@
  * Issue #610: scripts/replay-kv-unified-messages.mjs refused an export of any
  * store with a message that maxMessageTokens cuts, since it worked out each
  * raw cost itself. It takes the costs the exporter writes, the strategy's own.
+ *
+ * Issue #612: the replay also refused a store whose recent window the strategy
+ * holds at its last chunk, and one with a pin set since its last compile.
  */
 
 import { after, describe, it } from 'node:test';
@@ -26,6 +29,16 @@ const dir = mkdtempSync(join(tmpdir(), 'export-kv-replay-'));
 after(() => rmSync(dir, { recursive: true, force: true }));
 
 const CONFIG = { adaptiveResolution: true, foldingStrategy: 'kv-unified' as const, autoTickOnNewMessage: false };
+const KV_UNIFIED = {
+  policy: {
+    alpha: 0.7, budgetLowRatio: 0.5, budgetHighRatio: 0.9, budgetUnderLambda: 10, budgetOverLambda: 10,
+    cacheLambda: 1, cacheScale: 1000, cacheReadPrice: 0.1, cacheWritePrice: 1.25,
+    continuityLambda: 1, continuityScale: 1000, continuityRecencyHalfLifeTokens: 1000,
+    continuityRecencyFloor: 0.2, continuityStableHalfLife: 10, continuityStableFloor: 0.25,
+  },
+  tokenBucketSize: 100, continuityBucketSize: 100, fidelityBucketSize: 100, labelCeiling: 10_000,
+  adoptEpsilon: 0, treeifyNonContiguousSummaries: false, preserveGapBearingSummaries: false,
+};
 
 /** The runtime directory the script imports from: this build, and a stand-in
  *  for the host package that reads the recipe. */
@@ -67,7 +80,10 @@ function builtSourceFlags(): string[] {
 async function onStore<T>(path: string, use: (manager: ContextManager, strategy: any) => T | Promise<T>,
   config: ConstructorParameters<typeof AutobiographicalStrategy>[0] = CONFIG): Promise<T> {
   const strategy = new AutobiographicalStrategy(config);
-  const manager = await ContextManager.open({ path, strategy, namespace: 'agents/Sill' });
+  const membrane = { complete: async () => ({
+    stopReason: 'end_turn', content: [{ type: 'text', text: 'a memory' }], usage: { inputTokens: 1, outputTokens: 1 },
+  }) } as any;
+  const manager = await ContextManager.open({ path, strategy, membrane, namespace: 'agents/Sill' });
   try {
     return await use(manager, strategy);
   } finally {
@@ -92,7 +108,21 @@ describe('export-kv-replay-metadata script', () => {
   function runExport(store: string, output: string, recipePath = recipe) {
     runScript([EXPORT, runtime, store, recipePath, output]);
     return JSON.parse(readFileSync(output, 'utf8')) as
-      { messages: Array<{ id: string; postStripTokens: number; rawTokens: number }> };
+      { recentWindowTokens: number; messages: Array<{ id: string; postStripTokens: number; rawTokens: number }> };
+  }
+
+  const built = builtSourceFlags();
+
+  /** Writes the fixture from a copy of the store: capturing compiles it. */
+  function runCapture(store: string, recipePath: string): string {
+    const fixture = `${store}-fixture.json`;
+    cpSync(store, `${store}-capture`, { recursive: true });
+    // The capture writes the fixture, then benchmarks a certificate for it and
+    // fails where there is none, which the replay has no use for.
+    const capture = spawnScript([...built, CAPTURE, '--capture', '--runtime', runtime,
+      '--store-copy', `${store}-capture`, '--recipe', recipePath, '--fixture', fixture]);
+    assert.ok(existsSync(fixture), capture.stderr);
+    return fixture;
   }
 
   it("writes every message's metadata, priced by the store's multiplier, and leaves the record", async () => {
@@ -124,16 +154,7 @@ describe('export-kv-replay-metadata script', () => {
   it('is replayed for a store with messages that maxMessageTokens cuts', async () => {
     const config = {
       ...CONFIG, headWindowTokens: 100, recentWindowTokens: 800, maxMessageTokens: 200,
-      kvUnified: {
-        policy: {
-          alpha: 0.7, budgetLowRatio: 0.5, budgetHighRatio: 0.9, budgetUnderLambda: 10, budgetOverLambda: 10,
-          cacheLambda: 1, cacheScale: 1000, cacheReadPrice: 0.1, cacheWritePrice: 1.25,
-          continuityLambda: 1, continuityScale: 1000, continuityRecencyHalfLifeTokens: 1000,
-          continuityRecencyFloor: 0.2, continuityStableHalfLife: 10, continuityStableFloor: 0.25,
-        },
-        tokenBucketSize: 100, continuityBucketSize: 100, fidelityBucketSize: 100, labelCeiling: 10_000,
-        adoptEpsilon: 0, treeifyNonContiguousSummaries: false, preserveGapBearingSummaries: false,
-      },
+      kvUnified: KV_UNIFIED,
     };
     const cappedRecipe = join(dir, 'capped-recipe.json');
     writeFileSync(cappedRecipe, JSON.stringify({ agent: { model: 'stub', strategy: config } }));
@@ -153,15 +174,8 @@ describe('export-kv-replay-metadata script', () => {
       const pricing = (AutobiographicalStrategy as any).CALIBRATION_PRICING_EPOCH;
       strategy.store.setStateJson(strategy.calibrationStateId, { multiplier: 1.5, at: 1, pricing });
     }, config);
-    cpSync(store, join(dir, 'capped-capture'), { recursive: true });
 
-    const built = builtSourceFlags();
-    const fixture = join(dir, 'fixture.json');
-    // The capture writes the fixture, then benchmarks a certificate for it and
-    // fails where there is none, which the replay has no use for.
-    const capture = spawnScript([...built, CAPTURE, '--capture', '--runtime', runtime,
-      '--store-copy', join(dir, 'capped-capture'), '--recipe', cappedRecipe, '--fixture', fixture]);
-    assert.ok(existsSync(fixture), capture.stderr);
+    const fixture = runCapture(store, cappedRecipe);
     const metadata = join(dir, 'capped.json');
     const { messages } = runExport(store, metadata, cappedRecipe);
     // The cap cut all three long texts, and their costs with them.
@@ -179,4 +193,76 @@ describe('export-kv-replay-metadata script', () => {
       '--output', join(dir, 'refused'), '--count', '3']);
     assert.match(refused.stderr, /metadata has no rawTokens; export it again/);
   });
+
+  // Each store is chunked with a recent window of 800 tokens, then changed.
+  const cases: Array<{
+    name: string; window?: number; held?: boolean;
+    change?: (manager: ContextManager, strategy: any, ids: string[]) => unknown;
+  }> = [
+    { name: 'an unchanged store' },
+    { name: 'a recent window raised a little, held at the last chunk', window: 1500, held: true },
+    { name: 'a recent window raised past the hold', window: 3000 },
+    {
+      name: 'a token calibration that fell, which holds the window too', held: true,
+      change: (_manager, strategy) => strategy.store.setStateJson(strategy.calibrationStateId,
+        { multiplier: 0.7, at: 1, pricing: (AutobiographicalStrategy as any).CALIBRATION_PRICING_EPOCH }),
+    },
+    { name: 'a new level pin over raw messages', change: (manager, _strategy, ids) => manager.pinAtLevel(ids[12]!, ids[14]!, 1) },
+    {
+      name: 'a level pin over a cap, where the level counts alone',
+      change: (manager, _strategy, ids) => {
+        manager.pinAtLevel(ids[12]!, ids[14]!, 1);
+        manager.pinRange(ids[12]!, ids[14]!, { maxLevel: 0 });
+      },
+    },
+    {
+      name: 'a level pin a compile has seen',
+      change: async (manager, _strategy, ids) => {
+        manager.pinAtLevel(ids[12]!, ids[14]!, 1);
+        await manager.compile({ maxTokens: 3500, reserveForResponse: 300 });
+      },
+    },
+    {
+      name: 'a new raw pin over folded messages',
+      change: async (manager, strategy, ids) => {
+        await manager.compile({ maxTokens: 1800, reserveForResponse: 300 });
+        assert.ok(strategy.resolutions.get(ids[12]) > 0, 'the compile folds the message');
+        manager.pinRange(ids[12]!, ids[14]!);
+      },
+    },
+  ];
+  for (const [index, { name, window = 800, held = false, change }] of cases.entries()) {
+    it(`is replayed for ${name}`, async () => {
+      const configWith = (recentWindowTokens: number) => ({
+        ...CONFIG, hierarchical: true, kvUnified: KV_UNIFIED, compressionModel: 'stub', targetChunkTokens: 1000,
+        headWindowTokens: 100, recentWindowTokens, l1HoldbackChunks: 0,
+      });
+      const store = join(dir, `changed-store-${index}`);
+      await onStore(store, async (manager, strategy) => {
+        const ids: string[] = [];
+        // Just after a chunk closed: it ends right before the recent window.
+        for (let i = 0; i < 50; i++) {
+          ids.push(await manager.addMessage(i % 2 ? 'Sill' : 'user', [{ type: 'text', text: `m${i} ${'word '.repeat(60)}` }]));
+        }
+        for (let i = 0; i < 15; i++) await manager.tick();
+        await change?.(manager, strategy, ids);
+      }, configWith(800));
+
+      const changedRecipe = `${store}-recipe.json`;
+      writeFileSync(changedRecipe, JSON.stringify({ agent: { model: 'stub', strategy: configWith(window) } }));
+      const fixture = runCapture(store, changedRecipe);
+      const metadata = `${store}-metadata.json`;
+      const { recentWindowTokens } = runExport(store, metadata, changedRecipe);
+      if (held) assert.ok(recentWindowTokens < window, `${recentWindowTokens} tokens of ${window} are in the window`);
+      else assert.equal(recentWindowTokens, window);
+
+      const output = `${store}-replay`;
+      runScript([...built, REPLAY, '--fixture', fixture, '--metadata', metadata, '--output', output, '--count', '20']);
+      assert.equal(JSON.parse(readFileSync(join(output, 'summary.json'), 'utf8')).successes, 20);
+      // The last step is the whole store, with the window the strategy gave the solver.
+      const { inputs } = JSON.parse(readFileSync(fixture, 'utf8'));
+      const last = JSON.parse(readFileSync(join(output, 'rows.jsonl'), 'utf8').trim().split('\n').at(-1)!);
+      assert.equal(last.tailTokens, inputs.tailTokens);
+    });
+  }
 });

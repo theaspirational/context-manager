@@ -20,9 +20,18 @@ try {
   strategy.loadCalibration(view, { dryRun: true });
   const messages = view.getAll();
   const estimates = strategy.postStripEstimates(view);
-  const pins = strategy.pinnedPositions(messages);
-  const bounds = strategy.pinLevelBounds(messages);
+  // One bound per message, as a select reads overlapping pins.
+  const bounds = strategy.resolvedPinBounds(messages);
+  const isRaw = (bound) => bound !== undefined && AutobiographicalStrategy.isRawPinBound(bound);
   const { maxMessageTokens } = strategy.config;
+  // The strategy can hold the recent window at its last chunk, short of the
+  // configured size (anchorRecentToCoverage): the message before the window
+  // would still fit in it. The window's own size then gives the same start by
+  // count alone, as the replay works it out, unless that message costs nothing.
+  const configuredRecentWindowTokens = strategy.config.recentWindowTokens;
+  const recentStart = strategy.getRecentWindowStart(view);
+  const windowTokens = estimates.slice(recentStart).reduce((sum, tokens) => sum + tokens, 0);
+  const held = recentStart > 0 && windowTokens + estimates[recentStart - 1] <= configuredRecentWindowTokens;
   const metadata = messages.map((message, index) => ({
     id: message.id, index, timestamp: message.timestamp.getTime(),
     // Uncut, as the recent window is measured, and the raw cost a select gives
@@ -31,12 +40,13 @@ try {
     rawTokens: estimates[index] + strategy.cappedForSend(view, message, maxMessageTokens).extra,
     toolResult: strategy.hasToolResult(message),
     salience: AutobiographicalStrategy.staticSalience(message),
-    pinned: pins.has(index) && !bounds.has(index),
-    pinLevel: bounds.get(index)?.level, pinMaxLevel: bounds.get(index)?.maxLevel,
+    pinned: isRaw(bounds.get(index)),
+    pinLevel: isRaw(bounds.get(index)) ? undefined : bounds.get(index)?.level,
+    pinMaxLevel: isRaw(bounds.get(index)) ? undefined : bounds.get(index)?.maxLevel,
   }));
   fs.writeFileSync(output, JSON.stringify({
     headStart: strategy.getHeadWindowStartIndex(view), headEnd: strategy.getHeadWindowEnd(view),
-    recentWindowTokens: strategy.config.recentWindowTokens,
+    recentWindowTokens: held ? windowTokens : configuredRecentWindowTokens, configuredRecentWindowTokens,
     maxMessageTokens, messages: metadata,
   }));
   console.log(JSON.stringify({ messages: metadata.length, first: metadata[0], last: metadata.at(-1), output }));
