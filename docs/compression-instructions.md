@@ -51,14 +51,15 @@ and does not change message ownership. Repeated placeholders are replaced in
 one pass.
 
 `targetTokens` is the requested summary target; for `transition` it is 1500,
-which is also the hard output cap (`maxTokens`), not a promise of complete output.
+which is also the hard output cap (`maxTokens`), not a promise of complete output:
+an answer that reaches the cap is not used, and the call throws.
 `totalTokens` is the token count of the larger sharded body.
 `sourceLevelShown` is the numeric level of the material actually shown: **0 means
 raw messages**, not “L0 memories”; positive values mean summaries at that level.
 `targetLevel` is the level of the summary being produced (for example, 2 or 3).
 
 `context` is the existing transition payload (capped head text and recent
-higher-level summaries), **private data**, not template source. A transition
+higher-level summaries that aren't merged yet), **private data**, not template source. A transition
 template must contain `{context}` exactly once. Braces and dollar signs in
 inserted context or participant text remain literal. This substitution rule
 is not a prompt-injection security boundary: the model still sees the data.

@@ -57,7 +57,7 @@ export function cappedWhole(content: readonly ContentBlock[], capped: readonly C
  * Surrogate-safe string slice. Avoids cutting between a UTF-16 surrogate pair
  * which would produce invalid JSON ("no low surrogate in string" API errors).
  */
-function safeSlice(str: string, start: number, end: number): string {
+export function safeSlice(str: string, start: number, end: number): string {
   if (end >= str.length) return str.slice(start);
   const code = str.charCodeAt(end);
   if (code >= 0xDC00 && code <= 0xDFFF) {

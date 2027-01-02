@@ -77,6 +77,9 @@ function signalledMembrane() {
 /** A provider error that says nothing about the request. */
 const serverError = () => Object.assign(new Error('zz server error'), { type: 'server', retryable: true, httpStatus: 500 });
 
+/** A head window with text in it, which a transition summary is asked over. */
+const WITH_HEAD = { headWindowTokens: 100 };
+
 function newStrategy(
   autoTickOnNewMessage = false,
   extra: Partial<ConstructorParameters<typeof AutobiographicalStrategy>[0]> = {},
@@ -2500,7 +2503,7 @@ describe('a strategy let go of ends the provider calls its work has out (#241)',
   it("close() during a transition summary's call cancels it, and resetHeadWindow() refuses with the generation's end, the cancellation its cause", async () => {
     const store = JsStore.openOrCreate({ path: TEST_STORE_PATH });
     const { calls, membrane } = signalledMembrane();
-    const manager = await ContextManager.open({ store, strategy: newStrategy(), membrane: membrane as never });
+    const manager = await ContextManager.open({ store, strategy: newStrategy(false, WITH_HEAD), membrane: membrane as never });
     try {
       seed(manager);
       await manager.compile();
@@ -2551,7 +2554,7 @@ describe('a strategy let go of ends the provider calls its work has out (#241)',
   it("resetHeadWindow() whose transition summary's call the host withdraws after close() rethrows the withdrawal", async () => {
     const store = JsStore.openOrCreate({ path: TEST_STORE_PATH });
     const { calls, membrane } = heldMembrane();
-    const manager = await ContextManager.open({ store, strategy: newStrategy(), membrane: membrane as never });
+    const manager = await ContextManager.open({ store, strategy: newStrategy(false, WITH_HEAD), membrane: membrane as never });
     try {
       seed(manager);
       await manager.compile();
@@ -2569,7 +2572,7 @@ describe('a strategy let go of ends the provider calls its work has out (#241)',
   it('close() cancels every call its strategy has out, each by a signal of its own', async () => {
     const store = JsStore.openOrCreate({ path: TEST_STORE_PATH });
     const { calls, membrane } = signalledMembrane();
-    const manager = await ContextManager.open({ store, strategy: newStrategy(), membrane: membrane as never });
+    const manager = await ContextManager.open({ store, strategy: newStrategy(false, WITH_HEAD), membrane: membrane as never });
     try {
       seed(manager);
       await manager.compile();
@@ -2592,7 +2595,7 @@ describe('a strategy let go of ends the provider calls its work has out (#241)',
   it("a transition summary whose call fails after close() refuses with the generation's end, the failure its cause", async () => {
     const store = JsStore.openOrCreate({ path: TEST_STORE_PATH });
     const { calls, membrane } = heldMembrane();
-    const manager = await ContextManager.open({ store, strategy: newStrategy(), membrane: membrane as never });
+    const manager = await ContextManager.open({ store, strategy: newStrategy(false, WITH_HEAD), membrane: membrane as never });
     try {
       seed(manager);
       await manager.compile();
@@ -2615,7 +2618,7 @@ describe('a strategy let go of ends the provider calls its work has out (#241)',
   it('a transition summary whose call fails while its strategy is current rethrows the failure', async () => {
     const store = JsStore.openOrCreate({ path: TEST_STORE_PATH });
     const { calls, membrane } = heldMembrane();
-    const manager = await ContextManager.open({ store, strategy: newStrategy(), membrane: membrane as never });
+    const manager = await ContextManager.open({ store, strategy: newStrategy(false, WITH_HEAD), membrane: membrane as never });
     try {
       seed(manager);
       await manager.compile();
@@ -2633,7 +2636,7 @@ describe('a strategy let go of ends the provider calls its work has out (#241)',
   it("a transition summary whose call the host cancels while its strategy is current rethrows the cancellation as itself", async () => {
     const store = JsStore.openOrCreate({ path: TEST_STORE_PATH });
     const { calls, membrane } = heldMembrane();
-    const manager = await ContextManager.open({ store, strategy: newStrategy(), membrane: membrane as never });
+    const manager = await ContextManager.open({ store, strategy: newStrategy(false, WITH_HEAD), membrane: membrane as never });
     try {
       seed(manager);
       await manager.compile();
@@ -2694,7 +2697,7 @@ describe('a strategy let go of ends the provider calls its work has out (#241)',
   it('a transition summary whose strategy is let go of while its request is prepared makes no call', async () => {
     const store = JsStore.openOrCreate({ path: TEST_STORE_PATH });
     const { calls, membrane } = heldMembrane();
-    const strategy = newStrategy();
+    const strategy = newStrategy(false, WITH_HEAD);
     const manager = await ContextManager.open({ store, strategy, membrane: membrane as never });
     try {
       seed(manager);

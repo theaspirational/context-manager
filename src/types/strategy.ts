@@ -1179,7 +1179,7 @@ export interface IngressChunkResult {
 export interface ResettableStrategy extends ContextStrategy {
   /** Reset the head window to start from a new message ID. */
   resetHeadWindow(newStartId: string | null): void;
-  /** Generate a transition summary from the current head window + summaries; throws, with no call made, where a refused merge's summaries are left out of it and nothing remains. */
+  /** Generate a transition summary from the current head window + summaries; throws, with no call made, where there is nothing to summarize, and where the model's answer is refused, cut off or empty. */
   generateTransitionSummary(ctx: StrategyContext): Promise<string>;
 }
 

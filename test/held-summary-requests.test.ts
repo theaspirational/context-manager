@@ -499,7 +499,9 @@ describe('a summary a merge-quarantine record holds, and the requests after it',
 
   it('a transition summary a refused merge takes nothing from is asked for as before', async () => {
     const fx = await Fixture.grown('transition-l1s');
-    await fx.refusedMerge(2, fx.inOrder(1).slice(1, 3));
+    const l1s = fx.inOrder(1);
+    await fx.merge(2, l1s.slice(3, 5));
+    await fx.refusedMerge(2, l1s.slice(0, 3));
     const asked = fx.sent.length;
     const { result: summary } = await quietly(() => fx.manager.generateTransitionSummary());
     assert.deepEqual(fx.sent.slice(asked).map((request) => request.kind), ['transition']);

@@ -84,7 +84,7 @@ async function quarantinedFirst(name: string, config: Record<string, unknown> = 
 
 async function reopenedWithHead(fx: Awaited<ReturnType<typeof quarantinedFirst>>, config: Record<string, unknown>) {
   await fx.manager.close();
-  const strategy = new ProbeStrategy({ ...CONFIG, ...config, headWindowTokens: 150 } as never);
+  const strategy = new ProbeStrategy({ ...CONFIG, headWindowTokens: 150, ...config } as never);
   const { membrane, requests } = summarizer();
   const manager = await ContextManager.open({ path: fx.path, strategy, membrane });
   await manager.compile();
@@ -351,12 +351,13 @@ describe('a quarantined span and the requests after it', () => {
 
   it("a transition summary leaves out a quarantined span its head window has grown over", async () => {
     const fx = await quarantinedFirst('transition-head');
-    const re = await reopenedWithHead(fx, {});
+    // Past the span, so the head holds text beside it.
+    const re = await reopenedWithHead(fx, { headWindowTokens: 300 });
     await re.strategy.generateTransitionSummary(re.ctx);
     assert.equal(re.requests.length, 1, 'premise: the transition summary was asked');
     for (const text of fx.spanTexts) assert.ok(!re.requests[0]!.includes(text), `its request leaves out the quarantined span's ${text.trim()}`);
     await re.strategy.clearCompressionRefusalQuarantine();
-    await re.strategy.generateTransitionSummary(re.ctx);
+    await assert.rejects(re.strategy.generateTransitionSummary(re.ctx), /the model refused/, 'control: and the model refuses what it refused before');
     assert.ok(fx.spanTexts.some((text) => re.requests[1]!.includes(text)), 'control: with the quarantine cleared, its request quotes the span');
     await re.manager.close();
   });

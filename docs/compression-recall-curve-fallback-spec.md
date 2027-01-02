@@ -255,7 +255,9 @@ and the ladder goes on as after any rung so decided. On a merge it ends the
 entry's attempts and quarantines the group.
 
 A transition summary (`generateTransitionSummary`) is outside this: its
-block reaches the caller unchanged, with no fallback and no record.
+block reaches the caller unchanged, with no fallback and no record. An answer
+that isn't a complete one with text (a refusal, a cut-off text) makes the
+method throw, with no retry, and `resetHeadWindow` then stores nothing.
 
 Known limits. Merges are not coalesced across instances. Two instances on one
 store can both send the head merge to the compression model. If the first

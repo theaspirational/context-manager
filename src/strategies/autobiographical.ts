@@ -105,7 +105,7 @@ import { isThinkingBlock, withoutThinking } from '../thinking-binding.js';
 import { releaseEditedRawForms, releaseSharedRawFormsOnMove, releaseTrailingReasoning, releaseVanishedRawForms, withoutRawForms } from '../raw-forms.js';
 import { CompressionWithdrawn, isCompressionWithdrawn } from '../compression-withdrawn.js';
 import { hasImage, imagePayload, imagesIn, inlineImageBytes, isImageBlock, replaceImages, strippedImageSaving } from '../inline-images.js';
-import { CAP_OMISSION_TEXT, capContent, cappedPriceExtra, cappedWhole, isCapMarker, isEmptyTextBlock } from './message-cap.js';
+import { CAP_OMISSION_TEXT, capContent, cappedPriceExtra, cappedWhole, isCapMarker, isEmptyTextBlock, safeSlice } from './message-cap.js';
 import {
   DEFAULT_IMAGE_CEILING,
   DEFAULT_IMAGE_BYTE_CEILING,
@@ -22236,7 +22236,10 @@ export class AutobiographicalStrategy implements ResettableStrategy {
   /**
    * Generate a transition summary from the current head window + top summaries.
    * Used when `/newtopic` is called without explicit context. Throws, with no
-   * call made, where leaving out a refused merge's summaries leaves nothing.
+   * call made, where there is no text to summarize, also where leaving out a
+   * refused merge's summaries is what leaves none. Throws too where the
+   * answer is not a complete one with text, as a chunk's or merge's answer
+   * is judged: a refusal or a cut-off text is no bridge to the old topic.
    */
   async generateTransitionSummary(ctx: StrategyContext): Promise<string> {
     const sourceBranch = this.requireLoadedBranch('generateTransitionSummary');
@@ -22265,8 +22268,18 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       // what was replaced in the head is logged with it below.
       const copy = { content: m.content.filter((block) => block.type === 'text') };
       const replaced = this.stripSerializedCompressionMedia([copy]);
-      const entry = `${m.participant}: ${this.extractText(copy.content)}`;
+      const text = this.extractText(copy.content);
+      // Nor does one without text (an image, a tool call): its participant's
+      // name alone is nothing to summarize, and would spend the cap.
+      if (!text.trim()) continue;
+      const entry = `${m.participant}: ${text}`;
       if (headContent.length + entry.length > MAX_HEAD_CHARS) {
+        // The first text is cut to fit, not dropped: the head would
+        // otherwise hold none.
+        if (!headContent) {
+          headContent = safeSlice(entry, 0, MAX_HEAD_CHARS);
+          headReplacements += replaced;
+        }
         headContent += '\n\n[...truncated...]';
         break;
       }
@@ -22274,21 +22287,27 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       headReplacements += replaced;
     }
 
-    // Gather top summaries for broader context
-    // A carried entry repeats the text of the summary it carries, so it
-    // isn't one of these.
-    const upper = this.summaries.filter(s => s.level >= 2 && !carriesItsSource(s));
+    // Gather top summaries for broader context: unmerged ones only, since a
+    // merged one's text is in its parent. An entry that carries a summary up
+    // a level repeats its text and isn't one of these. The summary it carries
+    // is, until a merge takes the entry (pastCarries).
+    const upper = this.pastCarries(this.summaries)
+      .filter(s => s.level >= 2 && !getSummaryParentId(s) && !!s.content?.trim());
     const topSummaries = upper
       .filter(s => !heldSummaryIds.has(s.id))
       .slice(-3)
       .map(s => s.content)
       .join('\n\n---\n\n');
 
+    const unwritten = (why: string) => new Error(
+      `No transition summary was written: ${why}. Nothing was stored and the head window wasn't reset; pass the transition text yourself`,
+    );
     if (!headContent && !topSummaries) {
       const quarantined = this.quarantinedMessageIds(chunkSources);
       if (upper.length > 0 || headRange.some((m) => held.has(m.id) && !quarantined.has(m.id))) {
         throw new Error('No transition summary was asked for: the head window and the higher-level summaries are all left out as refused; pass the transition text yourself');
       }
+      throw unwritten('there is nothing to summarize, neither text in the head window that can be sent nor a higher-level summary');
     }
 
     const instruction = compressionInstruction(this.config.compressionInstructions, 'transition', {
@@ -22344,11 +22363,26 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       throw error;
     }
     if (!this.isCompressionBranchCurrent(sourceBranch)) throw crossed();
+    // The gate of a chunk's and a merge's answer: the text bridges history
+    // the head window then moves past, so a refusal or a cut-off text isn't
+    // returned.
+    const assessment = this.assessFallbackCompressionResponse(response);
+    if (assessment.outcome !== 'valid') {
+      const why = {
+        refusal: 'the model refused',
+        incomplete: 'the answer is incomplete',
+        unusable_empty: 'the answer has no text',
+        provider_error: 'the answer is malformed',
+      }[assessment.outcome];
+      throw unwritten(`${why} (stop=${assessment.stopReason ?? 'none'})`);
+    }
     // Text-only on purpose: summarizer scratch thinking is not agent history
-    return response.content
-      .filter((b): b is { type: 'text'; text: string } => b.type === 'text')
-      .map(b => b.text)
-      .join('\n');
+    const { text } = extractCompressionSummaryText(
+      assessment.text,
+      this.config.recoverLiteralThinkingWrappedCompression === true && assessment.onlyTextBlocks,
+    );
+    if (!text.trim()) throw unwritten('the answer holds only <thinking> text');
+    return text;
   }
 
   /**

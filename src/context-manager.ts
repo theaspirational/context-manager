@@ -4375,7 +4375,10 @@ export class ContextManager {
    * Old head window messages become compressible.
    *
    * If transitionText is provided, it's used as the transition summary.
-   * If omitted, an LLM call auto-generates a transition summary.
+   * If omitted, an LLM call auto-generates a transition summary. Where that
+   * fails (nothing to summarize, a refusal, a cut-off answer), or the text is
+   * blank, given or generated, this rejects: nothing is stored, and the head
+   * window stays where it was.
    *
    * The transition is stored as a message from 'Context Manager', with
    * `options.metadata` when given (a host's stamps, such as who the row is
@@ -4426,6 +4429,11 @@ export class ContextManager {
     // Generate transition summary if not provided
     const summary = transitionText ?? await this.strategy.generateTransitionSummary(ctx);
     this.requireInitialized('resetHeadWindow', attempt);
+    if (!summary.trim()) {
+      throw new Error(
+        "ContextManager.resetHeadWindow: the transition text is empty. Nothing was stored and the head window wasn't reset",
+      );
+    }
 
     // The branch the add stores the transition on, for whereNow below, and
     // whether its window is the record (legacy mode) then.
