@@ -117,7 +117,9 @@ export function leftOutLine(hidden: number, namespace: string): string {
 export async function checkBeforeCompressing(path: string, namespace: string, settings: Partial<AutobiographicalConfig>): Promise<{ hidden: number; stop?: string }> {
   const { overUnowned = [], hidden, error } = await auditWith({ path }, namespace, settings);
   console.error(`${leftOutLine(hidden, namespace)}: if this host has one, stop this run, or what it hides can be summarized into the agent's memory`);
-  if (error !== undefined) return { hidden, stop: HALTS };
+  if (error !== undefined) {
+    return { hidden, stop: `${HALTS}. An earlier open without the agent's filter can have left it so, as this script's own did before #611: use a copy from before that open` };
+  }
   if (overUnowned.length === 0) return { hidden };
   return {
     hidden,

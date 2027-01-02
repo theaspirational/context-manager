@@ -176,7 +176,7 @@ for (const presented of [false, true]) describe(`a store with hidden messages, $
     const r = drain(path);
     assert.equal(r.status, 1, r.stdout + r.stderr);
     assert.equal(r.events.at(-1)?.stopped, 'not-started');
-    assert.match(r.stderr, /not drained \(not-started\): most chunk records hold no message the agent sees/);
+    assert.match(r.stderr, /not drained \(not-started\): most chunk records hold no message the agent sees.*use a copy from before that open/);
     assert.equal(r.sent, '');
     assert.deepEqual(state(path, NS, 'summaries'), summaries);
   });

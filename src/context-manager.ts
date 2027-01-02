@@ -188,8 +188,10 @@ interface ContextManagerBaseConfig {
    * that message and chunks it, at the next open or later, the summary
    * covers no unbroken run. (While the message is raw, it can go into a
    * compression request as context.) In legacy mode an open then throws
-   * StoreTopologyError and keeps the summaries: open with the old predicate
-   * again. Once a host presents rows, the autobiographical strategy instead
+   * StoreTopologyError. The summaries stay, and with the old predicate the
+   * store opens again. The chunk records of what was hidden stay too, and
+   * where they are more than half of all records, compression halts.
+   * Once a host presents rows, the autobiographical strategy instead
    * drops each such summary and those above it, and what was hidden is
    * summarized into the agent's memory. (Under topologyPolicy `'report'` the
    * store opens in either mode and keeps those summaries, and the hidden
