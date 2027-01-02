@@ -30,6 +30,7 @@ import {
   liveImageLimitsWarning,
   ceilingBoundLine,
   ceilingSetLimits,
+  imagesAsPlaceholders,
   resolveLiveImageLimits,
   type ResolvedImageLimits,
 } from '../live-image-limits.js';
@@ -88,6 +89,13 @@ export interface WindowedPassthroughOptions {
    * budget is refused (see {@link OverBudgetError}).
    */
   maxMessageTokens?: number;
+  /**
+   * 'placeholders' sends every image as the text placeholder, for a model that
+   * takes no image input, mirroring `AutobiographicalConfig.imagePolicy`. The
+   * limits below then have nothing to decide. Default 'live'; a value that is
+   * neither throws.
+   */
+  imagePolicy?: 'live' | 'placeholders';
   /**
    * Live-image policy, mirroring `AutobiographicalConfig`: an image, nested in
    * a tool result or not (see inline-images.ts), is
@@ -265,6 +273,8 @@ export class WindowedPassthroughStrategy implements ContextStrategy {
   /** The image limits the options didn't give, whose values are defaults. */
   private readonly imageLimitsDefaulted: ReadonlySet<string>;
   private readonly imageStripDepthTokens: number;
+  /** Whether `imagePolicy` sends every image as the placeholder. */
+  private readonly sendsNoImages: boolean;
   /** Whether the image limits' warning has been said (once per instance). */
   private imageLimitsWarningReported = false;
   /** Which ceilings have been said to strip the live window (once each per instance). */
@@ -330,6 +340,7 @@ export class WindowedPassthroughStrategy implements ContextStrategy {
     );
     this.imageStripDepthTokens =
       options.imageStripDepthTokens ?? DEFAULT_AUTOBIOGRAPHICAL_CONFIG.imageStripDepthTokens ?? 0;
+    this.sendsNoImages = imagesAsPlaceholders(options.imagePolicy);
   }
 
   /**
@@ -360,7 +371,7 @@ export class WindowedPassthroughStrategy implements ContextStrategy {
     this.store = ctx.store;
     this.window = ctx.window ?? null;
     this.ns = ctx.namespace;
-    if (!this.imageLimitsWarningReported) {
+    if (!this.imageLimitsWarningReported && !this.sendsNoImages) {
       this.imageLimitsWarningReported = true;
       const line = liveImageLimitsWarning(this.name, this.configuredImageLimits, this.imageLimitsDefaulted);
       if (line) this.diag.warn(line);
@@ -986,6 +997,9 @@ export class WindowedPassthroughStrategy implements ContextStrategy {
    * same whichever message the window starts at. A rule that looked at older
    * messages, or at where the window starts, would break that, and the
    * window would again be priced with images the strip takes out.
+   *
+   * Under `imagePolicy: 'placeholders'` every image is stripped, and no
+   * limit decides it, so no ceiling has a line to say.
    */
   private liveImagePolicy(
     messages: readonly StoredMessage[],
@@ -998,7 +1012,7 @@ export class WindowedPassthroughStrategy implements ContextStrategy {
     // Count and bytes within the image ceilings; 0 = unlimited.
     const { images: maxLive, bytes: maxLiveBytes } = this.resolvedImageLimits().target;
     const depthTokens = this.imageStripDepthTokens;
-    if (maxLive === 0 && depthTokens === 0 && maxLiveBytes === 0) return { strips, saved, ceilings };
+    if (!this.sendsNoImages && maxLive === 0 && depthTokens === 0 && maxLiveBytes === 0) return { strips, saved, ceilings };
     const calibration = store.getTokenCalibration?.() ?? 1;
     // The placeholder as the store prices it, calibrated, by its own text estimator.
     const placeholderPrice = store.estimateTokens({ content: [{ type: 'text', text: IMAGE_PLACEHOLDER }] } as unknown as StoredMessage);
@@ -1030,10 +1044,12 @@ export class WindowedPassthroughStrategy implements ContextStrategy {
         const bytes = inlineImageBytes(image);
         const overCount = maxLive > 0 && keptImages >= maxLive;
         const overBytes = maxLiveBytes > 0 && keptImageBytes + bytes > maxLiveBytes;
-        const strip = tooDeep || overCount || overBytes;
-        const decided = (ceilings[i] ??= { images: false, bytes: false });
-        decided.images ||= overCount && ceilingSet.images;
-        decided.bytes ||= overBytes && ceilingSet.bytes;
+        const strip = this.sendsNoImages || tooDeep || overCount || overBytes;
+        if (!this.sendsNoImages) {
+          const decided = (ceilings[i] ??= { images: false, bytes: false });
+          decided.images ||= overCount && ceilingSet.images;
+          decided.bytes ||= overBytes && ceilingSet.bytes;
+        }
         if (strip) {
           tokens += strippedImageSaving(image, placeholderPrice, calibration);
         } else {

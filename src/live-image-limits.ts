@@ -51,6 +51,18 @@ export const DEFAULT_IMAGE_CEILING = 500;
  */
 export const DEFAULT_IMAGE_BYTE_CEILING = 24 * 1024 * 1024;
 
+/**
+ * Whether a strategy's `imagePolicy` sends every image as the placeholder
+ * (see `AutobiographicalConfig.imagePolicy`), whatever the limits here say.
+ * Unset (undefined or null) is 'live'. Any other value throws: read as
+ * 'live', a misspelt policy would send images to a model that can't take them.
+ */
+export function imagesAsPlaceholders(policy: 'live' | 'placeholders' | null | undefined): boolean {
+  if (policy === undefined || policy === null || policy === 'live') return false;
+  if (policy === 'placeholders') return true;
+  throw new TypeError(`imagePolicy must be 'live' or 'placeholders', got ${JSON.stringify(policy)}`);
+}
+
 /** A strategy's image limits as its window applies them. Each figure is a
  *  count of the images the window counts or a sum of their inline base64
  *  bytes, and 0 is no limit. `target` is what the window keeps, already

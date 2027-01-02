@@ -9,6 +9,7 @@ import type {
   ContextEntry,
   StoredMessage,
   SelectOptions,
+  MessageId,
 } from '../types/index.js';
 import type { ContentBlock } from '@animalabs/membrane';
 import { OverBudgetError } from '../adaptive/picker.js';
@@ -16,21 +17,22 @@ import { roomUnderRequestLimit } from '../request-limit.js';
 import { holdsSystemChange, systemChangePositions } from '../system-changes.js';
 import { cleanStarts, stripUnpairedToolBlocks } from '../normalize-tool-messages.js';
 import { hasImage, inlineImageBytes, replaceLiveImages } from '../inline-images.js';
-import { DEFAULT_IMAGE_BYTE_CEILING, DEFAULT_IMAGE_CEILING } from '../live-image-limits.js';
+import { DEFAULT_IMAGE_BYTE_CEILING, DEFAULT_IMAGE_CEILING, imagesAsPlaceholders } from '../live-image-limits.js';
 import { IMAGE_PLACEHOLDER } from './windowed-passthrough.js';
 
 /**
  * The messages with every image past the image ceilings replaced by the
  * placeholder, decided as the other strategies' live windows decide it:
  * newest message first, every image counted, nested in a tool_result or not,
- * and an image that would pass a ceiling replaced. A message that loses no
- * image is returned as it is, and one that does as a copy, so the store's
- * own is untouched.
+ * and an image that would pass a ceiling replaced. With `noImages`, every
+ * image is. A message that loses no image is returned as it is, and one that
+ * does as a copy, so the store's own is untouched.
  */
-function withinImageCeilings(messages: readonly StoredMessage[]): readonly StoredMessage[] {
+function withinImageCeilings(messages: readonly StoredMessage[], noImages: boolean): readonly StoredMessage[] {
   let images = 0;
   let bytes = 0;
   const pastCeiling = (image: ContentBlock): boolean => {
+    if (noImages) return true;
     const size = inlineImageBytes(image);
     if (images >= DEFAULT_IMAGE_CEILING || bytes + size > DEFAULT_IMAGE_BYTE_CEILING) return true;
     images++;
@@ -59,8 +61,9 @@ function withinImageCeilings(messages: readonly StoredMessage[]): readonly Store
  * URL, not final request bytes; see live-image-limits.ts), counted newest
  * message first, which it sends as the other strategies' text placeholder.
  * It has no smaller live-image window of its own, and the ceilings aren't
- * settings here. Messages are priced as they're sent, placeholders included.
- * When they don't all fit, the most recent that do, from a message where no
+ * settings here. With `imagePolicy: 'placeholders'` it sends every image as
+ * that placeholder, for a model that takes no image input. Messages are
+ * priced as they're sent, placeholders included. When they don't all fit, the most recent that do, from a message where no
  * tool_result it sends has its tool_use left out (cleanStarts), and when not
  * even the newest does, a committing compile refuses with OverBudgetError.
  * No compression, no background work. Always ready.
@@ -78,6 +81,31 @@ export class PassthroughStrategy implements ContextStrategy {
    * with its call: the messages between the call and its result count too.
    */
   readonly renderedForms = ['raw', 'omitted'] as const;
+  private readonly sendsNoImages: boolean;
+
+  /**
+   * Under `imagePolicy: 'placeholders'` alone (see
+   * ContextStrategy.renderAsNewest): a host that finds no such hook appends a
+   * message it has just stored as it's stored, images included. Each message
+   * comes back as select sends it, null where the view leaves it out.
+   */
+  renderAsNewest?(store: MessageStoreView, ids: readonly MessageId[]): Array<ContentBlock[] | null>;
+
+  /** `imagePolicy`: see `AutobiographicalConfig.imagePolicy`. Default 'live'; an unknown value throws. */
+  constructor(options: { imagePolicy?: 'live' | 'placeholders' } = {}) {
+    this.sendsNoImages = imagesAsPlaceholders(options.imagePolicy);
+    if (this.sendsNoImages) {
+      this.renderAsNewest ??= (store, ids) => {
+        const sent = new Map(this.sentMessages(store).map((m) => [m.id, m.content] as const));
+        return ids.map((id) => sent.get(id) ?? null);
+      };
+    }
+  }
+
+  /** The view's messages as select sends and prices them, before the budget. */
+  private sentMessages(store: MessageStoreView): readonly StoredMessage[] {
+    return withinImageCeilings(stripUnpairedToolBlocks(store.getAll(), { keepCalls: true }), this.sendsNoImages);
+  }
 
   /** The image ceilings select keeps the images it sends within (see ContextStrategy.imageCeilings). */
   imageCeilings(): ImageCeilings {
@@ -104,7 +132,7 @@ export class PassthroughStrategy implements ContextStrategy {
     opts?: SelectOptions,
   ): ContextEntry[] {
     // Before anything is priced, here or in selectFromEnd, so the budget counts what is sent.
-    const messages = withinImageCeilings(stripUnpairedToolBlocks(store.getAll(), { keepCalls: true }));
+    const messages = this.sentMessages(store);
     const entries: ContextEntry[] = [];
     let totalTokens = 0;
     const maxTokens = roomUnderRequestLimit(store, budget.reserveForResponse, budget.maxTokens - budget.reserveForResponse, opts);

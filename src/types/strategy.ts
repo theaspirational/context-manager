@@ -2219,6 +2219,33 @@ export interface AutobiographicalConfig {
 
   // --- Live image policy ---
 
+  /**
+   * Whether the model this strategy's requests go to is sent images. 'live',
+   * the default, sends them within the limits below. 'placeholders' sends
+   * none: every image, in the newest message and nested in tool results
+   * included, goes out as the text placeholder the limits use, in the compiled
+   * window, in compression and merge prompts, and in transition summaries,
+   * and is priced as that text wherever a request is planned or priced. For a
+   * model that takes no image input, or a route that refuses requests holding
+   * them; no limit below can say it, since 0 is unlimited there, a depth
+   * keeps the newest message's images, and a remote URL weighs nothing
+   * against a byte budget. The limits below then have nothing to decide.
+   *
+   * It's a render decision: the store keeps every image, so setting it back to
+   * 'live' sends them again. A summary written under 'placeholders' was
+   * written without seeing them, and stays as it is. Changing it changes the
+   * prompt from the first image on, so the prompt cache misses from there.
+   * A chunk in the compression quarantine is tried again after a change; a
+   * merge in the merge quarantine needs `clearMergeQuarantine`.
+   * Chunks and the head window are still measured over the messages as
+   * stored, so neither moves with the policy.
+   *
+   * It covers the images the limits count (see `maxLiveImages`), so not one
+   * inside an opaque provider item, and nothing a caller injects at compile
+   * time or appends to a compiled request. A value that is neither of the two
+   * throws at construction.
+   */
+  imagePolicy?: 'live' | 'placeholders';
   /** Maximum number of images kept "live" (sent as real image blocks) in the
    *  compiled context. Counted newest-first across the whole window; images
    *  beyond this many are replaced with a text placeholder. An image in a
@@ -3623,6 +3650,7 @@ Write naturally, as recollection of what you experienced.`,
   // No image is stripped by default: replacing an already-sent image edits
   // the prompt mid-history, which rewrites the cache from there and
   // invalidates later thinking. Only the ceilings below still bind.
+  imagePolicy: 'live',
   maxLiveImages: 0,
   imageStripDepthTokens: 0,
   imageCeiling: DEFAULT_IMAGE_CEILING,

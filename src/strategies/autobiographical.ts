@@ -113,6 +113,7 @@ import {
   liveImageLimitsWarning,
   ceilingBoundLine,
   ceilingSetLimits,
+  imagesAsPlaceholders,
   resolveLiveImageLimits,
   type ResolvedImageLimits,
 } from '../live-image-limits.js';
@@ -1222,6 +1223,8 @@ interface CompressionRefusalNormalizedConfig {
   toolProseFallback?: ToolProseHoistOptions;
   /** `compressionFallbackModel`; absent when the rung is off. */
   fallbackModel?: string;
+  /** Set where `imagePolicy` sends no images, and absent under 'live'. */
+  imagePolicy?: 'placeholders';
 }
 
 type CompressionAttemptOutcome =
@@ -1622,7 +1625,7 @@ function compressionQuarantineCountsTowardShapeCap(
   record: CompressionRefusalQuarantineRecord,
   chunkSourceHash: string,
   regime: Pick<CompressionRefusalNormalizedConfig,
-    'sourceOnlyFallbackEnabled' | 'sourceOnlyFallbackRequestHash' | 'toolProseFallback' | 'fallbackModel'>,
+    'sourceOnlyFallbackEnabled' | 'sourceOnlyFallbackRequestHash' | 'toolProseFallback' | 'fallbackModel' | 'imagePolicy'>,
 ): boolean {
   return record.chunkSourceHash === chunkSourceHash &&
     record.normalizedConfig?.accountingVersion === COMPRESSION_BUDGET_ACCOUNTING_VERSION &&
@@ -1630,7 +1633,9 @@ function compressionQuarantineCountsTowardShapeCap(
     record.normalizedConfig?.sourceOnlyFallbackRequestHash === regime.sourceOnlyFallbackRequestHash &&
     canonicalJson(record.normalizedConfig?.toolProseFallback ?? null) === canonicalJson(regime.toolProseFallback ?? null) &&
     // Naming a fallback model, or another one, is a request-family change.
-    record.normalizedConfig?.fallbackModel === regime.fallbackModel;
+    record.normalizedConfig?.fallbackModel === regime.fallbackModel &&
+    // So is sending no images: what refused the chunk may have been one.
+    record.normalizedConfig?.imagePolicy === regime.imagePolicy;
 }
 
 /** Native key/source digests and optional recorded membership must be readable. No repair. */
@@ -1889,6 +1894,9 @@ interface CompressionInFlightResult {
 /** What preparing a compression request replaced in it. */
 interface PreparationCounts {
   serializedMediaReplacements: number;
+  /** Images replaced because `imagePolicy` sends none. */
+  policyReplacements: number;
+  /** Images replaced to stay under the budget and the cap below. */
   imageReplacements: number;
   /** The inline image byte budget, 0 for none. */
   imageBudgetBytes: number;
@@ -2917,6 +2925,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     if (this.config.witnessedInstruction && this.config.compressionInstructions?.templates?.witnessedChunk !== undefined) {
       throw new TypeError('Conflicting witnessed instruction configuration');
     }
+    imagesAsPlaceholders(this.config.imagePolicy); // throws for a value it doesn't know
     this.configProvenance = resolved.provenance;
     this.unreportedEffectiveConfig = this.config.logEffectiveConfig ? resolved : null;
     // The solver committed to at construction. buildPicker compares the live
@@ -3098,6 +3107,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
             ? record.normalizedConfig?.sourceOnlyFallbackRequestHash : undefined,
           toolProseFallback: this.toolProseHoistOptions(),
           fallbackModel: this.config.compressionFallbackModel || undefined,
+          imagePolicy: this.sendsNoImages() ? 'placeholders' as const : undefined,
         };
         const countsTowardShapeCap = compressionQuarantineCountsTowardShapeCap(record, record.chunkSourceHash, regime);
         const sameRegimeRecords = countsTowardShapeCap ? [...projection.values()].filter((item) =>
@@ -5802,7 +5812,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     // counting toward the cap. A shape whose ledger entry is found unusable
     // is left out of the projection, and so stops counting too.
     // Enabling/repointing a fallback (source-only, tool-prose or fallback-model
-    // rung) is a genuine request-family change.
+    // rung) is a genuine request-family change, and so is changing `imagePolicy`.
     // Canonical tool-prose options also survive Chronicle key-order changes.
     const sameRegime = [...projection.values()].filter((active) =>
       compressionQuarantineCountsTowardShapeCap(active.record, record.chunkSourceHash, record.normalizedConfig));
@@ -7747,6 +7757,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       // family stay byte-identical to what they were before the rung existed.
       ...(toolProseFallback ? { toolProseFallback } : {}),
       ...(this.config.compressionFallbackModel ? { fallbackModel: this.config.compressionFallbackModel } : {}),
+      ...(this.sendsNoImages() ? { imagePolicy: 'placeholders' } : {}),
     };
     const familyKey = sha256Json({
       model,
@@ -13229,7 +13240,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     // the store prices the messages it would send (priceRequest), with the
     // system prompt, tools and output reserve. Images are priced at the
     // store's estimate in both, though the request's inline image cap can
-    // replace some with placeholders. The raw's charge against the recall
+    // replace some with placeholders; where `imagePolicy` sends none, at the
+    // placeholder's. The raw's charge against the recall
     // budget also counts a pinned tool block whose partner isn't in the
     // request, which the request drops; the request's own price, of
     // built.cleaned, doesn't. So the gate errs toward recall. The request is
@@ -22096,10 +22108,10 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    * A message's content priced as the store prices a message, with its
    * serialized media replaced on a copy, as runAttempt prepares a request
    * before it is sent. So a data URL is priced as its marker, not its
-   * payload.
+   * payload, and an image `imagePolicy` leaves out as its placeholder.
    */
   protected preparedTokensOf(content: ContentBlock[], ctx: StrategyContext): number {
-    const copy = { content: [...content] };
+    const copy = { content: [...this.underImagePolicy(content)] };
     this.stripSerializedCompressionMedia([copy]);
     return ctx.messageStore.estimateTokens({ content: copy.content } as unknown as StoredMessage);
   }
@@ -22110,7 +22122,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    * are built from raw messages (compressionInputContent), then priced as
    * prepared (preparedTokensOf). Images count at the store's
    * estimate, though a request's inline image cap can replace some with
-   * placeholders.
+   * placeholders, or at the placeholder's where `imagePolicy` sends none.
    */
   protected sentTokensOf(content: ContentBlock[], ctx: StrategyContext): number {
     return this.preparedTokensOf(compressionInputContent(content), ctx);
@@ -22377,7 +22389,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       // reach it, with their serialized media replaced on a copy, so a
       // payload doesn't spend the cap. The request carries the markers, so
       // what was replaced in the head is logged with it below.
-      const copy = { content: m.content.filter((block) => block.type === 'text') };
+      // An image `imagePolicy` leaves out is a text block by then.
+      const copy = { content: this.underImagePolicy(m.content).filter((block) => block.type === 'text') };
       const replaced = this.stripSerializedCompressionMedia([copy]);
       const entry = `${m.participant}: ${this.extractText(copy.content)}`;
       if (headContent.length + entry.length > MAX_HEAD_CHARS) {
@@ -22912,6 +22925,20 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     return hasImage(content);
   }
 
+  /** Whether `imagePolicy` sends every image as the placeholder. The strip,
+   *  the estimates it's budgeted by and the compression requests all ask here. */
+  private sendsNoImages(): boolean {
+    return imagesAsPlaceholders(this.config.imagePolicy);
+  }
+
+  /** Content for a compression or transition request, and for its price, with
+   *  every image replaced where `imagePolicy` sends none; otherwise the
+   *  content itself. `replaced` is called once for each. */
+  private underImagePolicy(content: ContentBlock[], replaced?: () => void): ContentBlock[] {
+    if (!this.sendsNoImages()) return content;
+    return replaceImages(content, () => { replaced?.(); return true; }, AutobiographicalStrategy.IMAGE_PLACEHOLDER);
+  }
+
   /** Message index marking the image-strip depth boundary: walks newest→oldest
    *  summing each stored message's estimate as the store prices it
    *  (store.estimateTokens, calibrated), before tool pruning and image
@@ -22932,7 +22959,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
 
   /** Text substituted for an image block the context doesn't carry. It
    *  names no particular limit and no recency, since several rules write it:
-   *  the count, byte and depth limits (the byte rule is greedy, so a large
+   *  `imagePolicy`, which keeps no image, the count, byte and depth limits
+   *  (the byte rule is greedy, so a large
    *  newest image can be replaced while smaller older ones stay), the
    *  hysteresis rule, which trims to a fraction of them, and the compression
    *  request's own image byte and count caps. Windowed passthrough uses the
@@ -23007,12 +23035,20 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    *  where the rule's set replaces an image, those that brought a trim on
    *  anywhere in the rule's replay.
    *  A layout rendered only to compare against, such as kv-unified's kept
-   *  one, and any other caller's render, leave it unset. */
+   *  one, and any other caller's render, leave it unset.
+   *
+   *  Under `imagePolicy: 'placeholders'` every image goes, whoever asks, so
+   *  no limit is counted and no ceiling was over. */
   protected applyImageStripping(
     entries: ContextEntry[],
     store: MessageStoreView,
     opts: { asEstimated?: boolean; returned?: boolean } = {},
   ): void {
+    if (this.sendsNoImages()) {
+      for (const entry of entries) entry.content = replaceLiveImages(entry.content, () => true, AutobiographicalStrategy.IMAGE_PLACEHOLDER);
+      if (opts.returned) this._ceilingNotes = { images: false, bytes: false };
+      return;
+    }
     // Count and bytes within the image ceilings; 0 = unlimited.
     const { images: maxLive, bytes: maxLiveBytes } = this.resolvedImageLimits().target;
     const depthTokens = this.config.imageStripDepthTokens ?? 0; // 0 = no depth strip
@@ -23274,6 +23310,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    * from the recent window's size (getUnheldRecentWindowStart), since no
    * window's size is measured after the cap (see cappedForSend). The strip depth is still
    * measured over the stored messages, as getImageStripStart measures it.
+   * Under `imagePolicy: 'placeholders'` every image costs its placeholder.
    */
   protected postStripEstimates(store: MessageStoreView): number[] {
     return this.withToolPruning(store, () => this.postStripEstimatesHeld(store, this._toolPruningInUse!.pruning));
@@ -23302,6 +23339,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     // clears the memo. Callers treat the array as read-only.
     const memoCalibration = store.getTokenCalibration?.() ?? 1;
     const ratio = this.imageHysteresisRatio();
+    const noImages = this.sendsNoImages();
     // The cut decides which images go out, so its cap keys the memo too: a
     // preview can override it alone.
     const msgCap = this.config.maxMessageTokens;
@@ -23309,7 +23347,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     if (
       memo && memo.messages === messages && memo.calibration === memoCalibration &&
       memo.stripDepth === stripDepth && memo.maxLive === maxLive && memo.maxLiveBytes === maxLiveBytes &&
-      memo.ratio === ratio && memo.pruning === pruning && memo.msgCap === msgCap
+      memo.ratio === ratio && memo.noImages === noImages && memo.pruning === pruning && memo.msgCap === msgCap
     ) return memo.out;
     const out = new Array<number>(messages.length);
     // What applyImageStripping's asEstimated applies: by message position,
@@ -23317,11 +23355,11 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     // images together), each with its payload (imagePayload) and whether the
     // strip keeps it, in order.
     const verdicts = new Map<number, Map<unknown, ImageVerdict[]>>();
-    const stripActive = stripDepth > 0 || maxLive > 0 || maxLiveBytes > 0;
+    const stripActive = noImages || stripDepth > 0 || maxLive > 0 || maxLiveBytes > 0;
     // With imageStripHysteresisRatio, the rule's set decides in place of the
     // limits, which it already fits: a message's first images, as many as
     // the rule strips of it, in the order the cut sends them.
-    const replay = stripActive ? this.imageStripReplay(store) : undefined;
+    const replay = stripActive && !noImages ? this.imageStripReplay(store) : undefined;
     // The placeholder as the store prices it, calibrated, by its own text
     // estimator: the price of the block that replaces a stripped image.
     const placeholderPrice = store.estimateTokens(
@@ -23364,7 +23402,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
             keep = !(ruleLeft > 0);
             if (!keep) ruleLeft--;
           } else {
-            keep = !(beyondDepth || beyondCount || beyondBytes);
+            keep = !(noImages || beyondDepth || beyondCount || beyondBytes);
           }
           if (keep) {
             liveImagesSeen++;
@@ -23394,12 +23432,12 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       // Belt and braces: a message never costs less than nothing.
       out[i] = Math.max(0, est);
     }
-    this._postStripMemo = { messages, calibration: memoCalibration, stripDepth, maxLive, maxLiveBytes, ratio, pruning, msgCap, out, verdicts };
+    this._postStripMemo = { messages, calibration: memoCalibration, stripDepth, maxLive, maxLiveBytes, ratio, noImages, pruning, msgCap, out, verdicts };
     return out;
   }
 
   private _postStripMemo: {
-    messages: readonly StoredMessage[]; calibration: number; stripDepth: number; maxLive: number; maxLiveBytes: number; ratio: number | undefined; pruning: object; msgCap: number | undefined; out: number[];
+    messages: readonly StoredMessage[]; calibration: number; stripDepth: number; maxLive: number; maxLiveBytes: number; ratio: number | undefined; noImages: boolean; pruning: object; msgCap: number | undefined; out: number[];
     verdicts: ReadonlyMap<number, ReadonlyMap<unknown, ReadonlyArray<ImageVerdict>>>;
   } | null = null;
 
@@ -23496,9 +23534,10 @@ export class AutobiographicalStrategy implements ResettableStrategy {
 
   /** One line when a configured image limit sits above its image ceiling,
    *  or a ceiling is malformed and takes its default, so an operator sees why
-   *  the window or a compression prompt keeps fewer images than they set. */
+   *  the window or a compression prompt keeps fewer images than they set.
+   *  Nothing where `imagePolicy` keeps none, whatever they set. */
   private reportImageLimitsWarningOnce(): void {
-    if (this.imageLimitsWarningReported) return;
+    if (this.imageLimitsWarningReported || this.sendsNoImages()) return;
     this.imageLimitsWarningReported = true;
     const line = liveImageLimitsWarning(this.name, {
       ...this.configuredImageLimits(),
@@ -23536,14 +23575,19 @@ export class AutobiographicalStrategy implements ResettableStrategy {
   private readonly compressionPreparedAhead = new WeakMap<NormalizedRequest, PreparationCounts>();
 
   /**
-   * Prepare a compression request: serialized data URLs become markers, then
-   * inline images are capped. The result owns its message wrappers and copies
+   * Prepare a compression request: serialized data URLs become markers, every
+   * image becomes the placeholder where `imagePolicy` sends none, then the
+   * images left are capped. The result owns its message wrappers and copies
    * only what it changes, so stored messages and other requests are never
    * edited, and preparing a prepared request changes nothing. It doesn't log.
    */
   protected prepareCompressionRequest(request: NormalizedRequest): CompressionPreparation {
     const prepared = { ...request, messages: request.messages.map(message => ({ ...message })) };
     const serializedMediaReplacements = this.stripSerializedCompressionMedia(prepared.messages);
+    let policyReplacements = 0;
+    for (const message of prepared.messages) {
+      if (Array.isArray(message.content)) message.content = this.underImagePolicy(message.content, () => policyReplacements++);
+    }
     // A compression prompt carries at most the image ceilings.
     const { ceiling } = this.resolvedImageLimits();
     const imageBudgetBytes = clampToCeiling(
@@ -23554,7 +23598,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     const cap = { keptBytes: 0, keptImages: 0 };
     const imageReplacements = this.capCompressionImageBytes(prepared.messages, imageBudgetBytes, cap, imageCountCap);
     return {
-      request: prepared, serializedMediaReplacements, imageReplacements, imageBudgetBytes, imageBytesKept: cap.keptBytes,
+      request: prepared, serializedMediaReplacements, policyReplacements, imageReplacements, imageBudgetBytes, imageBytesKept: cap.keptBytes,
       imageCountCap, imagesKept: cap.keptImages,
     };
   }
@@ -23593,6 +23637,12 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       this.diag.error(
         `[autobiographical] compression prompt: replaced ${counts.serializedMediaReplacements} ` +
           `serialized data URL(s) with markers [${label}]`,
+      );
+    }
+    if (counts.policyReplacements > 0) {
+      this.diag.error(
+        `[autobiographical] compression prompt: replaced ${counts.policyReplacements} image(s) with placeholders, ` +
+          `as imagePolicy 'placeholders' sends none [${label}]`,
       );
     }
     if (counts.imageReplacements > 0) {
