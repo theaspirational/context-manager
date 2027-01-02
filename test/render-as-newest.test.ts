@@ -597,7 +597,7 @@ describe('renderAsNewest', () => {
     });
   });
 
-  it('autobiographical, hierarchical select: a message a summary covers comes back raw, and its images count toward older messages, where the compile sends its summary', async () => {
+  it('autobiographical, hierarchical select: a message a summary covers comes back raw, and counts its images toward older messages as the compile does', async () => {
     // The head's 2,500 tokens hold the first message alone, since the image
     // message after it carries about 3,000 tokens of text; the recent
     // window's 300 holds the last three; compression folds the middle's
@@ -618,11 +618,11 @@ describe('renderAsNewest', () => {
       const compiled = await manager.compile(BUDGET);
       const texts = compiled.messages.map((m) => textOf(m.content));
       assert.ok(!texts.some((t) => t.includes('MIDIMG')) && texts.some((t) => t.includes('[mock summary]')), `the premise: the compile sends a summary for the image message: ${JSON.stringify(texts.map((t) => t.slice(0, 16)))}`);
-      assert.equal(textOf(compiled.messages[0]!.content), 'HEADIMG', 'the premise: the head window sends the first message raw');
+      assert.ok(texts[0]!.endsWith('HEADIMG'), 'the premise: the head window sends the first message raw');
       const [forHead, forCovered] = manager.renderAsNewest([head, covered])!;
       assert.equal(textOf(forCovered).slice(0, 6), 'MIDIMG', 'the covered message comes back raw');
-      assert.equal(imagesIn(forHead), 0, "rendered, the covered message's image takes the one slot");
-      assert.equal(imagesIn(sentHolding(compiled, 'HEADIMG')[0]), 1, 'the compile, sending its summary, keeps the head image');
+      assert.equal(imagesIn(forHead), 0, "the covered message's image takes the one slot");
+      assert.deepEqual(sent(forHead!), sent(compiled.messages[0]!.content), 'in the compile too, which sends its summary');
     } finally {
       await manager.close();
       rmSync(dir, { recursive: true, force: true });

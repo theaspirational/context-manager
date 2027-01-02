@@ -928,7 +928,11 @@ export interface SelectOptions {
    * to the ceiling the request can pass the limit by up to half a token
    * a block, scaled by the ceiling over the multiplier. The stock
    * strategies refuse with `OverBudgetError` if the limit leaves the
-   * window no room.
+   * window no room. An AutobiographicalStrategy's window counts here as
+   * selected (`selectedTokens` in `RenderStats.request`, to which the check
+   * adds `stubTokens`), not as `total`:
+   * a request that only the repair's other changes take past the limit is
+   * sent, with a warning in the log at most once an hour.
    * It needs `requestOverhead`: one given without it, or one that isn't a
    * positive finite number, is refused with a `TypeError` before anything is
    * selected. After selection, `ContextManager.compile` checks the estimated
@@ -954,9 +958,11 @@ export class NoFoldPlanToPreviewError extends Error {
  * the rendered entries. Mirrors the diagnostics `OverBudgetError` would carry.
  */
 export interface PreviewResult {
-  /** Rendered token total the layout would occupy. A preview a request
-   *  limit refused before planning, for want of room, gives what the request
-   *  holds besides the window instead. */
+  /** The plan's token total, before the pairing repair changes the entries,
+   *  so it can differ from what a compile sends: read `stats.total` for
+   *  that (`render: true`). A preview a request limit refused before
+   *  planning, for want of room, gives what the request holds besides the
+   *  window instead. */
   finalTokens: number;
   /** Hard budget the preview ran against; for that refusal, the limit. */
   budgetTokens: number;
@@ -1389,14 +1395,13 @@ export interface CalibrationReset {
 }
 
 /**
- * Per-render observability stats from a strategy, recorded by a compile as it
- * emits each entry: any compile's from its `CompileResult.renderStats`, the
+ * Per-render observability stats from a strategy, recorded by a compile from the
+ * entries it sends: any compile's from its `CompileResult.renderStats`, the
  * last live compile's from `getRenderStats()`, a preview's from
  * `previewContext(..., { render: true })`. Counts and token sums for head / tail / summaries /
  * pending work, suitable for TUIs and dashboards that want to display "how
- * much of the context is folded vs raw" at a glance. Token sums use the
- * strategy's own estimates so they line up with the numbers `select()` uses
- * for budget math.
+ * much of the context is folded vs raw" at a glance. Token sums price what
+ * is sent, with the strategy's own estimates.
  */
 export interface RenderStats {
   head: { messages: number; tokens: number };
@@ -1416,10 +1421,13 @@ export interface RenderStats {
   };
   pending: { chunks: number; merges: number };
   /**
-   * Sum across all buckets — the rendered context's size as the selection
-   * priced it: the adaptive selection prices each message after the image
-   * strip, and the hierarchical one counts an image the strip replaces at its
-   * full price. A summary is a Q/A pair, so it counts as 2 messages here.
+   * Sum across all buckets: the price of the context as it is sent, taken
+   * once the pairing repair, the image strip and the message cap have done
+   * their work. So a tool result the repair leaves out isn't in it, and a
+   * stub it adds, a stripped image's placeholder and a cut summary count as
+   * sent. The message counts are the selection's: a message counts as one
+   * though the repair left all of it out, and an entry the repair added
+   * doesn't. A summary is a Q/A pair, so it counts as 2 messages here.
    */
   total: { messages: number; tokens: number };
 
@@ -1485,17 +1493,20 @@ export interface RenderStats {
    * select kept it at, and less the price of the first select's stubs where
    * a second select reserved room for them. `stubTokens`, present only under
    * a limit where the pairing repair added tool-result stubs, is their price,
-   * which `total` doesn't count; the limit counts them.
+   * which `total` includes. `selectedTokens`, present under a limit from the
+   * autobiographical strategies, is the window as the select counted it,
+   * before that repair, so without the stubs. The limit is checked against
+   * the two together. `total` can be larger or smaller than their sum. A
+   * request whose `total` alone takes it past the limit is sent.
    */
-  request?: { overheadTokens: number; injectedTokens: number; limitTokens?: number; allowanceTokens?: number; stubTokens?: number };
+  request?: { overheadTokens: number; injectedTokens: number; limitTokens?: number; allowanceTokens?: number; selectedTokens?: number; stubTokens?: number };
 
   /**
-   * Planner/emitter reconciliation for this compile. `planned` is the picker's
-   * projection after folding; `actual` is what the emitter committed. A
-   * persistent positive `delta` means the emitter spends in units the planner
-   * doesn't model, and the overrun lands on whatever renders last — the recent
-   * window — which is how tail eviction becomes reachable despite the picker
-   * reporting `budgetMet`. Absent when no picker ran (hierarchical path).
+   * The plan against the request for this compile. `planned` is the picker's
+   * projection after folding; `actual` is `total.tokens`, the price of the
+   * finished entries. `delta` is what the plan doesn't foresee: calls and
+   * results the pairing repair leaves out or stubs, and a summary the message
+   * cap cuts. Absent when no picker ran (hierarchical path).
    */
   planVsActual?: {
     planned: number;
@@ -2210,7 +2221,9 @@ export interface AutobiographicalConfig {
 
   /** Maximum number of images kept "live" (sent as real image blocks) in the
    *  compiled context. Counted newest-first across the whole window; images
-   *  beyond this many are replaced with a text placeholder. Kept within
+   *  beyond this many are replaced with a text placeholder. An image in a
+   *  message that a summary stands for counts too, so fewer can be live in an
+   *  older message sent raw, such as the head window's. Kept within
    *  `imageCeiling`, so 0, the default, means up to that ceiling: stripping
    *  an image that was already sent edits the prompt mid-history, which
    *  rewrites the cache from there and invalidates the thinking after it, so
@@ -2452,11 +2465,14 @@ export interface AutobiographicalConfig {
    * bring back either. The request says nothing of the gap; the compression
    * log's entry for a chunk's or merge's call names the summaries
    * (`excluded_summary_ids`). Each is sent again once it merges or the
-   * record is cleared (`clearMergeQuarantine`). The group is tried alone
-   * again after a later merge lands on `compressionModel` or, the first time,
-   * when that model, the system prompt, the tools or the merge instruction
-   * change, at most three times on a model. Once a try after a landing is
-   * refused, later landings don't bring another until one of those changes.
+   * record is cleared (`clearMergeQuarantine`). The group gets up
+   * to three more tries alone on each model. The first is due when the next
+   * merge lands on `compressionModel`, or at once when that model, the system
+   * prompt, the tools or the merge instruction change. After a refused try,
+   * the next is due when a merge lands after 50 more summaries for the second
+   * try, or 400 for the third; a change of the prompt, the tools or the
+   * instruction makes it due at the next landing instead. A policy block uses
+   * up the tries on that model.
    * A merge that only failed
    * otherwise, or was refused only with history in its request, leaves its
    * summaries in the requests.
